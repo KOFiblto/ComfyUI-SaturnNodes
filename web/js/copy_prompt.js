@@ -106,6 +106,9 @@ async function extractPromptFromImageUrl(imgSrc) {
                 dataView.getUint8(offset + 7)
             );
 
+            if (offset + 8 + length > dataView.byteLength) {
+                break;
+            }
             if (type === "tEXt" || type === "iTXt") {
                 const chunkData = new Uint8Array(arrayBuffer, offset + 8, length);
                 let nullIndex = 0;

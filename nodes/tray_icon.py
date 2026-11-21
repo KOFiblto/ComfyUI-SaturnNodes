@@ -1,5 +1,4 @@
 import os
-import sys
 import threading
 import webbrowser
 from PIL import Image, ImageDraw

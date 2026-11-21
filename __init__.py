@@ -1,6 +1,5 @@
 import os
 import sys
-import subprocess
 from aiohttp import web
 from server import PromptServer
 
@@ -169,7 +168,6 @@ if server is not None and hasattr(server, "routes"):
 else:
     routes = web.RouteTableDef()
 
-CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
 USER_DIR = get_saturnnodes_user_dir()
 ENV_FILE = os.path.join(USER_DIR, ".env")
 
@@ -512,6 +510,7 @@ async def save_settings(request):
         if not has_image_metadata_limit and image_loader_metadata_limit is not None:
             new_lines.append(f"IMAGE_LOADER_METADATA_LIMIT={image_loader_metadata_limit}\n")
 
+        os.makedirs(USER_DIR, exist_ok=True)
         temp_env = ENV_FILE + ".tmp"
         with open(temp_env, "w", encoding="utf-8") as f:
             f.writelines(new_lines)
@@ -523,6 +522,18 @@ async def save_settings(request):
             os.environ["CIVITAI_API_KEY"] = civitai_key
         if tmdb_key is not None:
             os.environ["TMDB_API_KEY"] = tmdb_key
+        if enable_persistent_queue is not None:
+            os.environ["ENABLE_PERSISTENT_QUEUE"] = str(enable_persistent_queue)
+        if default_pause_state is not None:
+            os.environ["DEFAULT_PAUSE_STATE"] = str(default_pause_state)
+        if default_pause_mode is not None:
+            os.environ["DEFAULT_PAUSE_MODE"] = str(default_pause_mode)
+        if enable_civitai is not None:
+            os.environ["ENABLE_CIVITAI_SCRAPING"] = str(enable_civitai)
+        if enable_tmdb is not None:
+            os.environ["ENABLE_TMDB_SCRAPING"] = str(enable_tmdb)
+        if restored_state is not None:
+            os.environ["PERSISTENT_QUEUE_RESTORED_STATE"] = str(restored_state)
         if enable_lora_usage is not None:
             os.environ["ENABLE_LORA_USAGE"] = enable_lora_usage
         if enable_character_usage is not None:
@@ -602,6 +613,7 @@ async def clear_scrapes_endpoint(request):
     if not is_authenticated_local_request(request):
         return web.json_response({"error": "Forbidden: Local authenticated access only"}, status=403)
     try:
+        os.makedirs(USER_DIR, exist_ok=True)
         failed_file = os.path.join(USER_DIR, "failed_scrapes.json")
         temp_failed = failed_file + ".tmp"
         with open(temp_failed, "w", encoding="utf-8") as f:

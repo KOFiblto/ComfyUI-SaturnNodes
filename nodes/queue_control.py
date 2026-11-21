@@ -7,9 +7,8 @@ import asyncio
 import atexit
 from aiohttp import web
 from server import PromptServer
-import nodes
 from .tray_icon import TrayIconManager, is_tray_icon_enabled
-from .assets_restore import assets_restore_manager, is_assets_restore_enabled, get_assets_restore_count
+from .assets_restore import assets_restore_manager, is_assets_restore_enabled
 from .generation_times import patch_prompt_queue as patch_generation_times
 from .utils import get_saturnnodes_user_dir, is_local_request, is_authenticated_local_request, get_env_setting
 

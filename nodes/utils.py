@@ -54,7 +54,7 @@ def is_same_origin_or_direct(request):
         try:
             parsed = urlparse(origin)
             host = parsed.hostname
-            if host not in ["127.0.0.1", "localhost", "::1", "0.0.0.0", "testclient"]:
+            if host not in ["127.0.0.1", "localhost", "::1", "0.0.0.0", "testclient", "::ffff:127.0.0.1"]:
                 return False
         except Exception:
             return False
