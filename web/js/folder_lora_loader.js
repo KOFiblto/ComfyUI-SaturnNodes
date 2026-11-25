@@ -504,16 +504,28 @@ app.registerExtension({
                 const originalOnConfigure = node.onConfigure;
                 node.onConfigure = function(config) {
                     if (originalOnConfigure) originalOnConfigure.apply(this, arguments);
-                    
-                    const widgetIndex = node.widgets.indexOf(hiddenWidget);
-                    const savedHiddenValue = (config.widgets_values && widgetIndex !== -1) ? config.widgets_values[widgetIndex] : hiddenWidget.value;
-                    
-                    if (savedHiddenValue) {
-                        hiddenWidget.value = savedHiddenValue;
-                        loraWidget.options.values = [savedHiddenValue, "[ NONE ]"];
-                        loraWidget.value = savedHiddenValue;
-                        setTimeout(() => updateLoras(savedHiddenValue), 100);
+
+                    // Selections are device-local and cleared on load/reload.
+                    hiddenWidget.value = "[ NONE ]";
+                    loraWidget.options.values = ["[ NONE ]"];
+                    loraWidget.value = "[ NONE ]";
+                    setTimeout(() => updateLoras("[ NONE ]"), 100);
+                };
+
+                const originalOnSerialize = node.onSerialize;
+                node.onSerialize = function(o) {
+                    const result = originalOnSerialize ? originalOnSerialize.apply(this, arguments) : undefined;
+                    if (o && Array.isArray(o.widgets_values) && Array.isArray(this.widgets)) {
+                        let sIdx = 0;
+                        for (const w of this.widgets) {
+                            if (w.serialize === false || w.options?.serialize === false) continue;
+                            if ((w === hiddenWidget || w === loraWidget) && sIdx < o.widgets_values.length) {
+                                o.widgets_values[sIdx] = "[ NONE ]";
+                            }
+                            sIdx += 1;
+                        }
                     }
+                    return result;
                 };
 
                 setTimeout(() => {
@@ -851,14 +863,28 @@ app.registerExtension({
                     }
                 }
                 
+                // Selections are device-local and cleared on load/reload.
                 const curWidget = hiddenWidget;
-                const widgetIndex = node.widgets.indexOf(curWidget);
-                const savedValue = (config.widgets_values && widgetIndex !== -1) ? config.widgets_values[widgetIndex] : curWidget.value;
-                
-                if (savedValue) {
-                    curWidget.value = savedValue;
-                    setTimeout(() => updateVisualGrid(), 100);
+                if (curWidget) {
+                    curWidget.value = "[ NONE ]";
                 }
+                setTimeout(() => updateVisualGrid(), 100);
+            };
+
+            const originalOnSerialize = node.onSerialize;
+            node.onSerialize = function(o) {
+                const result = originalOnSerialize ? originalOnSerialize.apply(this, arguments) : undefined;
+                if (o && Array.isArray(o.widgets_values) && Array.isArray(this.widgets)) {
+                    let sIdx = 0;
+                    for (const w of this.widgets) {
+                        if (w.serialize === false || w.options?.serialize === false) continue;
+                        if (w === hiddenWidget && sIdx < o.widgets_values.length) {
+                            o.widgets_values[sIdx] = "[ NONE ]";
+                        }
+                        sIdx += 1;
+                    }
+                }
+                return result;
             };
 
             setTimeout(() => updateVisualGrid(), 100);
@@ -1812,11 +1838,10 @@ app.registerExtension({
                     }
                 }
 
+                // Selections are device-local and cleared on load/reload.
                 const curWidget = getHiddenWidget();
-                const widgetIndex = node.widgets.indexOf(curWidget);
-                const savedValue = (config.widgets_values && widgetIndex !== -1) ? config.widgets_values[widgetIndex] : curWidget.value;
-                if (savedValue) {
-                    curWidget.value = savedValue;
+                if (curWidget) {
+                    curWidget.value = "[]";
                 }
 
                 const curModeWidget = getHiddenModeWidget();
@@ -1829,14 +1854,36 @@ app.registerExtension({
                 const curScrapeWidget = getHiddenScrapeWidget();
                 const scrapeIndex = node.widgets.indexOf(curScrapeWidget);
                 const savedScrape = (config.widgets_values && scrapeIndex !== -1) ? config.widgets_values[scrapeIndex] : curScrapeWidget.value;
-                if (savedScrape) {
-                    curScrapeWidget.value = savedScrape;
+                if (curScrapeWidget) {
+                    const sVal = String(savedScrape ?? "true");
+                    curScrapeWidget.value = (sVal === "false") ? "false" : "true";
                 }
 
                 syncModeToggleUI();
                 syncScrapeToggleUI();
                 updateLoraCountDisplay();
                 setTimeout(() => updateVisualGrid(), 100);
+            };
+
+            const originalOnSerialize = node.onSerialize;
+            node.onSerialize = function(o) {
+                const result = originalOnSerialize ? originalOnSerialize.apply(this, arguments) : undefined;
+                const curWidget = getHiddenWidget();
+                const curScrapeWidget = getHiddenScrapeWidget();
+                if (o && Array.isArray(o.widgets_values) && Array.isArray(this.widgets)) {
+                    let sIdx = 0;
+                    for (const w of this.widgets) {
+                        if (w.serialize === false || w.options?.serialize === false) continue;
+                        if (w === curWidget && sIdx < o.widgets_values.length) {
+                            o.widgets_values[sIdx] = "[]";
+                        } else if (w === curScrapeWidget && sIdx < o.widgets_values.length) {
+                            const v = String(o.widgets_values[sIdx]);
+                            o.widgets_values[sIdx] = (v === "false") ? "false" : "true";
+                        }
+                        sIdx += 1;
+                    }
+                }
+                return result;
             };
 
             const origOnDrawForeground = node.onDrawForeground;

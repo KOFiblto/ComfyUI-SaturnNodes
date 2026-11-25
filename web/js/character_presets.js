@@ -1260,13 +1260,40 @@ class CharacterPickerUI {
         // Widget values are applied *after* nodeCreated. Re-validate them once
         // the workflow/config has been loaded so a positional mismatch can
         // never leave display_mode or another combo with an unsupported value.
+        // Selections are device-local and intentionally cleared on load/reload.
         const originalConfigure = this.node.onConfigure;
         this.node.onConfigure = function (info) {
             const result = originalConfigure ? originalConfigure.apply(this, arguments) : undefined;
+            if (ui.hiddenWidget) {
+                ui.hiddenWidget.value = "[]";
+            }
+            if (ui.scrapeOnNewWidget && ui.scrapeOnNewWidget.value !== "true" && ui.scrapeOnNewWidget.value !== "false") {
+                ui.scrapeOnNewWidget.value = "true";
+            }
             ui.normalizeWidgetValues();
             ui.syncControlBar();
             ui.updateSelectionHint();
             ui.refresh();
+            return result;
+        };
+
+        // Never serialize personal character selections into workflow JSON / PNG metadata.
+        const originalSerialize = this.node.onSerialize;
+        this.node.onSerialize = function (o) {
+            const result = originalSerialize ? originalSerialize.apply(this, arguments) : undefined;
+            if (o && Array.isArray(o.widgets_values) && Array.isArray(this.widgets)) {
+                let sIdx = 0;
+                for (const w of this.widgets) {
+                    if (w.serialize === false || w.options?.serialize === false) continue;
+                    if (w === ui.hiddenWidget && sIdx < o.widgets_values.length) {
+                        o.widgets_values[sIdx] = "[]";
+                    } else if (w === ui.scrapeOnNewWidget && sIdx < o.widgets_values.length) {
+                        const v = String(o.widgets_values[sIdx]);
+                        o.widgets_values[sIdx] = (v === "false") ? "false" : "true";
+                    }
+                    sIdx += 1;
+                }
+            }
             return result;
         };
     }
