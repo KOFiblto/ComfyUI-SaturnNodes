@@ -568,6 +568,7 @@ const PICKER_CSS = `
 .saturn-char-field textarea,
 .saturn-char-field select,
 .saturn-char-lora-row select,
+.saturn-char-lora-row input[type="text"],
 .saturn-char-lora-row input[type="number"] {
     background: #1b1b1b;
     color: #eee;
@@ -580,9 +581,15 @@ const PICKER_CSS = `
     width: 100%;
     box-sizing: border-box;
 }
+.saturn-char-lora-picker {
+    display: grid;
+    grid-template-columns: 145px minmax(0, 1fr);
+    gap: 6px;
+    min-width: 0;
+}
 .saturn-char-field textarea { min-height: 56px; resize: vertical; }
 .saturn-char-cols { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; min-width: 0; }
-.saturn-char-editor-fields .saturn-char-cols { flex: 1; min-height: 150px; }
+.saturn-char-editor-fields .saturn-char-cols { flex: 1; min-height: 100px; max-height: 150px; }
 .saturn-char-cols .saturn-char-field { min-height: 0; }
 .saturn-char-cols .saturn-char-field textarea {
     flex: 1;
@@ -610,7 +617,7 @@ const PICKER_CSS = `
 .saturn-char-lora-row button:hover { background: #303030; color: #fff; }
 .saturn-char-editor-top {
     display: grid;
-    grid-template-columns: minmax(220px, 30%) minmax(0, 1fr);
+    grid-template-columns: minmax(180px, 24%) minmax(0, 1fr);
     gap: 14px;
     align-items: stretch;
     min-width: 0;
@@ -618,7 +625,7 @@ const PICKER_CSS = `
 .saturn-char-editor-fields {
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 8px;
     min-width: 0;
     height: 100%;
 }
@@ -635,6 +642,7 @@ const PICKER_CSS = `
     position: relative;
     width: 100%;
     aspect-ratio: 3 / 4;
+    max-height: 230px;
     border-radius: 4px;
     overflow: hidden;
     background: #1b1b1b;
@@ -2387,17 +2395,45 @@ class CharacterPickerUI {
                 optionNames.unshift(entryName);
                 seen.add(entryKey);
             }
-            const emptyOption = el("option", null, "\u2014 none \u2014");
-            emptyOption.value = "";
-            select.appendChild(emptyOption);
-            optionNames.forEach((name) => {
-                const key = name.toLowerCase();
-                const missing = entryKey && key === entryKey && !known.has(key);
-                const option = el("option", null, missing ? `${name} (missing)` : name);
-                option.value = name;
-                select.appendChild(option);
-            });
+            const picker = el("div", "saturn-char-lora-picker");
+            const searchInput = el("input");
+            searchInput.type = "text";
+            searchInput.placeholder = "Search LoRA...";
+            searchInput.title = "Filter LoRA dropdown by name or folder";
+
+            const renderOptions = (filterText = "") => {
+                const currentVal = select.value || entryName;
+                const q = String(filterText || "").trim().toLowerCase();
+                const tokens = q ? q.split(/\s+/).filter(Boolean) : [];
+                select.textContent = "";
+
+                const emptyOption = el("option", null, "\u2014 none \u2014");
+                emptyOption.value = "";
+                select.appendChild(emptyOption);
+
+                let matchCount = 0;
+                optionNames.forEach((name) => {
+                    const key = name.toLowerCase();
+                    const isCurrent = currentVal && key === currentVal.toLowerCase();
+                    if (tokens.length && !isCurrent && !tokens.every((tok) => key.includes(tok))) {
+                        return;
+                    }
+                    const missing = entryKey && key === entryKey && !known.has(key);
+                    const option = el("option", null, missing ? `${name} (missing)` : name);
+                    option.value = name;
+                    select.appendChild(option);
+                    if (!isCurrent) matchCount += 1;
+                });
+                select.value = currentVal;
+                if (tokens.length && matchCount === 1 && !currentVal && select.options.length === 2) {
+                    select.selectedIndex = 1;
+                }
+            };
+
+            renderOptions("");
             select.value = entryName;
+            searchInput.addEventListener("input", () => renderOptions(searchInput.value));
+            picker.append(searchInput, select);
 
             const modelInput = el("input");
             modelInput.type = "number";
@@ -2417,7 +2453,7 @@ class CharacterPickerUI {
             remove.title = "Remove this LoRA row";
             remove.addEventListener("click", () => row.remove());
 
-            row.append(select, modelInput, clipInput, enabled, remove);
+            row.append(picker, modelInput, clipInput, enabled, remove);
             row._read = () => ({
                 name: select.value,
                 strength_model: Number(modelInput.value) || 0,
