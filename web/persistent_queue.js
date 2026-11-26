@@ -5,7 +5,9 @@ import { authenticatedFetch } from "./js/auth_helper.js";
 app.registerExtension({
     name: "ComfyUI.SaturnNodes.PersistentQueue",
     async setup() {
+        let rgthreeUnavailable = false;
         const patchRgthree = async () => {
+            if (rgthreeUnavailable) return;
             try {
                 const rgthree = await import("/extensions/rgthree-comfy/common/prompt_service.js");
                 if (rgthree && rgthree.SERVICE) {
@@ -40,7 +42,8 @@ app.registerExtension({
                     }
                 }
             } catch (e) {
-                // rgthree-comfy not installed or path changed, ignore
+                // rgthree-comfy not installed or path changed, stop retrying to avoid 404 spam
+                rgthreeUnavailable = true;
             }
         };
 
