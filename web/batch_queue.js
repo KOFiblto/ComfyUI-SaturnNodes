@@ -1,6 +1,7 @@
 import { app } from "/scripts/app.js";
 import { api } from "/scripts/api.js";
 import { authenticatedFetch } from "./js/auth_helper.js";
+import { getBoolSetting } from "./js/graph_utils.js";
 
 // 36 Curated Accessible, High-Contrast Cycling Colors for Batch Visual Grouping
 const BATCH_COLORS = [
@@ -103,7 +104,7 @@ function getNextBatch(batchCount = 1) {
     batchCounter++;
     const colorIndex = (batchCounter - 1) % BATCH_COLORS.length;
     const color = BATCH_COLORS[colorIndex];
-    const batchId = `batch_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`;
+    const batchId = `batch_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     
     const batch = {
         batchId,
@@ -241,49 +242,15 @@ function removeBatchLineFromElement(element) {
 
 // Check if SaturnNodes Batch Queue is enabled in settings
 function isBatchQueueEnabled() {
-    try {
-        if (app.extensionManager?.setting?.get) {
-            const val = app.extensionManager.setting.get(SETTING_ID);
-            if (val !== undefined) return val !== false;
-        }
-        if (app.ui?.settings?.get) {
-            const val = app.ui.settings.get(SETTING_ID);
-            if (val !== undefined) return val !== false;
-        }
-    } catch (e) {}
-    return true;
+    return getBoolSetting(app, SETTING_ID, true);
 }
 
 function isSnapshotGuardEnabled() {
-    try {
-        if (app.extensionManager?.setting?.get) {
-            const val = app.extensionManager.setting.get(SETTING_SNAPSHOT_GUARD);
-            if (val !== undefined) return val !== false;
-        }
-        if (app.ui?.settings?.get) {
-            const val = app.ui.settings.get(SETTING_SNAPSHOT_GUARD);
-            if (val !== undefined) return val !== false;
-        }
-    } catch (e) {}
-    return true;
+    return getBoolSetting(app, SETTING_SNAPSHOT_GUARD, true);
 }
 
 function isTabSafeBatchEnabled() {
-    try {
-        if (app.extensionManager?.setting?.get) {
-            const val = app.extensionManager.setting.get(SETTING_TAB_SAFE_BATCH);
-            if (val !== undefined) return Boolean(val);
-        }
-        if (app.ui?.settings?.getSettingValue) {
-            const val = app.ui.settings.getSettingValue(SETTING_TAB_SAFE_BATCH);
-            if (val !== undefined) return Boolean(val);
-        }
-        if (app.ui?.settings?.get) {
-            const val = app.ui.settings.get(SETTING_TAB_SAFE_BATCH);
-            if (val !== undefined) return Boolean(val);
-        }
-    } catch (e) {}
-    return false;
+    return getBoolSetting(app, SETTING_TAB_SAFE_BATCH, false);
 }
 
 function generateRandomSeed() {
@@ -298,7 +265,10 @@ function generateRandomSeed() {
 
 function captureSeedModesAtClick() {
     const modes = new Map();
+    const visited = new Set();
     const walkGraph = (graph, prefix = "") => {
+        if (!graph || typeof graph !== "object" || visited.has(graph)) return;
+        visited.add(graph);
         const nodes = graph?._nodes || graph?.nodes || [];
         for (const node of nodes) {
             if (!node || node.id === undefined) continue;
@@ -309,7 +279,6 @@ function captureSeedModesAtClick() {
             );
             if (ctrlWidget && typeof ctrlWidget.value === "string") {
                 modes.set(fullId, ctrlWidget.value.toLowerCase());
-                modes.set(String(node.id), ctrlWidget.value.toLowerCase());
             }
             if (node.subgraph) {
                 walkGraph(node.subgraph, fullId);
@@ -328,7 +297,8 @@ function buildSnapshotBatchItem(basePrompt, seedModes, stepIndex) {
 
     for (const [nodeId, nodeObj] of Object.entries(cloned.output)) {
         if (!nodeObj || !nodeObj.inputs) continue;
-        const mode = seedModes?.get(String(nodeId)) || "randomize";
+        // Default to "fixed": only step nodes with an explicit control widget
+        const mode = seedModes?.get(String(nodeId)) || "fixed";
         if (mode === "fixed") continue;
 
         for (const [key, val] of Object.entries(nodeObj.inputs)) {
@@ -342,8 +312,10 @@ function buildSnapshotBatchItem(basePrompt, seedModes, stepIndex) {
                 nextNum = baseNum + stepIndex;
             } else if (mode === "decrement") {
                 nextNum = Math.max(0, baseNum - stepIndex);
-            } else {
+            } else if (mode === "randomize") {
                 nextNum = generateRandomSeed();
+            } else {
+                continue;
             }
             nodeObj.inputs[key] = isString ? String(nextNum) : nextNum;
         }
@@ -491,7 +463,7 @@ function scheduleBatchVisualRefresh(durationMs = 1200) {
 }
 
 // Refresh visual lines in DOM for both v1 and v2
-async function updateQueueBatchVisuals() {
+function updateQueueBatchVisuals() {
     if (!isBatchQueueEnabled()) {
         document.querySelectorAll(".saturnnodes-batch-line-wrap").forEach(el => el.remove());
         return;
@@ -652,7 +624,6 @@ function setupQueueHooks() {
                     batch.clickPromptPromise = clickPromptPromise;
                 }
                 activeBatchContext = batch;
-                saveStorage();
                 try {
                     if (useTabSafeDirect && clickPromptPromise) {
                         const basePrompt = await clickPromptPromise;
@@ -686,14 +657,9 @@ function setupQueueHooks() {
             let promptToSend = prompt;
 
             // Reserve the item index before the request is sent; concurrent
-            // submissions must not race on the post-response queue length.
-            if (!activeBatchContext) {
-                activeBatchContext = getNextBatch(1);
-            }
-            // Capture this request's context. A concurrent request may finish
-            // the batch and clear the global reference while we are awaiting
-            // the server.
-            const batchContext = activeBatchContext;
+            // direct api.queuePrompt() calls without an active app batch get
+            // isolated single-item contexts so they cannot cross-contaminate.
+            const batchContext = activeBatchContext || getNextBatch(1);
             if (!Number.isInteger(batchContext.nextItemIndex)) {
                 batchContext.nextItemIndex = 0;
             }

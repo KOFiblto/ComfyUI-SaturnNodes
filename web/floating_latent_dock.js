@@ -1,6 +1,7 @@
 import { app } from "/scripts/app.js";
 import { api } from "/scripts/api.js";
 import { PreviewManager } from "./js/preview_manager.js";
+import { getScreenProfileKey } from "./js/graph_utils.js";
 
 /**
  * 🪐 SaturnNodes — Floating Live Latent Preview Dock
@@ -41,7 +42,6 @@ class FloatingLatentDock {
         this.canvasEl = null;
         this.btnEl = null;
         this.aspectBadge = null;
-        this.statusBadge = null;
         this.currentImg = null;
         this.isVisible = this.loadInitialVisibility();
         this.isGenerating = false;
@@ -116,8 +116,7 @@ class FloatingLatentDock {
     }
 
     getScreenProfileKey() {
-        if (typeof window === "undefined" || !window.screen) return "default";
-        return `${window.screen.width}x${window.screen.height}`;
+        return getScreenProfileKey();
     }
 
     getMaxWidth() {
@@ -186,6 +185,23 @@ class FloatingLatentDock {
     setupScreenProfileWatcher() {
         let lastScreenKey = this.getScreenProfileKey();
         window.addEventListener("saturnnodes:dock-mode-change", () => this.applyDockMode());
+        window.addEventListener("saturnnodes:dock-size-change", () => {
+            if (this.currentImg) {
+                this.renderImageToDock(this.currentImg);
+            } else if (this.placeholderEl && this.dockEl) {
+                const mw = this.getMaxWidth();
+                const mh = this.getMaxHeight();
+                const pw = Math.max(140, Math.min(mw, 320));
+                const ph = Math.max(100, Math.min(mh, 220));
+                this.dockEl.style.minWidth = "";
+                this.dockEl.style.maxWidth = "";
+                this.dockEl.style.minHeight = "";
+                this.dockEl.style.maxHeight = "";
+                this.dockEl.style.width = `${pw}px`;
+                this.dockEl.style.height = `${ph}px`;
+            }
+            this.requestPositionUpdate();
+        });
         window.addEventListener("resize", () => {
             const currentKey = this.getScreenProfileKey();
             if (currentKey !== lastScreenKey) {
@@ -197,12 +213,16 @@ class FloatingLatentDock {
                     const mh = this.getMaxHeight();
                     const pw = Math.max(140, Math.min(mw, 320));
                     const ph = Math.max(100, Math.min(mh, 220));
+                    this.dockEl.style.minWidth = "";
+                    this.dockEl.style.maxWidth = "";
+                    this.dockEl.style.minHeight = "";
+                    this.dockEl.style.maxHeight = "";
                     this.dockEl.style.width = `${pw}px`;
                     this.dockEl.style.height = `${ph}px`;
                 }
-                this.requestPositionUpdate();
             }
-        });
+            this.requestPositionUpdate();
+        }, { passive: true });
     }
 
     injectStyles() {
@@ -398,8 +418,6 @@ class FloatingLatentDock {
                 font-family: Inter, system-ui, sans-serif;
                 font-size: 11px;
                 text-align: center;
-                width: 160px;
-                height: 110px;
                 cursor: pointer;
             }
 
@@ -448,8 +466,6 @@ class FloatingLatentDock {
         const titleText = document.createElement("span");
         titleText.textContent = "Live Latent";
         this.titleTextEl = titleText;
-
-        this.statusBadge = null;
 
         this.aspectBadge = document.createElement("span");
         this.aspectBadge.className = "saturn-dock-badge";
@@ -506,7 +522,6 @@ class FloatingLatentDock {
 
         this.canvasEl = document.createElement("canvas");
         this.canvasEl.className = "saturn-dock-canvas";
-        this.canvasEl.style.display = "none";
         this.canvasEl.style.display = "none";
         this.canvasEl.title = "Click to inspect in Lightbox";
         this.canvasEl.onclick = (e) => {
@@ -597,7 +612,6 @@ class FloatingLatentDock {
         this.canvasEl.style.width = `${tw}px`;
         this.canvasEl.style.height = `${th}px`;
         if (this.titleTextEl) this.titleTextEl.style.display = tw < 140 ? "none" : "inline";
-        if (this.statusBadge) this.statusBadge.style.display = tw < 170 ? "none" : "inline";
     }
 
     setupDockResizeHandle(handle) {
@@ -948,10 +962,6 @@ class FloatingLatentDock {
             // keep an already displayed final image on screen until this run's
             // first latent replaces it.
             this.finalImageToken += 1;
-            if (this.statusBadge) {
-                this.statusBadge.textContent = "Sampling";
-                this.statusBadge.classList.add("generating");
-            }
             // Auto-Hide clears immediately. View Image keeps the previous
             // final image on screen until this run's first latent arrives.
             if (this.getDockMode() === DOCK_MODE_AUTO_HIDE) {
@@ -964,11 +974,8 @@ class FloatingLatentDock {
         });
 
         const handleExecutionEnd = () => {
+            const wasGenerating = this.isGenerating;
             this.isGenerating = false;
-            if (this.statusBadge) {
-                this.statusBadge.textContent = "Done";
-                this.statusBadge.classList.remove("generating");
-            }
             const mode = this.getDockMode();
             if (mode === DOCK_MODE_AUTO_HIDE) {
                 this.idleHidden = true;
@@ -976,7 +983,7 @@ class FloatingLatentDock {
                 // Stay visible with the last latent until the decoded output
                 // image replaces it. If nothing was drawn this run, keep the
                 // previous final image (or stay hidden if there is none).
-                this.pendingFinalImage = !this.displayedFinalImage;
+                this.pendingFinalImage = (this.runSawLatent || wasGenerating) && !this.displayedFinalImage;
                 this.idleHidden = !this.runSawLatent && !this.displayedFinalImage;
             }
             this.updateVisibility();
@@ -1023,6 +1030,11 @@ class FloatingLatentDock {
             this.renderImageToDock(img);
             this.updateVisibility();
             this.requestPositionUpdate();
+        };
+        img.onerror = () => {
+            if (token !== this.finalImageToken) return;
+            this.pendingFinalImage = false;
+            if (this.lightboxEl) this.updateLightbox();
         };
         img.src = this.buildViewUrl(chosen);
     }
@@ -1090,9 +1102,6 @@ class FloatingLatentDock {
         if (this.titleTextEl) {
             this.titleTextEl.style.display = tw < 140 ? "none" : "inline";
         }
-        if (this.statusBadge) {
-            this.statusBadge.style.display = tw < 170 ? "none" : "inline";
-        }
         if (this.aspectBadge) {
             this.aspectBadge.textContent = `${nw}×${nh}`;
             this.aspectBadge.style.display = tw < 100 ? "none" : "inline";
@@ -1148,18 +1157,25 @@ class FloatingLatentDock {
 
         // 1. Detect if Minimap is currently present and visible in DOM
         const minimap = document.querySelector(".minimap-main-container, .litegraph-minimap");
-        const isMinimapVisible = !!(
-            minimap &&
-            minimap.offsetParent !== null &&
-            window.getComputedStyle(minimap).display !== "none" &&
-            window.getComputedStyle(minimap).visibility !== "hidden" &&
-            minimap.getBoundingClientRect().height > 20
-        );
+        let minimapRect = null;
+        let isMinimapVisible = false;
+        if (minimap && minimap.offsetParent !== null) {
+            const mStyle = window.getComputedStyle(minimap);
+            if (mStyle.display !== "none" && mStyle.visibility !== "hidden") {
+                const r = minimap.getBoundingClientRect();
+                if (r.height > 20) {
+                    isMinimapVisible = true;
+                    minimapRect = r;
+                }
+            }
+        }
 
         // 2. Detect Bottom-Right Canvas Toolbar specifically
         let toolbar = null;
+        let toolbarRect = null;
         if (this.btnEl && this.btnEl.isConnected && this.btnEl.parentElement) {
             toolbar = this.btnEl.parentElement;
+            toolbarRect = toolbar.getBoundingClientRect();
         } else {
             // Find toolbar located in the bottom portion of viewport
             const candidates = document.querySelectorAll(
@@ -1170,6 +1186,7 @@ class FloatingLatentDock {
                 // Strictly bottom half of viewport (never top menu)
                 if (r.top > window.innerHeight / 2 && r.height > 10) {
                     toolbar = cand;
+                    toolbarRect = r;
                     break;
                 }
             }
@@ -1177,18 +1194,16 @@ class FloatingLatentDock {
 
         let bottomGap = 54; // clean fallback above bottom edge
 
-        if (isMinimapVisible) {
-            const mRect = minimap.getBoundingClientRect();
-            if (mRect.top > 0 && mRect.top < window.innerHeight) {
+        if (isMinimapVisible && minimapRect) {
+            if (minimapRect.top > 0 && minimapRect.top < window.innerHeight) {
                 // Place dock flush 8px above the top of the minimap
-                bottomGap = Math.round(window.innerHeight - mRect.top + 8);
+                bottomGap = Math.round(window.innerHeight - minimapRect.top + 8);
             }
-        } else if (toolbar) {
-            const tRect = toolbar.getBoundingClientRect();
+        } else if (toolbarRect) {
             // Ensure toolbar is actually in the bottom half of viewport
-            if (tRect.top > window.innerHeight / 2 && tRect.top < window.innerHeight) {
+            if (toolbarRect.top > window.innerHeight / 2 && toolbarRect.top < window.innerHeight) {
                 // Place dock flush 8px above the top of the bottom toolbar
-                bottomGap = Math.round(window.innerHeight - tRect.top + 8);
+                bottomGap = Math.round(window.innerHeight - toolbarRect.top + 8);
             }
         }
 
@@ -1215,9 +1230,6 @@ class FloatingLatentDock {
     }
 
     setupPositionObserver() {
-        // Track window resize (debounced via rAF)
-        window.addEventListener("resize", () => this.requestPositionUpdate(), { passive: true });
-
         // The minimap and canvas toolbar mount/unmount deep inside the app
         // shell. A shallow body observer never sees those mutations, so the
         // dock kept a stale bottom offset and could overlap the minimap while

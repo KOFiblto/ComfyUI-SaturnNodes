@@ -18,6 +18,7 @@ export async function getCsrfToken() {
                 _cachedCsrfToken = data.csrf_token || "";
                 return _cachedCsrfToken;
             }
+            console.warn("[SaturnNodes Auth] Failed to fetch CSRF token: HTTP", resp.status);
         } catch (e) {
             console.warn("[SaturnNodes Auth] Could not fetch CSRF token:", e);
         } finally {
@@ -29,21 +30,24 @@ export async function getCsrfToken() {
 }
 
 export async function authenticatedFetch(endpoint, options = {}) {
-    const token = await getCsrfToken();
-    const opts = { ...options };
-    opts.headers = { ...(opts.headers || {}) };
-    if (token) {
-        opts.headers["X-SaturnNodes-CSRF-Token"] = token;
-    }
-    return api.fetchApi(endpoint, opts);
-}
-
-// Expose on window for all SaturnNodes extensions
-if (typeof window !== "undefined") {
-    const authObj = {
-        getToken: getCsrfToken,
-        fetch: authenticatedFetch
+    const buildOpts = (token) => {
+        const opts = { ...options };
+        opts.headers = { ...(opts.headers || {}) };
+        if (token) {
+            opts.headers["X-SaturnNodes-CSRF-Token"] = token;
+        }
+        return opts;
     };
-    window._SaturnNodesAuth = authObj;
+
+    const token = await getCsrfToken();
+    const resp = await api.fetchApi(endpoint, buildOpts(token));
+    if (resp && resp.status === 403) {
+        _cachedCsrfToken = null;
+        const freshToken = await getCsrfToken();
+        if (freshToken && freshToken !== token) {
+            return api.fetchApi(endpoint, buildOpts(freshToken));
+        }
+    }
+    return resp;
 }
 

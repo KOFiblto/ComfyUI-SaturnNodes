@@ -1,7 +1,8 @@
 import { app } from "/scripts/app.js";
 import { api } from "/scripts/api.js";
 import { authenticatedFetch } from "./js/auth_helper.js";
-import { updateAllSaturnNodeColors } from "./saturnnodes_colors.js";
+import { updateAllSaturnNodeColors, SATURN_NODE_TYPES } from "./saturnnodes_colors.js";
+import { getScreenProfileKey } from "./js/graph_utils.js";
 
 async function postSaturnNodesSettings(bodyObj) {
     try {
@@ -23,7 +24,6 @@ const BACKEND_SETTING_MAP = {
     "SaturnNodes.🖼️ Visual Loaders.04_EnableTMDBScraping": "enable_tmdb_scraping",
     "SaturnNodes.🖼️ Visual Loaders.05_EnableLoraUsage": "enable_lora_usage",
     "SaturnNodes.🖼️ Visual Loaders.05_EnableCharacterUsage": "enable_character_usage",
-    "SaturnNodes.🖼️ Visual Loaders.08_ImageMetadataScanLimit": "image_loader_metadata_limit",
     "SaturnNodes.⏸️ Pause Controls.01_DefaultStateOnLaunch": "default_pause_state",
     "SaturnNodes.⏸️ Pause Controls.02_DefaultPauseAction": "default_pause_mode",
     "SaturnNodes.⏸️ Pause Controls.02b_PersistPauseState": "persist_pause_state",
@@ -87,59 +87,50 @@ async function fetchDisabledNodes() {
 }
 
 async function updateNodeDisabledState(nodeKey, isEnabled) {
+    if (!_disabledNodesCache) {
+        await fetchDisabledNodes();
+    }
+    if (!_disabledNodesCache) {
+        _disabledNodesCache = new Set();
+    }
+    const wasDisabled = _disabledNodesCache.has(nodeKey);
+    if (isEnabled) {
+        if (!wasDisabled) return;
+        _disabledNodesCache.delete(nodeKey);
+    } else {
+        if (wasDisabled) return;
+        _disabledNodesCache.add(nodeKey);
+    }
     try {
-        if (!_disabledNodesCache) {
-            await fetchDisabledNodes();
-        }
-        if (!_disabledNodesCache) {
-            _disabledNodesCache = new Set();
-        }
-        if (isEnabled) {
-            if (!_disabledNodesCache.has(nodeKey)) return;
-            _disabledNodesCache.delete(nodeKey);
-        } else {
-            if (_disabledNodesCache.has(nodeKey)) return;
-            _disabledNodesCache.add(nodeKey);
-        }
-        await authenticatedFetch("/saturnnodes/disabled_nodes", {
+        const res = await authenticatedFetch("/saturnnodes/disabled_nodes", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ disabled_nodes: Array.from(_disabledNodesCache) })
         });
+        if (!res || !res.ok) {
+            throw new Error(`HTTP ${res?.status || "?"}`);
+        }
     } catch (e) {
+        // Rollback local cache on failure
+        if (wasDisabled) {
+            _disabledNodesCache.add(nodeKey);
+        } else {
+            _disabledNodesCache.delete(nodeKey);
+        }
         console.warn(`[SaturnNodes Settings] Failed to update disabled state for ${nodeKey}:`, e);
     }
 }
 
-const ALL_SATURN_KEYS_SET = new Set([
-    "FolderLoraLoader",
-    "FolderLoraLoaderPretty",
-    "VisualLoraLoader",
-    "VisualImageLoader",
-    "LoadImageFromFolder",
-    "LoadRecentOutputs",
-    "PreviewLatentLive",
-    "SaturnDecision",
-    "TextAspectRatioFinder",
-    "PreviewImageSizeAspectRatio",
-    "TextLoraFinder",
-    "PromptQueueIterator",
-    "PromptCounter",
-    "MultiTextReplacer",
-    "SaturnTextSplit",
-    "RunLocalFileNode",
-    "SaturnStereo3D"
-]);
-
-function checkLoadedWorkflowForDisabledNodes(graphData) {
-    if (!graphData || !Array.isArray(graphData.nodes)) return;
+function checkLoadedWorkflowForDisabledNodes(graph) {
+    const nodes = graph?._nodes || graph?.nodes || [];
+    if (!Array.isArray(nodes) || nodes.length === 0) return;
     fetchDisabledNodes().then(disabledSet => {
         if (!disabledSet || disabledSet.size === 0) return;
 
         const found = [];
-        for (const node of graphData.nodes) {
-            const nodeType = node?.type;
-            if (nodeType && disabledSet.has(nodeType) && ALL_SATURN_KEYS_SET.has(nodeType)) {
+        for (const node of nodes) {
+            const nodeType = node?.comfyClass || node?.type;
+            if (nodeType && disabledSet.has(nodeType) && SATURN_NODE_TYPES.has(nodeType)) {
                 if (!found.includes(nodeType)) {
                     found.push(nodeType);
                 }
@@ -161,17 +152,6 @@ function checkLoadedWorkflowForDisabledNodes(graphData) {
         }
     });
 }
-
-// Hook ComfyUI workflow loading to alert if disabled nodes are present in the workflow
-try {
-    const origLoadGraphData = app.loadGraphData;
-    if (typeof origLoadGraphData === "function") {
-        app.loadGraphData = function (graphData, ...args) {
-            checkLoadedWorkflowForDisabledNodes(graphData);
-            return origLoadGraphData.apply(this, [graphData, ...args]);
-        };
-    }
-} catch (_) {}
 
 // Inject CSS to ensure settings buttons look distinct and dropdown menus retain proper styling
 if (typeof document !== "undefined") {
@@ -202,43 +182,86 @@ if (typeof document !== "undefined") {
                 padding: 0 !important;
             }
 
-            /* SaturnNodes Settings Action Buttons ONLY (never hijack ComfyUI native dropdowns/steppers/switches).
-               Uses ComfyUI's native dark palette variables. */
+            /* SaturnNodes Settings Action Buttons ONLY (never hijack ComfyUI native dropdowns/steppers/switches). */
             button.saturnnodes-settings-btn {
-                background: var(--secondary-background, #27272a) !important;
-                border: 1px solid var(--border-color, rgba(255, 255, 255, 0.14)) !important;
-                color: var(--foreground, #f4f4f5) !important;
-                font-weight: 500 !important;
-                font-size: 13px !important;
-                padding: 6px 14px !important;
-                min-height: 32px !important;
-                border-radius: 6px !important;
-                width: auto !important;
-                min-width: max-content !important;
-                max-width: none !important;
-                white-space: nowrap !important;
-                overflow: visible !important;
-                text-overflow: clip !important;
-                cursor: pointer !important;
-                text-align: center !important;
-                box-shadow: none !important;
-                transition: background-color 0.15s ease, border-color 0.15s ease !important;
-                display: inline-flex !important;
-                align-items: center !important;
-                justify-content: center !important;
-                user-select: none !important;
-                box-sizing: border-box !important;
-                line-height: 1.4 !important;
+                background: #8b7355;
+                border: 1px solid #a68a67;
+                color: #ffffff;
+                font-weight: 500;
+                font-size: 13px;
+                padding: 6px 16px;
+                min-height: 32px;
+                border-radius: 6px;
+                width: auto;
+                min-width: max-content;
+                max-width: none;
+                white-space: nowrap;
+                overflow: visible;
+                text-overflow: clip;
+                cursor: pointer;
+                text-align: center;
+                box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+                transition: background-color 0.15s ease, border-color 0.15s ease, transform 0.15s ease, box-shadow 0.15s ease, opacity 0.15s ease;
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+                user-select: none;
+                box-sizing: border-box;
+                line-height: 1.4;
+                outline: none;
             }
 
-            button.saturnnodes-settings-btn:hover {
-                background: var(--secondary-background-hover, #3f3f46) !important;
-                border-color: rgba(255, 255, 255, 0.24) !important;
-                color: var(--foreground, #ffffff) !important;
+            button.saturnnodes-settings-btn:hover:not(:disabled) {
+                background: #9e8565;
+                border-color: #c4a780;
+                transform: translateY(-1px);
+                box-shadow: 0 0 8px rgba(180, 140, 95, 0.35);
             }
 
-            button.saturnnodes-settings-btn:active {
-                background: var(--comfy-menu-bg, #1f1f23) !important;
+            button.saturnnodes-settings-btn:active:not(:disabled) {
+                transform: translateY(0);
+            }
+
+            button.saturnnodes-settings-btn.is-working {
+                opacity: 0.75;
+                cursor: wait;
+            }
+
+            button.saturnnodes-settings-btn.is-success {
+                background: #059669;
+                border-color: #34d399;
+                opacity: 1;
+                cursor: default;
+            }
+
+            button.saturnnodes-settings-btn.is-error {
+                background: #dc2626;
+                border-color: #f87171;
+                opacity: 1;
+                cursor: default;
+            }
+
+            /* Footer link hover styling (no inline handlers) */
+            a.saturnnodes-footer-link {
+                color: #decbb2;
+                text-decoration: underline;
+                text-decoration-color: rgba(222, 203, 178, 0.4);
+                text-underline-offset: 3px;
+                font-weight: 500;
+                font-size: 12px;
+                display: inline-flex;
+                align-items: center;
+                gap: 4px;
+                padding: 4px 10px;
+                border-radius: 6px;
+                background: rgba(255, 255, 255, 0.05);
+                border: 1px solid rgba(255, 255, 255, 0.12);
+                transition: color 0.2s ease, background-color 0.2s ease, border-color 0.2s ease;
+            }
+            a.saturnnodes-footer-link:hover {
+                color: #ffffff;
+                background: rgba(255, 255, 255, 0.12);
+                border-color: rgba(255, 255, 255, 0.25);
             }
 
             /* Secret API key / token input with inline show/hide eye toggle */
@@ -490,8 +513,13 @@ class SketchColorPicker {
         this.setupDrag(this.satBright, this.handleSatBrightChange.bind(this));
         this.setupDrag(this.hueSlider, this.handleHueChange.bind(this));
 
-        // Close on outside click
+        // Close on outside click (also clean up if swatch was detached)
+        this.openTimeoutId = null;
         this.closeHandler = (e) => {
+            if (!this.swatch.isConnected) {
+                this.close();
+                return;
+            }
             if (!this.popup.contains(e.target) && e.target !== this.swatch) {
                 this.close();
             }
@@ -513,19 +541,11 @@ class SketchColorPicker {
         };
 
         element.addEventListener('mousedown', (e) => {
+            if (e.button !== 0) return;
             e.preventDefault();
             onMove(e);
             document.addEventListener('mousemove', onMove);
             document.addEventListener('mouseup', onUp);
-        });
-
-        element.addEventListener('mousemove', (e) => {
-            if (e.buttons === 0) {
-                const rect = element.getBoundingClientRect();
-                const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-                const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
-                handler(x, y);
-            }
         });
     }
 
@@ -590,11 +610,19 @@ class SketchColorPicker {
             this.popup.style.marginTop = '0';
         }
         this.updateUI();
-        setTimeout(() => document.addEventListener('click', this.closeHandler), 0);
+        clearTimeout(this.openTimeoutId);
+        this.openTimeoutId = setTimeout(() => {
+            this.openTimeoutId = null;
+            if (this.isOpen && this.swatch.isConnected) {
+                document.addEventListener('click', this.closeHandler);
+            }
+        }, 0);
     }
 
     close() {
         this.isOpen = false;
+        clearTimeout(this.openTimeoutId);
+        this.openTimeoutId = null;
         this.popup.style.display = 'none';
         document.removeEventListener('click', this.closeHandler);
     }
@@ -643,11 +671,11 @@ class SketchColorPicker {
 /**
  * Custom renderer for Kikotools-style Sketch Color Picker
  */
-function renderSecretInputSetting(settingId, placeholder) {
+function renderSecretInputSetting(settingId, placeholder, onSave) {
     const EYE_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>`;
     const EYE_OFF_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" x2="22" y1="2" y2="22"/></svg>`;
 
-    return (name, setter, value) => {
+    return (name, _setter, value) => {
         const wrap = document.createElement("div");
         wrap.className = "saturnnodes-secret-input-wrap";
         wrap.id = settingId;
@@ -658,12 +686,18 @@ function renderSecretInputSetting(settingId, placeholder) {
         input.autocomplete = "off";
         input.spellcheck = false;
         input.placeholder = placeholder || "Enter token...";
-        input.value = typeof value === "string" ? value : "";
+        let lastCommitted = typeof value === "string" ? value.trim() : "";
+        input.value = lastCommitted;
 
         const commit = () => {
             const clean = (input.value || "").trim();
             if (clean !== input.value) input.value = clean;
-            setter(clean);
+            if (clean === lastCommitted) return;
+            lastCommitted = clean;
+            // Persist exclusively to the SaturnNodes backend .env (never into ComfyUI's own settings store)
+            if (typeof onSave === "function") {
+                onSave(clean);
+            }
         };
         input.addEventListener("change", commit);
         input.addEventListener("blur", commit);
@@ -739,51 +773,11 @@ function renderSketchColorSetting(settingId, defaultColor) {
  * Custom renderer for styled action buttons in ComfyUI Settings Modal.
  */
 function renderSettingButton(label, workingText, successText, onClickHandler) {
-    return (name, setter, value) => {
+    return () => {
         const btn = document.createElement("button");
         btn.type = "button";
         btn.textContent = label;
         btn.className = "saturnnodes-settings-btn";
-        btn.style.cssText = `
-            padding: 6px 16px !important;
-            min-height: 32px !important;
-            background: #8b7355 !important;
-            color: #ffffff !important;
-            border: 1px solid #a68a67 !important;
-            border-radius: 4px !important;
-            font-weight: 500 !important;
-            font-size: 13px !important;
-            cursor: pointer !important;
-            transition: all 0.15s ease !important;
-            outline: none !important;
-            min-width: max-content !important;
-            width: auto !important;
-            white-space: nowrap !important;
-            text-align: center !important;
-            box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25) !important;
-            line-height: 1.4 !important;
-            display: inline-flex !important;
-            align-items: center !important;
-            justify-content: center !important;
-            box-sizing: border-box !important;
-        `;
-
-        btn.onmouseover = () => {
-            if (!btn.disabled) {
-                btn.style.background = "#9e8565";
-                btn.style.borderColor = "#c4a780";
-                btn.style.transform = "translateY(-1px)";
-                btn.style.boxShadow = "0 0 8px rgba(180, 140, 95, 0.35)";
-            }
-        };
-        btn.onmouseout = () => {
-            if (!btn.disabled) {
-                btn.style.background = "#8b7355";
-                btn.style.borderColor = "#a68a67";
-                btn.style.transform = "translateY(0)";
-                btn.style.boxShadow = "0 1px 2px rgba(0, 0, 0, 0.25)";
-            }
-        };
 
         btn.onclick = async (e) => {
             e.preventDefault();
@@ -793,34 +787,28 @@ function renderSettingButton(label, workingText, successText, onClickHandler) {
             const originalText = btn.textContent;
             btn.disabled = true;
             btn.textContent = workingText;
-            btn.style.opacity = "0.75";
-            btn.style.cursor = "wait";
+            btn.classList.remove("is-success", "is-error");
+            btn.classList.add("is-working");
 
             try {
                 await onClickHandler();
+                btn.classList.remove("is-working");
+                btn.classList.add("is-success");
                 btn.textContent = successText;
-                btn.style.background = "#059669";
-                btn.style.borderColor = "#34d399";
                 setTimeout(() => {
                     btn.textContent = originalText;
                     btn.disabled = false;
-                    btn.style.opacity = "1";
-                    btn.style.cursor = "pointer";
-                    btn.style.background = "#8b7355";
-                    btn.style.borderColor = "#a68a67";
+                    btn.classList.remove("is-success", "is-error", "is-working");
                 }, 2000);
             } catch (err) {
                 console.error("[SaturnNodes Settings] Action failed:", err);
+                btn.classList.remove("is-working");
+                btn.classList.add("is-error");
                 btn.textContent = "❌ Failed";
-                btn.style.background = "#dc2626";
-                btn.style.borderColor = "#f87171";
                 setTimeout(() => {
                     btn.textContent = originalText;
                     btn.disabled = false;
-                    btn.style.opacity = "1";
-                    btn.style.cursor = "pointer";
-                    btn.style.background = "#8b7355";
-                    btn.style.borderColor = "#a68a67";
+                    btn.classList.remove("is-success", "is-error", "is-working");
                 }, 3000);
             }
         };
@@ -924,6 +912,9 @@ function getQueueHeightViewportLimit(viewportHeight, overlayTop = null) {
 
 app.registerExtension({
     name: "ComfyUI.SaturnNodes.Settings",
+    afterConfigureGraph() {
+        checkLoadedWorkflowForDisabledNodes(app.graph);
+    },
     async setup() {
         // Load .env-backed settings before registering defaults so the UI and
         // backend never disagree about effective values.
@@ -1055,13 +1046,7 @@ app.registerExtension({
             defaultValue: initialFullWidthTabs,
             tooltip: "Styles top workflow tabs like browser tabs and expands them to show the full workflow name when space permits, shrinking smoothly when many tabs are open.",
             onChange(value) {
-                const enabled = Boolean(value);
-                if (typeof localStorage !== "undefined") {
-                    try {
-                        localStorage.setItem("Comfy.Settings.SaturnNodes.🎨 UI Tweaks.01_FullWidthWorkflowTabs", JSON.stringify(enabled));
-                    } catch (_) {}
-                }
-                applyFullWidthWorkflowTabs(enabled);
+                applyFullWidthWorkflowTabs(Boolean(value));
             }
         });
 
@@ -1075,13 +1060,7 @@ app.registerExtension({
             defaultValue: initialColoredTabs,
             tooltip: "Gives each open workflow tab its own subtle, desaturated pastel-gray tint so tabs are easy to tell apart without being distracting.",
             onChange(value) {
-                const enabled = Boolean(value);
-                if (typeof localStorage !== "undefined") {
-                    try {
-                        localStorage.setItem("Comfy.Settings.SaturnNodes.🎨 UI Tweaks.02_ColoredWorkflowTabs", JSON.stringify(enabled));
-                    } catch (_) {}
-                }
-                applyColoredWorkflowTabs(enabled);
+                applyColoredWorkflowTabs(Boolean(value));
             }
         });
 
@@ -1093,13 +1072,7 @@ app.registerExtension({
             defaultValue: initialAdaptiveAssetsAr,
             tooltip: "Adapts each Assets grid row's thumbnail aspect ratio to match the images in that row (e.g. 9:16 or 16:9) instead of forcing 1:1 squares with empty letterbox bars.",
             onChange(value) {
-                const enabled = Boolean(value);
-                if (typeof localStorage !== "undefined") {
-                    try {
-                        localStorage.setItem("Comfy.Settings.SaturnNodes.🎨 UI Tweaks.03_AdaptiveAssetsAspectRatio", JSON.stringify(enabled));
-                    } catch (_) {}
-                }
-                window.dispatchEvent(new CustomEvent("saturnnodes:assets-ar-change", { detail: { enabled } }));
+                window.dispatchEvent(new CustomEvent("saturnnodes:assets-ar-change", { detail: { enabled: Boolean(value) } }));
             }
         });
 
@@ -1110,12 +1083,7 @@ app.registerExtension({
             type: "boolean",
             defaultValue: getInitialSetting("SaturnNodes.🖼️ Visual Loaders.00_EnableCustomColors", false),
             tooltip: "Applies custom amber colors to SaturnNodes on the canvas. When disabled (default), nodes use default ComfyUI colors.",
-            onChange(value) {
-                if (typeof localStorage !== "undefined") {
-                    try {
-                        localStorage.setItem("Comfy.Settings.SaturnNodes.🖼️ Visual Loaders.00_EnableCustomColors", JSON.stringify(Boolean(value)));
-                    } catch (_) {}
-                }
+            onChange() {
                 updateAllSaturnNodeColors();
             }
         });
@@ -1129,12 +1097,7 @@ app.registerExtension({
             render: renderTitleColor,
             defaultValue: getInitialSetting("SaturnNodes.🖼️ Visual Loaders.00_CustomNodeHeaderColor", "#6a3f20"),
             tooltip: "Title / header bar color for SaturnNodes on canvas when custom colors are enabled.",
-            onChange(value) {
-                if (typeof localStorage !== "undefined") {
-                    try {
-                        localStorage.setItem("Comfy.Settings.SaturnNodes.🖼️ Visual Loaders.00_CustomNodeHeaderColor", JSON.stringify(value));
-                    } catch (_) {}
-                }
+            onChange() {
                 updateAllSaturnNodeColors();
             }
         });
@@ -1148,32 +1111,27 @@ app.registerExtension({
             render: renderBgColor,
             defaultValue: getInitialSetting("SaturnNodes.🖼️ Visual Loaders.00_CustomNodeBgColor", "#472a15"),
             tooltip: "Body background color for SaturnNodes on canvas when custom colors are enabled.",
-            onChange(value) {
-                if (typeof localStorage !== "undefined") {
-                    try {
-                        localStorage.setItem("Comfy.Settings.SaturnNodes.🖼️ Visual Loaders.00_CustomNodeBgColor", JSON.stringify(value));
-                    } catch (_) {}
-                }
+            onChange() {
                 updateAllSaturnNodeColors();
             }
         });
 
         // 1.1 Civitai API Key (masked by default with eye toggle)
-        const renderCivitaiKey = renderSecretInputSetting("SaturnNodes.🖼️ Visual Loaders.01_CivitaiApiKey", "Civitai API Key");
+        const renderCivitaiKey = renderSecretInputSetting(
+            "SaturnNodes.🖼️ Visual Loaders.01_CivitaiApiKey",
+            "Civitai API Key",
+            (cleanKey) => postSaturnNodesSettings({ civitai_api_key: cleanKey })
+        );
         app.ui.settings.addSetting({
             id: "SaturnNodes.🖼️ Visual Loaders.01_CivitaiApiKey",
             name: "Civitai API Key",
             type: renderCivitaiKey,
             render: renderCivitaiKey,
             defaultValue: getInitialSetting("SaturnNodes.🖼️ Visual Loaders.01_CivitaiApiKey", ""),
-            tooltip: "Optional. Civitai SHA256 search works publicly without a key for normal models. Only needed for NSFW/private models or higher rate limits. Whitespace is automatically stripped.",
-            onChange(value) {
-                const cleanKey = (value || "").trim();
-                postSaturnNodesSettings({ civitai_api_key: cleanKey });
-            }
+            tooltip: "Optional. Civitai SHA256 search works publicly without a key for normal models. Only needed for NSFW/private models or higher rate limits. Whitespace is automatically stripped."
         });
 
-        // 1.2 Enable Civitai Auto-Scraping Toggle (default: true)
+        // 1.2 Enable Civitai Auto-Scraping Toggle (default: false)
         app.ui.settings.addSetting({
             id: "SaturnNodes.🖼️ Visual Loaders.02_EnableCivitaiScraping",
             name: "Enable Civitai Auto-Scraping",
@@ -1186,18 +1144,18 @@ app.registerExtension({
         });
 
         // 1.3 TMDB Access Token (masked by default with eye toggle)
-        const renderTmdbKey = renderSecretInputSetting("SaturnNodes.🖼️ Visual Loaders.03_TMDBApiKey", "TMDB Access Token");
+        const renderTmdbKey = renderSecretInputSetting(
+            "SaturnNodes.🖼️ Visual Loaders.03_TMDBApiKey",
+            "TMDB Access Token",
+            (cleanKey) => postSaturnNodesSettings({ tmdb_api_key: cleanKey })
+        );
         app.ui.settings.addSetting({
             id: "SaturnNodes.🖼️ Visual Loaders.03_TMDBApiKey",
             name: "TMDB Access Token",
             type: renderTmdbKey,
             render: renderTmdbKey,
             defaultValue: getInitialSetting("SaturnNodes.🖼️ Visual Loaders.03_TMDBApiKey", ""),
-            tooltip: "Optional. Accepts TMDB v3 API keys or TMDB v4 Read Access Tokens (eyJ...). Used for actor and media preview image lookup. Whitespace is automatically stripped.",
-            onChange(value) {
-                const cleanKey = (value || "").trim();
-                postSaturnNodesSettings({ tmdb_api_key: cleanKey });
-            }
+            tooltip: "Optional. Accepts TMDB v3 API keys or TMDB v4 Read Access Tokens (eyJ...). Used for actor and media preview image lookup. Whitespace is automatically stripped."
         });
 
         // 1.4 Enable TMDB Auto-Scraping Toggle (default: false)
@@ -1248,7 +1206,7 @@ app.registerExtension({
                 nodes.forEach((node) => {
                     const picker = node?._saturnCharacterPicker;
                     if (picker && typeof picker.refreshRankBorders === "function") {
-                        picker.render?.();
+                        picker.refreshRankBorders();
                     }
                 });
             }
@@ -1257,6 +1215,9 @@ app.registerExtension({
         // 1.6 Reset Scrapes Cache Button
         const renderScrapesCacheBtn = renderSettingButton("🗑️ Clear Scrapes Cache", "⏳ Clearing...", "✅ Cache Reset!", async () => {
             const resp = await authenticatedFetch("/saturnnodes/scrapes/clear", { method: "POST" });
+            if (!resp || !resp.ok) {
+                throw new Error(`HTTP ${resp?.status || "?"}: Failed to reset scrapes cache`);
+            }
             const data = await resp.json();
             if (data && data.status === "ok") {
                 return data;
@@ -1278,6 +1239,10 @@ app.registerExtension({
                 onClick: async () => {
                     try {
                         const resp = await authenticatedFetch("/saturnnodes/scrapes/clear", { method: "POST" });
+                        if (!resp || !resp.ok) {
+                            alert(`SaturnNodes: Failed to reset cache (HTTP ${resp?.status || "?"}).`);
+                            return;
+                        }
                         const data = await resp.json();
                         if (data && data.status === "ok") {
                             alert("SaturnNodes: Failed scrapes cache successfully reset!");
@@ -1297,27 +1262,7 @@ app.registerExtension({
             name: "Disable Thumbnail Downscaling (Serve Raw)",
             type: "boolean",
             defaultValue: getInitialSetting("SaturnNodes.🖼️ Visual Loaders.07_BypassThumbnailDownscaling", false),
-            tooltip: "When enabled, serves full-resolution original preview images directly without generating downscaled WebP thumbnails. Default is disabled (downscaled WebP thumbnails enabled for faster UI rendering).",
-            onChange(value) {
-                if (typeof localStorage !== "undefined") {
-                    try {
-                        localStorage.setItem("Comfy.Settings.SaturnNodes.🖼️ Visual Loaders.07_BypassThumbnailDownscaling", JSON.stringify(Boolean(value)));
-                    } catch (_) {}
-                }
-            }
-        });
-
-        // 3.8 Visual Image Loader Metadata Scan Limit
-        app.ui.settings.addSetting({
-            id: "SaturnNodes.🖼️ Visual Loaders.08_ImageMetadataScanLimit",
-            name: "Image Loader Metadata Scan Limit",
-            type: "number",
-            defaultValue: getInitialSetting("SaturnNodes.🖼️ Visual Loaders.08_ImageMetadataScanLimit", 128),
-            tooltip: "How many of the newest images in a folder are scanned for embedded prompts in the Visual Image Loader (0 disables metadata extraction, max 2000).",
-            onChange(value) {
-                const limit = Math.max(0, Math.min(2000, parseInt(value, 10) || 0));
-                postSaturnNodesSettings({ image_loader_metadata_limit: limit });
-            }
+            tooltip: "When enabled, serves full-resolution original preview images directly without generating downscaled WebP thumbnails. Default is disabled (downscaled WebP thumbnails enabled for faster UI rendering)."
         });
 
         // =========================================================================
@@ -1332,21 +1277,9 @@ app.registerExtension({
             defaultValue: getInitialSetting("SaturnNodes.👁️ Live Preview.01_EnableFloatingDock", true),
             tooltip: "Adds a floating picture-in-picture Live Latent preview dock to the bottom-right corner and a toggle button to the canvas toolbar.",
             onChange(value) {
-                if (typeof localStorage !== "undefined") {
-                    try {
-                        localStorage.setItem("Comfy.Settings.SaturnNodes.👁️ Live Preview.01_EnableFloatingDock", JSON.stringify(Boolean(value)));
-                    } catch (_) {}
-                }
-                const btn = document.getElementById("saturn-floating-dock-btn");
-                const dock = document.getElementById("saturn-latent-floating-dock");
-                if (btn) btn.style.display = value ? "inline-flex" : "none";
-                if (dock) {
-                    if (value) {
-                        dock.classList.remove("saturn-dock-hidden");
-                    } else {
-                        dock.classList.add("saturn-dock-hidden");
-                    }
-                }
+                try {
+                    window.dispatchEvent(new CustomEvent("saturnnodes:dock-mode-change", { detail: { enabled: Boolean(value) } }));
+                } catch (_) {}
             }
         });
 
@@ -1362,12 +1295,15 @@ app.registerExtension({
             defaultValue: initialMaxWidth,
             tooltip: "Maximum width limit (in pixels) for the floating live preview dock (100px to 2000px, 1px steps). Drag the dock's top-left corner to set any box size; the dock itself always matches the exact latent aspect ratio without distortion.",
             onChange(value) {
-                const num = parseInt(value, 10) || 280;
-                if (typeof localStorage !== "undefined") {
-                    try {
-                        localStorage.setItem("Comfy.Settings.SaturnNodes.👁️ Live Preview.02a_FloatingDockMaxWidth", JSON.stringify(num));
-                    } catch (_) {}
-                }
+                const parsed = parseInt(value, 10);
+                if (!Number.isFinite(parsed)) return;
+                const num = Math.max(100, Math.min(2000, parsed));
+                try {
+                    localStorage.removeItem(`Comfy.SaturnNodes.DockSize.${getScreenProfileKey()}`);
+                } catch (_) {}
+                try {
+                    window.dispatchEvent(new CustomEvent("saturnnodes:dock-size-change", { detail: { maxW: num } }));
+                } catch (_) {}
             }
         });
 
@@ -1383,12 +1319,15 @@ app.registerExtension({
             defaultValue: initialMaxHeight,
             tooltip: "Maximum height limit (in pixels) for the floating live preview dock (100px to 2000px, 1px steps). Drag the dock's top-left corner to set any box size; the dock itself always matches the exact latent aspect ratio without distortion.",
             onChange(value) {
-                const num = parseInt(value, 10) || 280;
-                if (typeof localStorage !== "undefined") {
-                    try {
-                        localStorage.setItem("Comfy.Settings.SaturnNodes.👁️ Live Preview.02b_FloatingDockMaxHeight", JSON.stringify(num));
-                    } catch (_) {}
-                }
+                const parsed = parseInt(value, 10);
+                if (!Number.isFinite(parsed)) return;
+                const num = Math.max(100, Math.min(2000, parsed));
+                try {
+                    localStorage.removeItem(`Comfy.SaturnNodes.DockSize.${getScreenProfileKey()}`);
+                } catch (_) {}
+                try {
+                    window.dispatchEvent(new CustomEvent("saturnnodes:dock-size-change", { detail: { maxH: num } }));
+                } catch (_) {}
             }
         });
 
@@ -1404,14 +1343,6 @@ app.registerExtension({
                 "Keep Dock Visible: always show the dock. " +
                 "View Image: after a run finishes, show the decoded final output image until the next run's first latent.",
             onChange(value) {
-                if (typeof localStorage !== "undefined") {
-                    try {
-                        localStorage.setItem(
-                            "Comfy.Settings.SaturnNodes.👁️ Live Preview.03_DockModeWhenIdle",
-                            JSON.stringify(String(value))
-                        );
-                    } catch (_) {}
-                }
                 try {
                     window.dispatchEvent(new CustomEvent("saturnnodes:dock-mode-change", { detail: { mode: value } }));
                 } catch (_) {}
@@ -1437,6 +1368,9 @@ app.registerExtension({
         // 2.2 Reset Prompt Iterator Queues Now
         const renderResetQueuesBtn = renderSettingButton("🔄 Reset All Queues", "⏳ Resetting...", "✅ State Reset!", async () => {
             const resp = await authenticatedFetch("/saturnnodes/prompt_iterator/clear", { method: "POST" });
+            if (!resp || !resp.ok) {
+                throw new Error(`HTTP ${resp?.status || "?"}: Failed to clear prompt iterator state`);
+            }
             const data = await resp.json();
             if (data && data.status === "ok") {
                 return data;
@@ -1458,6 +1392,10 @@ app.registerExtension({
                 onClick: async () => {
                     try {
                         const resp = await authenticatedFetch("/saturnnodes/prompt_iterator/clear", { method: "POST" });
+                        if (!resp || !resp.ok) {
+                            alert(`SaturnNodes: Failed to reset queues (HTTP ${resp?.status || "?"}).`);
+                            return;
+                        }
                         const data = await resp.json();
                         if (data && data.status === "ok") {
                             alert("SaturnNodes: Prompt Iterator queues successfully reset!");
@@ -1609,11 +1547,6 @@ app.registerExtension({
         });
 
         // 4.8 Visible Queue Items (Height Limit) with Per-Resolution Memory & Direct Resize Handle
-        const getScreenProfileKey = () => {
-            if (typeof window === "undefined" || !window.screen) return "default";
-            return `${window.screen.width}x${window.screen.height}`;
-        };
-
         const getEffectiveQueueHeight = () => {
             try {
                 const saved = localStorage.getItem(`Comfy.SaturnNodes.QueueHeight.${getScreenProfileKey()}`);
@@ -1690,21 +1623,18 @@ app.registerExtension({
         // style recalculation and made resizing extremely laggy.
         const applyQueueOverlayHeight = (val) => {
             const overlay = document.querySelector('[data-testid="queue-progress-overlay"]');
+            if (!overlay) return;
             // Never allow a stored height from a larger monitor/window to
             // overflow the current viewport. The available space is measured
             // from the overlay's own top edge when it is already mounted.
             saturnQueueHeightPx = clampQueueHeight(val, getAvailableQueueHeight(overlay));
 
-            const lists = overlay
-                ? Array.from(overlay.querySelectorAll(".comfy-list"))
-                : Array.from(document.querySelectorAll(".comfy-list"));
+            const lists = Array.from(overlay.querySelectorAll(".comfy-list"));
 
-            if (overlay) {
-                if (saturnQueueHeightPx > 0) {
-                    overlay.style.setProperty("max-height", `${saturnQueueHeightPx}px`, "important");
-                } else {
-                    overlay.style.removeProperty("max-height");
-                }
+            if (saturnQueueHeightPx > 0) {
+                overlay.style.setProperty("max-height", `${saturnQueueHeightPx}px`, "important");
+            } else {
+                overlay.style.removeProperty("max-height");
             }
             for (const listEl of lists) {
                 listEl.style.setProperty("overflow-y", "auto", "important");
@@ -1827,7 +1757,24 @@ app.registerExtension({
         const existingQueueOverlay = document.querySelector('[data-testid="queue-progress-overlay"]');
         if (existingQueueOverlay) attachQueueResizeHandle(existingQueueOverlay);
 
-        const queueOverlayObserver = new MutationObserver(() => {
+        const QUEUE_OVERLAY_SELECTOR = '[data-testid="queue-progress-overlay"], .comfy-list';
+        const mutationTouchesQueueOverlay = (mutations) => {
+            for (const m of mutations) {
+                if (m.type !== "childList") continue;
+                if (m.target?.nodeType === 1 && (m.target.matches?.(QUEUE_OVERLAY_SELECTOR) || m.target.closest?.('[data-testid="queue-progress-overlay"]'))) {
+                    return true;
+                }
+                for (const node of m.addedNodes || []) {
+                    if (node.nodeType === 1 && (node.matches?.(QUEUE_OVERLAY_SELECTOR) || node.querySelector?.(QUEUE_OVERLAY_SELECTOR))) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+
+        const queueOverlayObserver = new MutationObserver((mutations) => {
+            if (!mutationTouchesQueueOverlay(mutations)) return;
             const overlay = document.querySelector('[data-testid="queue-progress-overlay"]');
             if (overlay) {
                 attachQueueResizeHandle(overlay);
@@ -1843,7 +1790,6 @@ app.registerExtension({
         // Listen for screen/window size changes. The height is clamped to the
         // new available space, and the per-screen value is restored when the
         // window moves to another monitor.
-        let lastScreenKey = getScreenProfileKey();
         let queueResizeFrame = 0;
         const scheduleQueueHeightReapply = () => {
             if (queueResizeFrame) return;
@@ -1855,13 +1801,7 @@ app.registerExtension({
                 ? requestAnimationFrame(run)
                 : setTimeout(run, 16);
         };
-        window.addEventListener("resize", () => {
-            const currentKey = getScreenProfileKey();
-            if (currentKey !== lastScreenKey) {
-                lastScreenKey = currentKey;
-            }
-            scheduleQueueHeightReapply();
-        });
+        window.addEventListener("resize", scheduleQueueHeightReapply);
 
         const initialQueueHeight = getEffectiveQueueHeight();
         applyQueueOverlayHeight(initialQueueHeight);
@@ -1964,7 +1904,8 @@ app.registerExtension({
             defaultValue: getInitialSetting("SaturnNodes.🖼️ Assets Restore.02_RestoredAssetsCount", 64),
             tooltip: "Number of newest images from the output folder to restore into the Assets / History pane on launch (default: 64).",
             onChange(value) {
-                const count = parseInt(value, 10) || 64;
+                const parsed = parseInt(value, 10);
+                const count = Number.isFinite(parsed) ? Math.max(0, Math.min(10000, parsed)) : 64;
                 postSaturnNodesSettings({ restore_assets_count: count });
             }
         });
@@ -2033,31 +1974,14 @@ app.registerExtension({
         // =========================================================================
 
         // 7.1 Export Debug Profile Button
-        const handleExportProfile = async () => {
+        const exportDebugProfile = async () => {
             const approved = confirm("🪐 ComfyUI-SaturnNodes Diagnostics Export\n\nExport system diagnostics for troubleshooting?\n\nNOTE: Sensitive API keys, tokens, file paths, and private prompt texts are automatically stripped and NEVER exported.");
-            if (!approved) return;
+            if (!approved) return false;
 
-            try {
-                const resp = await api.fetchApi("/saturnnodes/debug/export");
-                const data = await resp.json();
-                const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
-                const url = URL.createObjectURL(blob);
-                const a = document.createElement("a");
-                a.href = url;
-                a.download = `saturnnodes_debug_profile_${new Date().toISOString().slice(0, 10)}.json`;
-                document.body.appendChild(a);
-                a.click();
-                document.body.removeChild(a);
-                URL.revokeObjectURL(url);
-                alert("✅ Diagnostics profile exported successfully! You can attach the downloaded JSON file to your bug report or GitHub issue.");
-            } catch (e) {
-                console.error("[SaturnNodes] Error exporting debug profile:", e);
-                alert("❌ Failed to export debug profile: " + e.message);
-            }
-        };
-
-        const renderExportProfileBtn = renderSettingButton("📥 Export Debug Profile", "⏳ Exporting...", "✅ Exported!", async () => {
             const resp = await api.fetchApi("/saturnnodes/debug/export");
+            if (!resp || !resp.ok) {
+                throw new Error(`HTTP ${resp?.status || "?"}: Failed to export debug profile`);
+            }
             const data = await resp.json();
             const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
             const url = URL.createObjectURL(blob);
@@ -2067,7 +1991,24 @@ app.registerExtension({
             document.body.appendChild(a);
             a.click();
             document.body.removeChild(a);
-            URL.revokeObjectURL(url);
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+            return true;
+        };
+
+        const handleExportProfile = async () => {
+            try {
+                const ok = await exportDebugProfile();
+                if (ok) {
+                    alert("✅ Diagnostics profile exported successfully! You can attach the downloaded JSON file to your bug report or GitHub issue.");
+                }
+            } catch (e) {
+                console.error("[SaturnNodes] Error exporting debug profile:", e);
+                alert("❌ Failed to export debug profile: " + e.message);
+            }
+        };
+
+        const renderExportProfileBtn = renderSettingButton("📥 Export Debug Profile", "⏳ Exporting...", "✅ Exported!", async () => {
+            await exportDebugProfile();
         });
 
         app.ui.settings.addSetting({
@@ -2093,7 +2034,7 @@ app.registerExtension({
             id: "SaturnNodes.🎨 Batch Queue.01_ShowBatchLines",
             name: "Show Batch Queue 1D Lines",
             type: "boolean",
-            defaultValue: getInitialSetting("SaturnNodes.🎨 Batch Queue.01_ShowBatchLines", getInitialSetting("SaturnNodes.BatchQueue.Enabled", true)),
+            defaultValue: getInitialSetting("SaturnNodes.🎨 Batch Queue.01_ShowBatchLines", true),
             tooltip: "Renders 1D git-graph style colored lines indicating batch groupings and contiguous segments on queued items."
         });
 
@@ -2102,7 +2043,7 @@ app.registerExtension({
             id: "SaturnNodes.🎨 Batch Queue.02_SnapshotGuard",
             name: "Batch Graph Snapshot Guard",
             type: "boolean",
-            defaultValue: getInitialSetting("SaturnNodes.🎨 Batch Queue.02_SnapshotGuard", getInitialSetting("SaturnNodes.BatchQueue.SnapshotGuard", true)),
+            defaultValue: getInitialSetting("SaturnNodes.🎨 Batch Queue.02_SnapshotGuard", true),
             tooltip: "Snapshots prompt text, LoRA selections and node inputs when you click Queue (or when a batch is queued behind an in-flight submission), so edits made while ComfyUI is still loading cannot corrupt already queued prompts. Random seeds continue to randomize."
         });
 
@@ -2183,46 +2124,42 @@ app.registerExtension({
         // =========================================================================
         await fetchDisabledNodes();
 
-        const defaultSaturnNodeDefinitions = [
-            // Loaders
-            { key: "FolderLoraLoader", name: "Loaders / LoRA Loader (Folder)", desc: "🪐 📁 LoRA Loader (Folder)" },
-            { key: "FolderLoraLoaderPretty", name: "Loaders / LoRA Loader (Pretty)", desc: "🪐 ✨ LoRA Loader (Pretty)" },
-            { key: "LoadRecentOutputs", name: "Loaders / Recent Outputs", desc: "🪐 ⏱️ Recent Outputs" },
-            { key: "TextLoraFinder", name: "Loaders / Text LoRA Finder & Loader", desc: "🪐 🔎 Text LoRA Finder & Loader" },
-            { key: "VisualImageLoader", name: "Loaders / Visual Image Loader", desc: "🪐 📷 Visual Image Loader" },
-            { key: "VisualLoraLoader", name: "Loaders / Visual LoRA Loader", desc: "🪐 🖼️ Visual LoRA Loader" },
+        const defaultNodeMetadata = {
+            FolderLoraLoader: { name: "Loaders / LoRA Loader (Folder)", desc: "🪐 📁 LoRA Loader (Folder)" },
+            FolderLoraLoaderPretty: { name: "Loaders / LoRA Loader (Pretty)", desc: "🪐 ✨ LoRA Loader (Pretty)" },
+            LoadRecentOutputs: { name: "Loaders / Recent Outputs", desc: "🪐 ⏱️ Recent Outputs" },
+            TextLoraFinder: { name: "Loaders / Text LoRA Finder & Loader", desc: "🪐 🔎 Text LoRA Finder & Loader" },
+            VisualLoraLoader: { name: "Loaders / Visual LoRA Loader", desc: "🪐 🖼️ Visual LoRA Loader" },
+            CharacterPresetPicker: { name: "Loaders / Character Preset Picker", desc: "🪐 🧑 Character Preset Picker" },
+            ApplyCharacterLoRAs: { name: "Loaders / Apply Character LoRAs", desc: "🪐 🎭 Apply Character LoRAs" },
+            LoadImageFromFolder: { name: "Automation / Load Image From Folder", desc: "🪐 📂 Load Image From Folder" },
+            RunLocalFileNode: { name: "Automation / Run Local File", desc: "🪐 ⚡ Run Local File" },
+            PreviewLatentLive: { name: "Previews / Live Latent Preview", desc: "🪐 👁️ Live Latent Preview" },
+            SaturnStereo3D: { name: "3D & Previews / Stereoscopic 3D Generator", desc: "🪐 👓 Stereoscopic 3D Generator" },
+            MultiTextReplacer: { name: "Utils / Multi Text Replacer", desc: "🪐 🔤 Multi Text Replacer" },
+            PreviewImageSizeAspectRatio: { name: "Utils / Preview Image Size & Aspect Ratio", desc: "🪐 📐 Preview Image Size & Aspect Ratio" },
+            PromptCounter: { name: "Utils / Prompt Counter", desc: "🪐 📝 Prompt Counter" },
+            PromptQueueIterator: { name: "Utils / Prompt Queue Iterator", desc: "🪐 🔄 Prompt Queue Iterator" },
+            SaturnDecision: { name: "Utils / Saturn Decision", desc: "🪐 ⏸️ Saturn Decision" },
+            TextAspectRatioFinder: { name: "Utils / Text Aspect Ratio Finder", desc: "🪐 📐 Text Aspect Ratio Finder" },
+            SaturnTextSplit: { name: "Utils / Text Split", desc: "🪐 ✂️ Text Split" }
+        };
 
-            // Automation
-            { key: "LoadImageFromFolder", name: "Automation / Load Image From Folder", desc: "🪐 📂 Load Image From Folder" },
-            { key: "RunLocalFileNode", name: "Automation / Run Local File", desc: "🪐 ⚡ Run Local File" },
-
-            // Previews
-            { key: "PreviewLatentLive", name: "Previews / Live Latent Preview", desc: "🪐 👁️ Live Latent Preview" },
-
-            // 3D & Previews
-            { key: "SaturnStereo3D", name: "3D & Previews / Stereoscopic 3D Generator", desc: "🪐 👓 Stereoscopic 3D Generator" },
-
-            // Utils
-            { key: "MultiTextReplacer", name: "Utils / Multi Text Replacer", desc: "🪐 🔤 Multi Text Replacer" },
-            { key: "PreviewImageSizeAspectRatio", name: "Utils / Preview Image Size & Aspect Ratio", desc: "🪐 📐 Preview Image Size & Aspect Ratio" },
-            { key: "PromptCounter", name: "Utils / Prompt Counter", desc: "🪐 📝 Prompt Counter" },
-            { key: "PromptQueueIterator", name: "Utils / Prompt Queue Iterator", desc: "🪐 🔄 Prompt Queue Iterator" },
-            { key: "SaturnDecision", name: "Utils / Saturn Decision", desc: "🪐 ⏸️ Saturn Decision" },
-            { key: "TextAspectRatioFinder", name: "Utils / Text Aspect Ratio Finder", desc: "🪐 📐 Text Aspect Ratio Finder" },
-            { key: "SaturnTextSplit", name: "Utils / Text Split", desc: "🪐 ✂️ Text Split" }
-        ];
+        const defaultSaturnNodeDefinitions = Array.from(SATURN_NODE_TYPES).map((key) => ({
+            key,
+            name: defaultNodeMetadata[key]?.name || key,
+            desc: defaultNodeMetadata[key]?.desc || `🪐 ${key}`
+        }));
 
         const saturnNodeDefinitions = (_nodesInfoCache && Array.isArray(_nodesInfoCache) && _nodesInfoCache.length > 0)
-            ? _nodesInfoCache
+            ? _nodesInfoCache.filter((n) => n && SATURN_NODE_TYPES.has(n.key))
             : defaultSaturnNodeDefinitions;
 
-        saturnNodeDefinitions.forEach((node, index) => {
-            const numStr = String(index + 1).padStart(2, "0");
-            const settingId = `SaturnNodes.🧩 Node Management.${numStr}_${node.key}`;
-            const legacySettingId = `SaturnNodes.🧩 Node Management.${numStr}_Enable_${node.key}`;
+        saturnNodeDefinitions.forEach((node) => {
+            const settingId = `SaturnNodes.🧩 Node Management.${node.key}`;
 
             const isInitialDisabled = _disabledNodesCache ? _disabledNodesCache.has(node.key) : false;
-            const defaultValue = isInitialDisabled ? false : getInitialSetting(settingId, getInitialSetting(legacySettingId, true));
+            const defaultValue = isInitialDisabled ? false : getInitialSetting(settingId, true);
 
             app.ui.settings.addSetting({
                 id: settingId,
@@ -2231,12 +2168,6 @@ app.registerExtension({
                 defaultValue: defaultValue,
                 tooltip: `Enables or disables ${node.desc}. When disabled, the node is hidden from the node search menu (requires server restart to take effect).`,
                 onChange(value) {
-                    if (typeof localStorage !== "undefined") {
-                        try {
-                            localStorage.setItem(`Comfy.Settings.${settingId}`, JSON.stringify(Boolean(value)));
-                            localStorage.setItem(`Comfy.Settings.${legacySettingId}`, JSON.stringify(Boolean(value)));
-                        } catch (_) {}
-                    }
                     updateNodeDisabledState(node.key, Boolean(value));
                 }
             });
@@ -2291,13 +2222,13 @@ function setupSettingsFooterObserver() {
                 <span style="font-size: 11px; padding: 2px 7px; border-radius: 4px; background: rgba(180, 140, 95, 0.18); color: #decbb2; border: 1px solid rgba(180, 140, 95, 0.35);">v2.7.0 (dev)</span>
             </div>
             <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
-                <a href="https://github.com/KOFiblto/ComfyUI-SaturnNodes" target="_blank" rel="noopener noreferrer" style="color: #decbb2; text-decoration: underline; text-decoration-color: rgba(222, 203, 178, 0.4); text-underline-offset: 3px; font-weight: 500; font-size: 12px; display: inline-flex; align-items: center; gap: 4px; padding: 4px 10px; border-radius: 6px; background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.12); transition: all 0.2s ease;" onmouseover="this.style.color='#ffffff'; this.style.background='rgba(255,255,255,0.12)'; this.style.borderColor='rgba(255,255,255,0.25)';" onmouseout="this.style.color='#decbb2'; this.style.background='rgba(255,255,255,0.05)'; this.style.borderColor='rgba(255,255,255,0.12)';">
+                <a class="saturnnodes-footer-link" href="https://github.com/KOFiblto/ComfyUI-SaturnNodes" target="_blank" rel="noopener noreferrer">
                     ${githubSvg} Repository
                 </a>
-                <a href="https://github.com/KOFiblto" target="_blank" rel="noopener noreferrer" style="color: #decbb2; text-decoration: underline; text-decoration-color: rgba(222, 203, 178, 0.4); text-underline-offset: 3px; font-weight: 500; font-size: 12px; display: inline-flex; align-items: center; gap: 4px; padding: 4px 10px; border-radius: 6px; background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.12); transition: all 0.2s ease;" onmouseover="this.style.color='#ffffff'; this.style.background='rgba(255,255,255,0.12)'; this.style.borderColor='rgba(255,255,255,0.25)';" onmouseout="this.style.color='#decbb2'; this.style.background='rgba(255,255,255,0.05)'; this.style.borderColor='rgba(255,255,255,0.12)';">
+                <a class="saturnnodes-footer-link" href="https://github.com/KOFiblto" target="_blank" rel="noopener noreferrer">
                     ${githubSvg} Author (@KOFiblto)
                 </a>
-                <a href="https://github.com/KOFiblto/ComfyUI-SaturnNodes#%EF%B8%8F-comfyui-settings-menu-reference" target="_blank" rel="noopener noreferrer" style="color: #decbb2; text-decoration: underline; text-decoration-color: rgba(222, 203, 178, 0.4); text-underline-offset: 3px; font-weight: 500; font-size: 12px; display: inline-flex; align-items: center; gap: 4px; padding: 4px 10px; border-radius: 6px; background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.12); transition: all 0.2s ease;" onmouseover="this.style.color='#ffffff'; this.style.background='rgba(255,255,255,0.12)'; this.style.borderColor='rgba(255,255,255,0.25)';" onmouseout="this.style.color='#decbb2'; this.style.background='rgba(255,255,255,0.05)'; this.style.borderColor='rgba(255,255,255,0.12)';">
+                <a class="saturnnodes-footer-link" href="https://github.com/KOFiblto/ComfyUI-SaturnNodes#%EF%B8%8F-comfyui-settings-menu-reference" target="_blank" rel="noopener noreferrer">
                     <span>📖</span> Settings Guide
                 </a>
             </div>
@@ -2359,17 +2290,10 @@ function setupSettingsFooterObserver() {
 
     try {
         // Shallow body observer (settings dialog mounts/unmounts as a direct child);
-        // only run updateFooter when a dialog is open or was just closed — no 500ms poll!
+        // only run updateFooter when a dialog is open or was just closed — no poll!
         const observer = new MutationObserver(() => {
             updateFooter();
         });
         observer.observe(document.body, { childList: true, subtree: false });
     } catch (_) {}
-
-    // Lightweight 2s fallback only while a settings dialog is actually mounted
-    setInterval(() => {
-        if (document.querySelector('[data-testid="settings-dialog"], [role="dialog"]')) {
-            updateFooter();
-        }
-    }, 2000);
 }

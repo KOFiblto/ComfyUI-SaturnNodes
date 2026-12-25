@@ -11,24 +11,78 @@ if (!document.querySelector(`link[href="${stylePath}"]`)) {
     document.head.appendChild(link);
 }
 
+const HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
+
+function getValidHex(value, fallback) {
+    if (typeof value === "string" && HEX_COLOR_RE.test(value.trim())) {
+        return value.trim();
+    }
+    return fallback;
+}
+
+function readUiSetting(id, fallback) {
+    try {
+        if (typeof app?.ui?.settings?.getSettingValue === "function") {
+            const val = app.ui.settings.getSettingValue(id);
+            if (val !== undefined && val !== null) return val;
+        }
+        if (typeof app?.ui?.settings?.get === "function") {
+            const val = app.ui.settings.get(id);
+            if (val !== undefined && val !== null) return val;
+        }
+    } catch (_) {}
+    return fallback;
+}
+
 class PauseQueueUI {
     constructor() {
         this.state = {
-            paused: true,
+            paused: false,
             mode: "after_finish",
-            waiting: true
+            waiting: false
         };
         this.groupEl = null;
         this.menuEl = null;
         this.menuOpen = false;
+        this.inFlight = false;
 
         this.init();
     }
 
     init() {
+        this.applyThemeSettings();
         this.fetchStatus().catch(() => {});
         this.setupWebSocket();
         this.startObserver();
+    }
+
+    applyThemeSettings() {
+        const unpausedColor = getValidHex(
+            readUiSetting("SaturnNodes.⏸️ Pause Controls.04_ToolbarButtonUnpausedColor", "#16a34a"),
+            "#16a34a"
+        );
+        const pausedColor = getValidHex(
+            readUiSetting("SaturnNodes.⏸️ Pause Controls.05_ToolbarButtonPausedColor", "#ea580c"),
+            "#ea580c"
+        );
+        document.documentElement.style.setProperty("--pq-unpaused-color", unpausedColor);
+        document.documentElement.style.setProperty("--pq-paused-color", pausedColor);
+
+        if (this.groupEl) {
+            const enabled = Boolean(readUiSetting("SaturnNodes.⏸️ Pause Controls.03_EnableToolbarButton", true));
+            this.groupEl.style.display = enabled ? "inline-flex" : "none";
+        }
+    }
+
+    showErrorToast(summary, detail) {
+        if (app.extensionManager?.toast?.add) {
+            app.extensionManager.toast.add({
+                severity: "error",
+                summary,
+                detail,
+                life: 5000
+            });
+        }
     }
 
     async fetchStatus() {
@@ -57,46 +111,67 @@ class PauseQueueUI {
     }
 
     async togglePause(paused) {
+        if (this.inFlight) return;
+        this.inFlight = true;
         try {
             const res = await authenticatedFetch("/saturnnodes/pause_queue/toggle", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ paused, mode: this.state.mode })
             });
-            if (res.ok) {
+            if (res && res.ok) {
                 const data = await res.json();
                 this.updateState(data);
+            } else {
+                this.showErrorToast("🪐 Pause Queue Error", `Failed to toggle pause (HTTP ${res?.status || "?"}).`);
             }
         } catch (e) {
             console.error("[SaturnNodes PauseQueue] Error toggling pause:", e);
+            this.showErrorToast("🪐 Pause Queue Error", e?.message || "Failed to toggle pause.");
+        } finally {
+            this.inFlight = false;
         }
     }
 
     async setMode(mode) {
+        if (this.inFlight) return;
+        this.inFlight = true;
         try {
             const res = await authenticatedFetch("/saturnnodes/pause_queue/mode", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ mode })
             });
-            if (res.ok) {
+            if (res && res.ok) {
                 const data = await res.json();
                 this.updateState(data);
+            } else {
+                this.showErrorToast("🪐 Pause Queue Error", `Failed to change pause mode (HTTP ${res?.status || "?"}).`);
             }
         } catch (e) {
             console.error("[SaturnNodes PauseQueue] Error setting mode:", e);
+            this.showErrorToast("🪐 Pause Queue Error", e?.message || "Failed to change pause mode.");
+        } finally {
+            this.inFlight = false;
         }
     }
 
     async continueQueue() {
+        if (this.inFlight) return;
+        this.inFlight = true;
         try {
             const res = await authenticatedFetch("/saturnnodes/pause_queue/continue", { method: "POST" });
-            if (res.ok) {
+            if (res && res.ok) {
                 const data = await res.json();
                 this.updateState(data);
+            } else {
+                this.showErrorToast("🪐 Pause Queue Error", `Failed to continue queue (HTTP ${res?.status || "?"}).`);
             }
         } catch (e) {
             console.error("[SaturnNodes PauseQueue] Error continuing queue:", e);
+            this.showErrorToast("🪐 Pause Queue Error", e?.message || "Failed to continue queue.");
+        } finally {
+            this.inFlight = false;
         }
     }
 
@@ -134,7 +209,7 @@ class PauseQueueUI {
         }
 
         // If we are definitely in V2, wait for V2 header to render
-        const isV2 = !!document.querySelector('comfy-app') || !!document.querySelector('#app');
+        const isV2 = !!document.querySelector('#app');
         if (isV2) return;
 
         // LiteGraph V1 UI Detection
@@ -205,6 +280,12 @@ class PauseQueueUI {
                 this.closeDropdown();
             }
         });
+        document.addEventListener("keydown", (e) => {
+            if (this.menuOpen && e.key === "Escape") {
+                this.closeDropdown();
+            }
+        });
+        this.applyThemeSettings();
     }
 
     toggleDropdown() {
@@ -225,8 +306,10 @@ class PauseQueueUI {
         }
 
         const rect = this.groupEl.getBoundingClientRect();
+        const menuWidth = this.menuEl.offsetWidth || 230;
+        const clampedLeft = Math.max(8, Math.min(rect.left, window.innerWidth - menuWidth - 8));
         this.menuEl.style.top = `${rect.bottom + 4}px`;
-        this.menuEl.style.left = `${rect.left}px`;
+        this.menuEl.style.left = `${clampedLeft}px`;
 
         this.menuEl.classList.add("pq-open");
     }
@@ -299,14 +382,14 @@ class PauseQueueUI {
             if (this.state.waiting) {
                 btnText.textContent = "Continue";
                 mainBtn.title = "Queue/Workflow is paused. Click to continue execution.";
-                iconContainer.innerHTML = `<i class="icon-[lucide--play] size-4 w-4 h-4 flex items-center justify-center"><svg class="w-4 h-4" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"></path></svg></i>`;
+                iconContainer.innerHTML = `<svg class="w-4 h-4" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"></path></svg>`;
             } else {
                 const pausingLabel = this.state.mode === "instantly" 
                     ? "Pausing (Instant)..." 
                     : "Pausing (Finish)...";
                 btnText.textContent = pausingLabel;
                 mainBtn.title = "Pause requested. Waiting for active workflow/node to complete before pausing...";
-                iconContainer.innerHTML = `<i class="icon-[lucide--pause] size-4 w-4 h-4 flex items-center justify-center"><svg class="w-4 h-4" viewBox="0 0 24 24" fill="currentColor"><path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"></path></svg></i>`;
+                iconContainer.innerHTML = `<svg class="w-4 h-4" viewBox="0 0 24 24" fill="currentColor"><path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"></path></svg>`;
             }
         } else {
             const modeLabel = this.state.mode === "instantly" ? "Pause (Instant)" : "Pause (Finish)";
@@ -314,7 +397,7 @@ class PauseQueueUI {
             mainBtn.title = this.state.mode === "instantly" 
                 ? "Pause workflow instantly at current step" 
                 : "Pause queue after current workflow finishes";
-            iconContainer.innerHTML = `<i class="icon-[lucide--pause] size-4 w-4 h-4 flex items-center justify-center"><svg class="w-4 h-4" viewBox="0 0 24 24" fill="currentColor"><path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"></path></svg></i>`;
+            iconContainer.innerHTML = `<svg class="w-4 h-4" viewBox="0 0 24 24" fill="currentColor"><path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"></path></svg>`;
         }
     }
 }

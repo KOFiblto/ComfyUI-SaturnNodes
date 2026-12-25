@@ -40,10 +40,7 @@ function injectStyles() {
 
         /* Power Sidebar Button Armed Red Warning State */
         #saturnnodes-power-bottom-btn.saturnnodes-power-btn-armed,
-        .comfy-power-btn.saturnnodes-power-btn-armed,
-        .side-bar-button.saturnnodes-power-btn-armed,
-        .side-bar-button:has(.saturnnodes-power-icon-armed),
-        button[aria-label*="Power"].saturnnodes-power-btn-armed {
+        #saturnnodes-power-bottom-btn:has(.saturnnodes-power-icon-armed) {
             background: linear-gradient(135deg, #dc2626 0%, #991b1b 100%) !important;
             color: #ffffff !important;
             border: 1px solid #f87171 !important;
@@ -171,32 +168,69 @@ function getPowerIconSvg(size = 18) {
     return `<svg class="size-4.5" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"></path><line x1="12" y1="2" x2="12" y2="12"></line></svg>`;
 }
 
+const ALLOWED_POWER_ACTIONS = new Set(["restart", "shutdown"]);
+
+function getSanitizedPendingAction() {
+    const raw = typeof currentPowerState?.pending_action === "string"
+        ? currentPowerState.pending_action.toLowerCase()
+        : "";
+    return ALLOWED_POWER_ACTIONS.has(raw) ? raw : null;
+}
+
+function showPowerToast(severity, summary, detail, life = 6000) {
+    if (app.extensionManager?.toast?.add) {
+        app.extensionManager.toast.add({ severity, summary, detail, life });
+    }
+}
+
 function updateSidebarButtonVisuals() {
-    const isArmed = Boolean(currentPowerState.pending_action);
-    const btns = document.querySelectorAll('#saturnnodes-power-bottom-btn, .comfy-power-btn, [aria-label*="Power"], .side-bar-button:has(.pi-power)');
-    btns.forEach(btn => {
-        if (isArmed) {
-            btn.classList.add("saturnnodes-power-btn-armed");
-            const icon = btn.querySelector(".side-bar-button-icon, i, svg");
-            if (icon) icon.classList.add("saturnnodes-power-icon-armed");
-            btn.setAttribute("title", `⚠️ ComfyUI Power: Armed to ${currentPowerState.pending_action.toUpperCase()} after queue finish! Click to cancel.`);
-        } else {
-            btn.classList.remove("saturnnodes-power-btn-armed");
-            const icon = btn.querySelector(".side-bar-button-icon, i, svg");
-            if (icon) icon.classList.remove("saturnnodes-power-icon-armed");
-            btn.setAttribute("title", "Power (Restart / Shutdown)");
-        }
-    });
+    const pendingAction = getSanitizedPendingAction();
+    const isArmed = Boolean(pendingAction);
+    const btn = document.getElementById("saturnnodes-power-bottom-btn");
+    if (!btn) return;
+    if (isArmed) {
+        btn.classList.add("saturnnodes-power-btn-armed");
+        const icon = btn.querySelector(".side-bar-button-icon, i, svg");
+        if (icon) icon.classList.add("saturnnodes-power-icon-armed");
+        btn.setAttribute("title", `⚠️ ComfyUI Power: Armed to ${pendingAction.toUpperCase()} after queue finish! Click to cancel.`);
+    } else {
+        btn.classList.remove("saturnnodes-power-btn-armed");
+        const icon = btn.querySelector(".side-bar-button-icon, i, svg");
+        if (icon) icon.classList.remove("saturnnodes-power-icon-armed");
+        btn.setAttribute("title", "Power (Restart / Shutdown)");
+    }
 }
 
 async function fetchPowerStatus() {
     try {
         const resp = await api.fetchApi("/saturnnodes/power/status");
-        if (resp.ok) {
-            currentPowerState = await resp.json();
+        if (resp && resp.ok) {
+            const data = await resp.json();
+            if (data && typeof data === "object") {
+                currentPowerState = { ...currentPowerState, ...data };
+            }
             updateSidebarButtonVisuals();
         }
     } catch (_) {}
+}
+
+function waitForRestartAndReload() {
+    let attempts = 0;
+    const maxAttempts = 40;
+    const poll = async () => {
+        attempts += 1;
+        try {
+            const resp = await api.fetchApi("/saturnnodes/power/status", { cache: "no-store" });
+            if (resp && resp.ok) {
+                window.location.reload();
+                return;
+            }
+        } catch (_) {}
+        if (attempts < maxAttempts) {
+            setTimeout(poll, 1000);
+        }
+    };
+    setTimeout(poll, 2000);
 }
 
 function openConfirmModal(title, message, onConfirm, isDanger = false) {
@@ -212,6 +246,8 @@ function openConfirmModal(title, message, onConfirm, isDanger = false) {
 
     const modal = document.createElement("div");
     modal.className = "saturnnodes-power-modal";
+    modal.setAttribute("role", "dialog");
+    modal.setAttribute("aria-modal", "true");
     modal.style.border = isDanger ? "1px solid rgba(239, 68, 68, 0.5)" : "1px solid rgba(59, 130, 246, 0.5)";
     modal.style.boxShadow = isDanger ? "0 0 25px rgba(239, 68, 68, 0.35)" : "0 0 25px rgba(59, 130, 246, 0.35)";
 
@@ -221,7 +257,7 @@ function openConfirmModal(title, message, onConfirm, isDanger = false) {
     header.style.display = "flex";
     header.style.alignItems = "center";
     header.style.gap = "8px";
-    header.innerHTML = isDanger ? `⚠️ ${title}` : `ℹ️ ${title}`;
+    header.textContent = isDanger ? `⚠️ ${title}` : `ℹ️ ${title}`;
 
     const desc = document.createElement("div");
     desc.style.fontSize = "13px";
@@ -235,6 +271,20 @@ function openConfirmModal(title, message, onConfirm, isDanger = false) {
     btnRow.style.gap = "8px";
     btnRow.style.marginTop = "8px";
 
+    const closeModal = () => {
+        document.removeEventListener("keydown", onKeyDown);
+        overlay.remove();
+    };
+    const onKeyDown = (e) => {
+        if (e.key === "Escape") {
+            closeModal();
+        }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    overlay.addEventListener("click", (e) => {
+        if (e.target === overlay) closeModal();
+    });
+
     const cancelBtn = document.createElement("button");
     cancelBtn.textContent = onConfirm ? "Cancel" : "Close";
     cancelBtn.style.padding = "8px 16px";
@@ -243,7 +293,7 @@ function openConfirmModal(title, message, onConfirm, isDanger = false) {
     cancelBtn.style.background = "#27272a";
     cancelBtn.style.color = "#f4f4f5";
     cancelBtn.style.cursor = "pointer";
-    cancelBtn.onclick = () => overlay.remove();
+    cancelBtn.onclick = closeModal;
 
     if (onConfirm) {
         const confirmBtn = document.createElement("button");
@@ -262,7 +312,7 @@ function openConfirmModal(title, message, onConfirm, isDanger = false) {
         }
 
         confirmBtn.onclick = async () => {
-            overlay.remove();
+            closeModal();
             await onConfirm();
         };
 
@@ -346,33 +396,85 @@ function showPowerSidePopup(anchorElement) {
     nav.className = "flex w-full flex-col gap-1";
     nav.setAttribute("role", "menubar");
 
+    async function runImmediatePowerAction(action) {
+        const label = action === "restart" ? "Restart" : "Shutdown";
+        try {
+            const tokenResp = await powerFetch("request_token", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ action })
+            });
+            if (!tokenResp || !tokenResp.ok) {
+                const err = tokenResp ? await tokenResp.json().catch(() => ({})) : {};
+                showPowerToast("error", `🪐 ${label} Denied`, err.error || "Failed to obtain power action ticket.");
+                return;
+            }
+            const tokenData = await tokenResp.json();
+            const resp = await powerFetch("confirm_action", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ ticket: tokenData.ticket, action })
+            });
+            if (!resp || !resp.ok) {
+                const err = resp ? await resp.json().catch(() => ({})) : {};
+                showPowerToast("error", `🪐 ${label} Failed`, err.error || `Failed to trigger ${action}.`);
+                return;
+            }
+            if (action === "restart") {
+                showPowerToast("warn", "🔄 Restarting ComfyUI", "The server process is restarting. The UI will reload once it comes back online.", 8000);
+                waitForRestartAndReload();
+            } else {
+                showPowerToast("error", "🛑 ComfyUI Shutting Down", "The server process is terminating.", 6000);
+            }
+        } catch (err) {
+            showPowerToast("error", `🪐 ${label} Error`, err?.message || `Network error while attempting ${action}.`);
+        }
+    }
+
+    async function runScheduledPowerAction(action) {
+        const isCancel = action === null;
+        try {
+            const resp = await powerFetch("arm", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ action })
+            });
+            if (!resp || !resp.ok) {
+                const err = resp ? await resp.json().catch(() => ({})) : {};
+                showPowerToast("error", isCancel ? "🪐 Cancel Failed" : "🪐 Scheduling Failed", err.error || "Request failed.");
+                return;
+            }
+            await fetchPowerStatus();
+            if (isCancel) {
+                showPowerToast("info", "🪐 SaturnNodes Power", "Scheduled power action has been cancelled.", 3000);
+            } else if (action === "restart") {
+                showPowerToast("warn", "⏳ Restart Scheduled", "ComfyUI will restart automatically when the queue finishes.");
+            } else {
+                showPowerToast("warn", "🌙 Shutdown Scheduled", "ComfyUI will shut down automatically when the queue finishes.");
+            }
+        } catch (err) {
+            showPowerToast("error", isCancel ? "🪐 Cancel Error" : "🪐 Scheduling Error", err?.message || "Network error.");
+        }
+    }
+
     // Cancel Armed Action Button (if armed)
-    if (currentPowerState.pending_action) {
+    const pendingAction = getSanitizedPendingAction();
+    if (pendingAction) {
         const cancelBtn = document.createElement("button");
         cancelBtn.type = "button";
         cancelBtn.className = "help-menu-item armed-cancel-item";
         cancelBtn.setAttribute("role", "menuitem");
-        cancelBtn.innerHTML = `
-            <div class="help-menu-icon-container"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><line x1="15" y1="9" x2="9" y2="15"></line><line x1="9" y1="9" x2="15" y2="15"></line></svg></div>
-            <span class="menu-label">Cancel ${currentPowerState.pending_action.toUpperCase()}</span>
-        `;
+        const cancelIcon = document.createElement("div");
+        cancelIcon.className = "help-menu-icon-container";
+        cancelIcon.innerHTML = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><line x1="15" y1="9" x2="9" y2="15"></line><line x1="9" y1="9" x2="15" y2="15"></line></svg>`;
+        const cancelLabel = document.createElement("span");
+        cancelLabel.className = "menu-label";
+        cancelLabel.textContent = `Cancel ${pendingAction.toUpperCase()}`;
+        cancelBtn.append(cancelIcon, cancelLabel);
         cancelBtn.onclick = async (e) => {
             e.stopPropagation();
             closePowerPopup();
-            await powerFetch("arm", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ action: null })
-            });
-            await fetchPowerStatus();
-            if (app.extensionManager?.toast?.add) {
-                app.extensionManager.toast.add({
-                    severity: "info",
-                    summary: "🪐 SaturnNodes Power",
-                    detail: "Scheduled power action has been cancelled.",
-                    life: 3000
-                });
-            }
+            await runScheduledPowerAction(null);
         };
         nav.appendChild(cancelBtn);
     }
@@ -393,52 +495,7 @@ function showPowerSidePopup(anchorElement) {
         openConfirmModal(
             "Restart ComfyUI Immediately?",
             "Are you sure you want to restart ComfyUI immediately? Any active prompt generation will be interrupted.",
-            async () => {
-                const tokenResp = await powerFetch("request_token", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ action: "restart" })
-                });
-                if (!tokenResp.ok) {
-                    const err = await tokenResp.json().catch(() => ({}));
-                    if (app.extensionManager?.toast?.add) {
-                        app.extensionManager.toast.add({
-                            severity: "error",
-                            summary: "🪐 Restart Denied",
-                            detail: err.error || "Failed to obtain power action ticket.",
-                            life: 6000
-                        });
-                    }
-                    return;
-                }
-                const tokenData = await tokenResp.json();
-                const resp = await powerFetch("confirm_action", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ ticket: tokenData.ticket, action: "restart" })
-                });
-                if (!resp.ok) {
-                    const err = await resp.json().catch(() => ({}));
-                    if (app.extensionManager?.toast?.add) {
-                        app.extensionManager.toast.add({
-                            severity: "error",
-                            summary: "🪐 Restart Failed",
-                            detail: err.error || "Failed to trigger restart.",
-                            life: 6000
-                        });
-                    }
-                    return;
-                }
-                if (app.extensionManager?.toast?.add) {
-                    app.extensionManager.toast.add({
-                        severity: "warn",
-                        summary: "🔄 Restarting ComfyUI",
-                        detail: "The server process is restarting. The UI will reload shortly.",
-                        life: 8000
-                    });
-                }
-                setTimeout(() => window.location.reload(), 2500);
-            },
+            () => runImmediatePowerAction("restart"),
             true
         );
     };
@@ -460,51 +517,7 @@ function showPowerSidePopup(anchorElement) {
         openConfirmModal(
             "Shutdown ComfyUI Server?",
             "Are you sure you want to SHUT DOWN the ComfyUI server immediately? The process will exit.",
-            async () => {
-                const tokenResp = await powerFetch("request_token", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ action: "shutdown" })
-                });
-                if (!tokenResp.ok) {
-                    const err = await tokenResp.json().catch(() => ({}));
-                    if (app.extensionManager?.toast?.add) {
-                        app.extensionManager.toast.add({
-                            severity: "error",
-                            summary: "🪐 Shutdown Denied",
-                            detail: err.error || "Failed to obtain power action ticket.",
-                            life: 6000
-                        });
-                    }
-                    return;
-                }
-                const tokenData = await tokenResp.json();
-                const resp = await powerFetch("confirm_action", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ ticket: tokenData.ticket, action: "shutdown" })
-                });
-                if (!resp.ok) {
-                    const err = await resp.json().catch(() => ({}));
-                    if (app.extensionManager?.toast?.add) {
-                        app.extensionManager.toast.add({
-                            severity: "error",
-                            summary: "🪐 Shutdown Failed",
-                            detail: err.error || "Failed to trigger shutdown.",
-                            life: 6000
-                        });
-                    }
-                    return;
-                }
-                if (app.extensionManager?.toast?.add) {
-                    app.extensionManager.toast.add({
-                        severity: "error",
-                        summary: "🛑 ComfyUI Shutting Down",
-                        detail: "The server process is terminating.",
-                        life: 6000
-                    });
-                }
-            },
+            () => runImmediatePowerAction("shutdown"),
             true
         );
     };
@@ -531,34 +544,7 @@ function showPowerSidePopup(anchorElement) {
         openConfirmModal(
             "Schedule Restart After Queue Finish?",
             "ComfyUI will wait until all remaining prompts in the queue finish and the system returns to idle before restarting. (Note: If queue is paused, it will not restart).",
-            async () => {
-                const resp = await powerFetch("arm", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ action: "restart" })
-                });
-                if (!resp.ok) {
-                    const err = await resp.json().catch(() => ({}));
-                    if (app.extensionManager?.toast?.add) {
-                        app.extensionManager.toast.add({
-                            severity: "error",
-                            summary: "🪐 Scheduling Failed",
-                            detail: err.error || "Failed to schedule restart.",
-                            life: 6000
-                        });
-                    }
-                    return;
-                }
-                await fetchPowerStatus();
-                if (app.extensionManager?.toast?.add) {
-                    app.extensionManager.toast.add({
-                        severity: "warn",
-                        summary: "⏳ Restart Scheduled",
-                        detail: "ComfyUI will restart automatically when the queue finishes.",
-                        life: 6000
-                    });
-                }
-            }
+            () => runScheduledPowerAction("restart")
         );
     };
     nav.appendChild(restartQueueItem);
@@ -579,34 +565,7 @@ function showPowerSidePopup(anchorElement) {
         openConfirmModal(
             "Schedule Shutdown After Queue Finish?",
             "ComfyUI will wait until all queued prompts complete and the system returns to idle before shutting down completely.",
-            async () => {
-                const resp = await powerFetch("arm", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ action: "shutdown" })
-                });
-                if (!resp.ok) {
-                    const err = await resp.json().catch(() => ({}));
-                    if (app.extensionManager?.toast?.add) {
-                        app.extensionManager.toast.add({
-                            severity: "error",
-                            summary: "🪐 Scheduling Failed",
-                            detail: err.error || "Failed to schedule shutdown.",
-                            life: 6000
-                        });
-                    }
-                    return;
-                }
-                await fetchPowerStatus();
-                if (app.extensionManager?.toast?.add) {
-                    app.extensionManager.toast.add({
-                        severity: "warn",
-                        summary: "🌙 Shutdown Scheduled",
-                        detail: "ComfyUI will shut down automatically when the queue finishes.",
-                        life: 6000
-                    });
-                }
-            }
+            () => runScheduledPowerAction("shutdown")
         );
     };
     nav.appendChild(shutdownQueueItem);
@@ -692,27 +651,17 @@ app.registerExtension({
         const observer = new MutationObserver(() => attachBottomSidebarButton());
         observer.observe(document.body, { childList: true, subtree: true });
 
-        // 2. Fallback listener on any matching button
-        setTimeout(() => {
-            const btns = document.querySelectorAll('.comfy-power-btn, [aria-label*="Power"], .side-bar-button:has(.pi-power)');
-            btns.forEach(b => {
-                b.addEventListener("click", (e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    showPowerSidePopup(b);
-                }, true);
-            });
-            updateSidebarButtonVisuals();
-        }, 1000);
-
         try {
             const handlePowerStatus = (e) => {
-                currentPowerState = e.detail || currentPowerState;
+                if (e && e.detail && typeof e.detail === "object") {
+                    currentPowerState = { ...currentPowerState, ...e.detail };
+                }
                 updateSidebarButtonVisuals();
             };
             api.addEventListener("saturnnodes_power_status", handlePowerStatus);
+            api.addEventListener("reconnected", () => {
+                fetchPowerStatus();
+            });
         } catch (_) {}
-
-        setInterval(fetchPowerStatus, 3000);
     }
 });

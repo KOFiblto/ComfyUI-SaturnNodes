@@ -1,0 +1,84 @@
+/**
+ * Shared graph, node, screen-profile, and setting helpers for SaturnNodes frontend extensions.
+ */
+
+export function isNodeClass(node, className) {
+    if (!node || !className) return false;
+    return node.comfyClass === className || node.type === className;
+}
+
+export function findGraphNode(nodeId, rootGraph) {
+    if (nodeId === undefined || nodeId === null || nodeId === "") return null;
+    if (!rootGraph) return null;
+
+    const target = String(nodeId);
+    const visited = new Set();
+
+    function search(graph) {
+        if (!graph || typeof graph !== "object" || visited.has(graph)) return null;
+        visited.add(graph);
+
+        const nodes = graph._nodes || graph.nodes || [];
+        if (Array.isArray(nodes)) {
+            for (const node of nodes) {
+                if (!node) continue;
+                if (String(node.id) === target) return node;
+                if (node.subgraph) {
+                    const found = search(node.subgraph);
+                    if (found) return found;
+                }
+            }
+        }
+
+        const subgraphs = graph.subgraphs || graph._subgraphs;
+        if (subgraphs && typeof subgraphs.forEach === "function") {
+            let found = null;
+            subgraphs.forEach((sg) => {
+                if (!found) found = search(sg);
+            });
+            if (found) return found;
+        } else if (subgraphs && typeof subgraphs === "object") {
+            for (const sg of Object.values(subgraphs)) {
+                const found = search(sg);
+                if (found) return found;
+            }
+        }
+
+        return null;
+    }
+
+    return search(rootGraph);
+}
+
+export function getScreenProfileKey() {
+    try {
+        const w = window.screen?.width || window.innerWidth || 1920;
+        const h = window.screen?.height || window.innerHeight || 1080;
+        return `${w}x${h}`;
+    } catch {
+        return "default";
+    }
+}
+
+export function getBoolSetting(app, id, fallback = false) {
+    try {
+        const em = app?.extensionManager?.setting;
+        if (em && typeof em.get === "function") {
+            const val = em.get(id);
+            if (val !== undefined && val !== null) return Boolean(val);
+        }
+    } catch {}
+    try {
+        if (typeof app?.ui?.settings?.getSettingValue === "function") {
+            const val = app.ui.settings.getSettingValue(id);
+            if (val !== undefined && val !== null) return Boolean(val);
+        }
+    } catch {}
+    try {
+        if (typeof app?.ui?.settings?.get === "function") {
+            const val = app.ui.settings.get(id);
+            if (val !== undefined && val !== null) return Boolean(val);
+        }
+    } catch {}
+    return Boolean(fallback);
+}

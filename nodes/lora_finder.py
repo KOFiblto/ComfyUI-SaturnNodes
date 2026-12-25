@@ -1,6 +1,7 @@
 import os
 import re
 import folder_paths
+import comfy.model_management
 import comfy.sd
 from comfy.utils import load_torch_file
 from .lora_loader import (
@@ -96,7 +97,8 @@ class TextLoraFinder:
                 try:
                     pattern = re.compile(custom_regex, re.IGNORECASE)
                     for m in pattern.finditer(text_str):
-                        matched_text = m.group(0).strip().lower()
+                        group_val = m.group(1) if (pattern.groups >= 1 and m.group(1) is not None) else m.group(0)
+                        matched_text = group_val.strip().lower()
                         for display_name, sys_path in lookup.get(matched_text, []):
                             if sys_path in seen_paths:
                                 continue
@@ -163,6 +165,7 @@ class TextLoraFinder:
         formatted_names = []
 
         for start_idx, disp_name, sys_path in selected_matches:
+            comfy.model_management.throw_exception_if_processing_interrupted()
             lora_path = folder_paths.get_full_path("loras", sys_path)
             if not lora_path or not os.path.exists(lora_path):
                 continue

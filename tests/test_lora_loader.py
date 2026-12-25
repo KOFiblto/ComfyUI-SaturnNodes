@@ -197,6 +197,63 @@ class TestLoraSelection(unittest.TestCase):
             get_file_sha256_cached(lora_file)
             self.assertEqual(mock_hash.call_count, 2)
 
+    def test_ssrf_blocks_private_dns_and_loopback(self):
+        self.assertFalse(lora_loader.is_safe_external_image_url("http://127.0.0.1/a.jpg"))
+        self.assertFalse(lora_loader.is_safe_external_image_url("http://169.254.169.254/latest/meta-data"))
+        self.assertFalse(lora_loader.is_safe_external_image_url("file:///etc/passwd"))
+        # Hostname resolving to a private IP must be blocked (DNS rebinding/internal host).
+        with patch("nodes.lora_loader.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("10.0.0.5", 443))]):
+            self.assertFalse(lora_loader.is_safe_external_image_url("https://internal.example/img.jpg"))
+        # Hostname resolving to a public IP passes.
+        with patch("nodes.lora_loader.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 443))]):
+            self.assertTrue(lora_loader.is_safe_external_image_url("https://example.com/img.jpg"))
+
+    def test_redirect_handler_blocks_unsafe_redirect_and_strips_auth(self):
+        import urllib.request
+        import urllib.error
+        handler = lora_loader._SafeImageRedirectHandler()
+        req = urllib.request.Request(
+            "https://example.com/img.jpg",
+            headers={"Authorization": "Bearer secret-token", "Cookie": "sid=abc"},
+        )
+        with patch("nodes.lora_loader.is_safe_external_image_url", return_value=False):
+            with self.assertRaises(urllib.error.URLError):
+                handler.redirect_request(req, None, 302, "Found", {}, "http://127.0.0.1/secret")
+
+        with patch("nodes.lora_loader.is_safe_external_image_url", return_value=True):
+            redirected = handler.redirect_request(req, None, 302, "Found", {}, "https://cdn.example.com/img.jpg")
+            self.assertIsNotNone(redirected)
+            self.assertFalse(redirected.has_header("Authorization"))
+            self.assertFalse(redirected.has_header("Cookie"))
+
+    def test_download_image_bytes_sends_no_auth_and_checks_content_type(self):
+        captured = {}
+
+        class _FakeResp:
+            headers = {"Content-Type": "image/jpeg", "Content-Length": "4"}
+            def __init__(self):
+                self._sent = False
+            def read(self, _n=-1):
+                if self._sent:
+                    return b""
+                self._sent = True
+                return b"DATA"
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        class _FakeOpener:
+            def open(self, req, timeout=15):
+                captured["req"] = req
+                return _FakeResp()
+
+        with patch("nodes.lora_loader.is_safe_external_image_url", return_value=True), \
+             patch("nodes.lora_loader.urllib.request.build_opener", return_value=_FakeOpener()):
+            data = lora_loader._download_image_bytes("https://cdn.example.com/preview.jpg")
+        self.assertEqual(data, b"DATA")
+        self.assertFalse(captured["req"].has_header("Authorization"))
+
 
 if __name__ == "__main__":
     unittest.main()

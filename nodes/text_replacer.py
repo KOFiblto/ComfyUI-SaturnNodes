@@ -11,8 +11,6 @@ def parse_find_targets(find_str):
         for row in reader:
             for item in row:
                 s = item.strip()
-                if (s.startswith('"') and s.endswith('"')) or (s.startswith("'") and s.endswith("'")):
-                    s = s[1:-1].strip()
                 if s:
                     raw_items.append(s)
         return raw_items
@@ -76,17 +74,31 @@ class MultiTextReplacer:
             escaped_targets = [re.escape(t) for t in targets]
             unified_pattern = "(?:" + "|".join(escaped_targets) + ")"
 
-            # Count total matches
-            replaced_count = len(re.findall(unified_pattern, result_text, flags=flags))
-            # Perform single-pass substitution
-            result_text = re.sub(unified_pattern, lambda m: replace, result_text, flags=flags)
+            # Perform single-pass substitution and count non-empty matches
+            non_empty_count = 0
+
+            def _repl(m):
+                nonlocal non_empty_count
+                if m.end() > m.start():
+                    non_empty_count += 1
+                return replace
+
+            result_text, _ = re.subn(unified_pattern, _repl, result_text, flags=flags)
+            replaced_count = non_empty_count
         else: # Regex Pattern
             lines = [line.strip() for line in find.splitlines() if line.strip()]
             for pattern_str in lines:
                 try:
-                    count = len(re.findall(pattern_str, result_text, flags=flags))
-                    replaced_count += count
-                    result_text = re.sub(pattern_str, lambda m: replace, result_text, flags=flags)
+                    line_count = 0
+
+                    def _repl_regex(m):
+                        nonlocal line_count
+                        if m.end() > m.start():
+                            line_count += 1
+                        return replace
+
+                    result_text, _ = re.subn(pattern_str, _repl_regex, result_text, flags=flags)
+                    replaced_count += line_count
                 except Exception as e:
                     print(f"[SaturnNodes] Invalid regex pattern '{pattern_str}': {e}")
 

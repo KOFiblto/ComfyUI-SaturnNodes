@@ -53,20 +53,21 @@ ComfyUI-SaturnNodes/
 │   ├── character_presets.py   # Character preset cards, visual picker & LoRA applier
 │   ├── decision_node.py       # Inline pause/gate decision node & notifications
 │   ├── generation_times.py    # Prompt duration recording for restored asset history
-│   ├── image_loader.py        # Visual image browser & EXIF/PNG metadata parser
 │   ├── load_recent.py         # Recent outputs loader node
 │   ├── local_runner.py        # Confined local script execution node & authorization routes
 │   ├── lora_finder.py         # Text-based prompt LoRA scanner & patcher
 │   ├── lora_loader.py         # Folder & visual LoRA loaders + Civitai/TMDB scrapers
+│   ├── network_monitor.py     # Non-localhost connection logger & loopback-only alert middleware
 │   ├── preview_latent.py      # Live latent WebSocket preview node
 │   ├── prompt_counter.py      # Multiline prompt counter node
 │   ├── prompt_iterator.py     # Multiline prompt queue batch popper
+│   ├── prompt_metadata.py     # Lightweight image prompt & EXIF dimension extractor
 │   ├── queue_control.py       # Pause Queue, Persistent Queue hooks, and server routes
 │   ├── stereogram.py          # Stereoscopic 3D / cross-eye generator nodes
 │   ├── text_replacer.py       # Multiline regex & list text replacer node
 │   ├── text_split.py          # Forward/backward & regex text splitter node
 │   ├── tray_icon.py           # OS system tray icon manager & status indicator
-│   └── utils.py               # Shared path sanitization, string parsing, and formatting helpers
+│   └── utils.py               # Shared path confinement, atomic I/O, thumbnails & parsing helpers
 ├── web/                       # Frontend extensions & static assets
 │   ├── saturnnodes_colors.js  # Node theme colors (LiteGraph canvas & Vue V2)
 │   ├── saturnnodes_settings.js# Native ComfyUI Settings panel registrations
@@ -78,13 +79,16 @@ ComfyUI-SaturnNodes/
 │   ├── preview_node.js        # Live latent canvas preview widget
 │   ├── logo.png               # Registry icon (400x400)
 │   └── js/                    # Node-specific UI widgets (visual pickers, buttons, aspect preview)
+│       ├── assets_columns.js  # Assets pane per-screen size slider & adaptive row aspect ratios
 │       ├── auth_helper.js     # CSRF token helper shared by all frontend extensions
 │       ├── character_presets.js # Character preset card grid, editor modal & detect preview
 │       ├── copy_prompt.js
 │       ├── decision_node.js
 │       ├── folder_lora_loader.js
-│       ├── image_loader.js
+│       ├── graph_utils.js     # Shared node-class, subgraph lookup, screen key & settings helpers
+│       ├── live_dom.js        # Safe DOM element lookup helpers
 │       ├── local_runner.js
+│       ├── network_monitor.js # Remote connections alert toast & log viewer modal
 │       ├── power_sidebar.js
 │       ├── preview_aspect_ratio.js
 │       ├── preview_manager.js

@@ -36,6 +36,7 @@ const context = vm.createContext({
     window,
     app,
     api: { addEventListener() {} },
+    getScreenProfileKey: () => "1920x1080",
     localStorage: { getItem: () => null, setItem() {} },
     MutationObserver: FakeMutationObserver,
     setTimeout,

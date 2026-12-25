@@ -165,31 +165,55 @@ class AssetsRestoreManager:
 
         def iter_images():
             if recursive:
-                roots = os.walk(norm_base)
-            else:
-                try:
-                    roots = [(norm_base, [], os.listdir(norm_base))]
-                except OSError:
-                    roots = []
-            for root, _, files in roots:
-                for file in files:
-                    _, ext = os.path.splitext(file)
-                    if ext.lower() not in valid_extensions:
-                        continue
-                    full_path = os.path.join(root, file)
+                stack = [norm_base]
+                while stack:
+                    cur = stack.pop()
                     try:
-                        mtime = os.path.getmtime(full_path)
+                        with os.scandir(cur) as it:
+                            for entry in it:
+                                try:
+                                    if entry.is_dir(follow_symlinks=False):
+                                        stack.append(entry.path)
+                                    elif entry.is_file(follow_symlinks=False):
+                                        _, ext = os.path.splitext(entry.name)
+                                        if ext.lower() not in valid_extensions:
+                                            continue
+                                        mtime = entry.stat(follow_symlinks=False).st_mtime
+                                        stats["scanned"] = stats.get("scanned", 0) + 1
+                                        rel_dir = os.path.relpath(cur, norm_base)
+                                        subfolder = "" if rel_dir == "." else rel_dir.replace("\\", "/")
+                                        yield {
+                                            "filepath": entry.path,
+                                            "filename": entry.name,
+                                            "subfolder": subfolder,
+                                            "mtime": mtime,
+                                        }
+                                except OSError:
+                                    continue
                     except OSError:
                         continue
-                    stats["scanned"] = stats.get("scanned", 0) + 1
-                    rel_dir = os.path.relpath(root, norm_base)
-                    subfolder = "" if rel_dir == "." else rel_dir.replace("\\", "/")
-                    yield {
-                        "filepath": full_path,
-                        "filename": file,
-                        "subfolder": subfolder,
-                        "mtime": mtime,
-                    }
+            else:
+                try:
+                    with os.scandir(norm_base) as it:
+                        for entry in it:
+                            try:
+                                if not entry.is_file(follow_symlinks=False):
+                                    continue
+                                _, ext = os.path.splitext(entry.name)
+                                if ext.lower() not in valid_extensions:
+                                    continue
+                                mtime = entry.stat(follow_symlinks=False).st_mtime
+                                stats["scanned"] = stats.get("scanned", 0) + 1
+                                yield {
+                                    "filepath": entry.path,
+                                    "filename": entry.name,
+                                    "subfolder": "",
+                                    "mtime": mtime,
+                                }
+                            except OSError:
+                                continue
+                except OSError:
+                    return
 
         try:
             safe_limit = max(1, int(limit))
@@ -214,50 +238,56 @@ class AssetsRestoreManager:
         return top_images
 
     def _ingest_assets(self, prepared):
-        """Register restored files in ComfyUI's asset DB using a single session."""
+        """Register restored output files in ComfyUI's asset DB without duplicates or 'uploaded' tags."""
         if not prepared:
             return 0
         try:
             import importlib
-            ingest_mod = importlib.import_module("app.assets.services.ingest")
-            register_file_in_place = getattr(ingest_mod, "register_file_in_place", None)
-            if not register_file_in_place:
+            import mimetypes
+            db_mod = importlib.import_module("app.database.db")
+            records_mod = importlib.import_module("app.assets.database.queries.records")
+            create_session = getattr(db_mod, "create_session", None)
+            get_record_by_path_or_none = getattr(records_mod, "get_record_by_path_or_none", None)
+            create_content_reporting_insert = getattr(records_mod, "create_content_reporting_insert", None)
+            create_record = getattr(records_mod, "create_record", None)
+            if not (create_session and get_record_by_path_or_none and create_content_reporting_insert and create_record):
                 return 0
         except Exception:
             return 0
 
-        registered = []
-        for entry in prepared:
-            try:
-                res = register_file_in_place(abs_path=entry["filepath"], name=entry["filename"], tags=["output"])
-                if res and hasattr(res, "ref") and res.ref and hasattr(res.ref, "id"):
-                    registered.append((res.ref.id, entry))
-            except Exception:
-                pass
-
-        if not registered:
-            return 0
-
+        registered_count = 0
         try:
-            db_mod = importlib.import_module("app.database.db")
-            queries_mod = importlib.import_module("app.assets.database.queries")
-            init_db = getattr(db_mod, "init_db", None)
-            create_session = getattr(db_mod, "create_session", None)
-            set_reference_metadata = getattr(queries_mod, "set_reference_metadata", None)
-            if init_db and create_session and set_reference_metadata:
-                init_db()
-                with create_session() as session:
-                    for reference_id, entry in registered:
-                        set_reference_metadata(session, reference_id=reference_id, metadata={
-                            "jobId": entry["prompt_id"],
-                            "nodeId": entry["output_node_id"],
-                            "filename": entry["filename"],
-                            "subfolder": entry["subfolder"],
-                        })
+            with create_session() as session:
+                for entry in prepared:
+                    try:
+                        abs_path = os.path.abspath(entry["filepath"])
+                        if get_record_by_path_or_none(session, abs_path) is not None:
+                            continue
+                        st = os.stat(abs_path)
+                        content, _ = create_content_reporting_insert(
+                            session,
+                            abs_path,
+                            hash=None,
+                            size_bytes=st.st_size,
+                            mtime_ns=st.st_mtime_ns,
+                        )
+                        mime_type = mimetypes.guess_type(abs_path, strict=False)[0]
+                        create_record(
+                            session,
+                            content.id,
+                            entry["filename"],
+                            mime_type=mime_type,
+                            job_id=entry["prompt_id"],
+                            tags=["output"],
+                        )
+                        registered_count += 1
+                    except Exception:
+                        continue
+                if registered_count > 0:
                     session.commit()
         except Exception:
-            pass
-        return len(registered)
+            return 0
+        return registered_count
 
     def restore_on_launch(self, server, limit=None, force=False):
         """Populate PromptQueue.history with the newest generated images.
@@ -282,8 +312,16 @@ class AssetsRestoreManager:
                 limit = get_assets_restore_count()
 
         enabled = is_assets_restore_enabled()
-        if not enabled:
+        if not enabled and not force:
             self._restored_on_launch = True
+            self.last_debug_report = {
+                "timestamp": datetime.datetime.now().isoformat(),
+                "status": "disabled",
+                "enabled": False,
+                "configured_limit": limit,
+                "restored_count": 0,
+                "elapsed_ms": int((time.time() - started_at) * 1000),
+            }
             return 0
 
         recursive = is_recursive_assets_scan_enabled()

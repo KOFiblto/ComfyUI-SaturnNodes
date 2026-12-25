@@ -1,6 +1,7 @@
 import { app } from "/scripts/app.js";
 import { api } from "/scripts/api.js";
 import { authenticatedFetch } from "./auth_helper.js";
+import { findGraphNode, isNodeClass } from "./graph_utils.js";
 
 // Create global styles for the decision buttons
 const styles = document.createElement("style");
@@ -38,48 +39,13 @@ styles.textContent = `
 `;
 document.head.appendChild(styles);
 
-function findGraphNode(id) {
-    if (!id && id !== 0) return null;
-    const strId = String(id);
-    const numId = Number(id);
-
-    // 1. Direct root graph lookup
-    let node = app.graph?.getNodeById?.(id) || app.graph?.getNodeById?.(numId) || app.graph?.getNodeById?.(strId);
-    if (node) return node;
-
-    // 2. Search root graph nodes and nested subgraphs
-    if (app.graph && Array.isArray(app.graph._nodes)) {
-        for (const n of app.graph._nodes) {
-            if (String(n.id) === strId) return n;
-            if (n.subgraph && typeof n.subgraph.getNodeById === "function") {
-                const sub = n.subgraph.getNodeById(id) || n.subgraph.getNodeById(numId) || n.subgraph.getNodeById(strId);
-                if (sub) return sub;
-            }
-        }
-    }
-
-    // 3. Search graph._subgraphs registry (v0.37+)
-    if (app.graph && app.graph._subgraphs) {
-        const subgraphs = Array.isArray(app.graph._subgraphs)
-            ? app.graph._subgraphs
-            : Object.values(app.graph._subgraphs);
-        for (const sg of subgraphs) {
-            if (sg && typeof sg.getNodeById === "function") {
-                const sub = sg.getNodeById(id) || sg.getNodeById(numId) || sg.getNodeById(strId);
-                if (sub) return sub;
-            }
-        }
-    }
-    return null;
-}
-
 app.registerExtension({
     name: "ComfyUI.SaturnNodes.Decision",
     async setup() {
         const handleWaiting = (event) => {
-            const data = event.detail;
-            if (data && data.node_id) {
-                const node = findGraphNode(data.node_id);
+            const data = event?.detail;
+            if (data && data.node_id !== undefined && data.node_id !== null && data.node_id !== "") {
+                const node = findGraphNode(data.node_id, app.graph);
                 if (node && node.enableDecisionButtons) {
                     node.enableDecisionButtons();
                 }
@@ -87,9 +53,9 @@ app.registerExtension({
         };
 
         const handleResolved = (event) => {
-            const data = event.detail;
-            if (data && data.node_id) {
-                const node = findGraphNode(data.node_id);
+            const data = event?.detail;
+            if (data && data.node_id !== undefined && data.node_id !== null && data.node_id !== "") {
+                const node = findGraphNode(data.node_id, app.graph);
                 if (node && node.disableDecisionButtons) {
                     node.disableDecisionButtons();
                 }
@@ -100,7 +66,7 @@ app.registerExtension({
         api.addEventListener("saturnnodes_decision_resolved", handleResolved);
     },
     async nodeCreated(node) {
-        if (node.comfyClass === "SaturnDecision") {
+        if (isNodeClass(node, "SaturnDecision")) {
             const container = document.createElement("div");
             container.className = "saturnnodes-decision-container";
 
@@ -123,19 +89,45 @@ app.registerExtension({
             container.appendChild(btnCancel);
             container.appendChild(btnStop);
 
+            let savedColors = null;
+            const statusEl = document.createElement("div");
+            statusEl.style.cssText = "font-size: 11px; color: #f87171; min-height: 14px; text-align: center;";
+            container.appendChild(statusEl);
+
+            const showDecisionError = (msg) => {
+                statusEl.textContent = msg;
+                if (app.extensionManager?.toast?.add) {
+                    app.extensionManager.toast.add({
+                        severity: "error",
+                        summary: "SaturnNodes Decision",
+                        detail: msg,
+                        life: 5000,
+                    });
+                }
+            };
+
             const sendDecision = async (action) => {
+                statusEl.textContent = "";
                 node.disableDecisionButtons();
                 try {
-                    await authenticatedFetch("/saturnnodes/decision", {
+                    const resp = await authenticatedFetch("/saturnnodes/decision", {
                         method: "POST",
                         headers: { "Content-Type": "application/json" },
                         body: JSON.stringify({
-                            node_id: node.id.toString(),
+                            node_id: String(node.id),
                             action: action
                         }),
                     });
+                    if (!resp.ok) {
+                        const errData = await resp.json().catch(() => ({}));
+                        const errMsg = errData.error || `Failed to send decision (${resp.status})`;
+                        node.enableDecisionButtons();
+                        showDecisionError(errMsg);
+                    }
                 } catch (e) {
                     console.error("[SaturnNodes] Failed to send decision:", e);
+                    node.enableDecisionButtons();
+                    showDecisionError("Failed to send decision. Please try again.");
                 }
             };
 
@@ -155,14 +147,18 @@ app.registerExtension({
                 return [Math.max(300, sz[0]), Math.max(240, sz[1])];
             };
             
-            domWidget.computeSize = function() {
-                return [node.size[0] - 20, 120];
+            domWidget.computeLayoutSize = function() {
+                return { minHeight: 120, maxHeight: undefined, minWidth: 280 };
             };
+            delete domWidget.computeSize;
 
             node.enableDecisionButtons = () => {
                 btnContinue.disabled = false;
                 btnCancel.disabled = false;
                 btnStop.disabled = false;
+                if (!savedColors) {
+                    savedColors = { color: node.color, bgcolor: node.bgcolor };
+                }
                 node.color = "#3a4a15";
                 node.bgcolor = "#4a6311";
                 if (app.graph) app.graph.setDirtyCanvas(true, true);
@@ -172,8 +168,11 @@ app.registerExtension({
                 btnContinue.disabled = true;
                 btnCancel.disabled = true;
                 btnStop.disabled = true;
-                node.color = "";
-                node.bgcolor = "";
+                if (savedColors) {
+                    node.color = savedColors.color;
+                    node.bgcolor = savedColors.bgcolor;
+                    savedColors = null;
+                }
                 if (app.graph) app.graph.setDirtyCanvas(true, true);
             };
         }

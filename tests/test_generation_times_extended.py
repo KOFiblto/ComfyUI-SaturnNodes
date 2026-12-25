@@ -181,24 +181,24 @@ class TestGenerationTimesExtended(unittest.TestCase):
                 raise PermissionError("file is locked")
             return real_replace(src, dst)
 
-        with patch("nodes.generation_times.os.replace", side_effect=flaky_replace), \
-             patch("nodes.generation_times.time.sleep"):
+        with patch("nodes.utils.os.replace", side_effect=flaky_replace), \
+             patch("nodes.utils.time.sleep"):
             generation_times._save_data({"version": 1, "entries": {"a.png": {"duration": 1}}})
 
         self.assertEqual(attempts["count"], 3)
         self.assertTrue(os.path.exists(generation_times.GENERATION_TIMES_FILE))
         self.assertEqual(
-            [name for name in os.listdir(self.temp_dir) if name.endswith(".tmp")],
+            [name for name in os.listdir(self.temp_dir) if ".tmp" in name],
             [],
         )
 
     def test_save_failure_does_not_leave_temp_file_behind(self):
-        with patch("nodes.generation_times.os.replace", side_effect=PermissionError("locked")), \
-             patch("nodes.generation_times.time.sleep"):
+        with patch("nodes.utils.os.replace", side_effect=PermissionError("locked")), \
+             patch("nodes.utils.time.sleep"):
             generation_times._save_data({"version": 1, "entries": {}})
 
         self.assertEqual(
-            [name for name in os.listdir(self.temp_dir) if name.endswith(".tmp")],
+            [name for name in os.listdir(self.temp_dir) if ".tmp" in name],
             [],
         )
 
@@ -208,10 +208,9 @@ class TestGenerationTimesExtended(unittest.TestCase):
             generation_times.record_generation_time(
                 "pid", 6.0, [{"filename": "moved.png", "subfolder": "old"}]
             )
-        # A non-numeric mtime must not crash the fallback path.
-        self.assertEqual(
-            generation_times.get_generation_time("moved.png", "new", "not-a-number"),
-            6.0,
+        # A non-numeric mtime must fail closed instead of matching blindly.
+        self.assertIsNone(
+            generation_times.get_generation_time("moved.png", "new", "not-a-number")
         )
 
     def test_extract_output_files_ignores_malformed_history(self):

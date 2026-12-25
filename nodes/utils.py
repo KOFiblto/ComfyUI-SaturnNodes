@@ -1,7 +1,10 @@
+import hashlib
+import json
 import os
 import re
 import secrets
 import threading
+import time
 from urllib.parse import urlparse
 import folder_paths
 
@@ -41,7 +44,7 @@ def is_same_origin_or_direct(request):
     Validates that a request originates from the local ComfyUI interface and not from a visited web page (CSRF defense).
     """
     if request is None:
-        return True
+        return False
 
     # 1. Reject cross-site requests via Fetch Metadata (modern browsers always send this; cannot be spoofed by JS)
     sec_fetch_site = getattr(request, "headers", {}).get("Sec-Fetch-Site")
@@ -54,7 +57,7 @@ def is_same_origin_or_direct(request):
         try:
             parsed = urlparse(origin)
             host = parsed.hostname
-            if host not in ["127.0.0.1", "localhost", "::1", "0.0.0.0", "testclient", "::ffff:127.0.0.1"]:
+            if host not in {"127.0.0.1", "localhost", "::1", "::ffff:127.0.0.1"}:
                 return False
         except Exception:
             return False
@@ -65,7 +68,7 @@ def is_same_origin_or_direct(request):
         try:
             parsed_ref = urlparse(referer)
             ref_host = parsed_ref.hostname
-            if ref_host not in ["127.0.0.1", "localhost", "::1", "0.0.0.0", "testclient", "::ffff:127.0.0.1"]:
+            if ref_host not in {"127.0.0.1", "localhost", "::1", "::ffff:127.0.0.1"}:
                 return False
         except Exception:
             return False
@@ -97,7 +100,7 @@ def is_local_request(request):
     Used to protect sensitive endpoints (power control, system settings, file browsing).
     """
     if request is None:
-        return True
+        return False
     remote = getattr(request, "remote", None)
     if not remote:
         transport = getattr(request, "transport", None)
@@ -110,7 +113,7 @@ def is_local_request(request):
     clean_remote = str(remote).strip("[]")
     if ":" in clean_remote and clean_remote.count(":") == 1:
         clean_remote = clean_remote.split(":")[0]
-    local_hosts = {"127.0.0.1", "::1", "localhost", "0.0.0.0", "testclient", "::ffff:127.0.0.1"}
+    local_hosts = {"127.0.0.1", "::1", "localhost", "::ffff:127.0.0.1"}
     if clean_remote in local_hosts or remote in local_hosts:
         return True
     try:
@@ -164,59 +167,6 @@ def is_safe_path(target_path, allowed_bases=None):
         return False
     return False
 
-def sanitize_image_loader_folder(folder_input, default_to_output=True):
-    """
-    Resolves folder input strictly within ComfyUI input/output/temp directories.
-    Rejects directory traversal ('..') and unapproved absolute paths, strictly verifying confinement via commonpath.
-    """
-    allowed_bases = get_allowed_image_directories()
-    input_dir = folder_paths.get_input_directory() if hasattr(folder_paths, "get_input_directory") else "."
-    output_dir = folder_paths.get_output_directory() if hasattr(folder_paths, "get_output_directory") else "."
-    default_dir = os.path.abspath(os.path.realpath(output_dir if default_to_output else input_dir))
-
-    if not folder_input or not str(folder_input).strip():
-        return default_dir
-
-    clean = str(folder_input).strip().rstrip("\\/")
-
-    # 1. Reject directory traversal sequences ('..')
-    norm_slashes = clean.replace("\\", "/")
-    if any(p == ".." for p in norm_slashes.split("/")):
-        print(f"[SaturnNodes Security] Blocked directory traversal in image folder path '{clean}'. Confining to ComfyUI directories.")
-        return default_dir
-
-    # 2. Reject absolute paths (drive letters C:\, POSIX root /, UNC \\server)
-    is_absolute = (
-        os.path.isabs(clean)
-        or bool(re.match(r'^[A-Za-z]:', clean))
-        or clean.startswith(("//", "\\\\"))
-    )
-    if is_absolute:
-        if not is_safe_path(clean, allowed_bases):
-            print(f"[SaturnNodes Security] Blocked absolute image folder path '{clean}'. Confining to ComfyUI directories.")
-            return default_dir
-        return os.path.abspath(os.path.realpath(clean))
-
-    # 3. Handle relative 'input' or 'output' prefixes
-    if clean.lower() == "input" or clean.lower().startswith("input/") or clean.lower().startswith("input\\"):
-        sub = clean[5:].lstrip("\\/")
-        resolved = os.path.join(input_dir, sub) if sub else input_dir
-    elif clean.lower() == "output" or clean.lower().startswith("output/") or clean.lower().startswith("output\\"):
-        sub = clean[6:].lstrip("\\/")
-        resolved = os.path.join(output_dir, sub) if sub else output_dir
-    else:
-        cand_out = os.path.join(output_dir, clean)
-        cand_inp = os.path.join(input_dir, clean)
-        if os.path.exists(cand_inp) and not os.path.exists(cand_out):
-            resolved = cand_inp
-        else:
-            resolved = cand_out
-
-    if is_safe_path(resolved, allowed_bases):
-        return os.path.abspath(os.path.realpath(resolved))
-
-    return default_dir
-
 _ENV_CACHE_LOCK = threading.RLock()
 _ENV_CACHE = None
 _ENV_CACHE_MTIME = None
@@ -228,10 +178,166 @@ def invalidate_env_settings_cache():
         _ENV_CACHE = None
         _ENV_CACHE_MTIME = None
 
-def get_env_setting(key, default_val):
+def parse_env_bool(value, default=False):
+    """Parses a boolean from env/JSON values accepting true/1/yes/on."""
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return bool(default)
+    low = str(value).strip().lower()
+    if low in {"true", "1", "yes", "on"}:
+        return True
+    if low in {"false", "0", "no", "off"}:
+        return False
+    return bool(default)
+
+
+def atomic_write_text(path, content, retries=4):
+    """Atomically writes UTF-8 text to `path` with fsync, Windows lock retry, and guaranteed temp cleanup."""
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            try:
+                os.fsync(handle.fileno())
+            except OSError:
+                pass
+        last_err = None
+        for attempt in range(max(1, int(retries))):
+            try:
+                os.replace(tmp_path, path)
+                tmp_path = None
+                return
+            except PermissionError as exc:
+                last_err = exc
+                time.sleep(0.05 * (attempt + 1))
+        if last_err is not None:
+            raise last_err
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def atomic_write_json(path, data, indent=2, retries=4):
+    """Atomically writes JSON to `path` using atomic_write_text()."""
+    payload = json.dumps(data, indent=indent, ensure_ascii=False)
+    atomic_write_text(path, payload, retries=retries)
+
+
+def get_current_prompt_id(prompt_server=None):
+    """Returns the currently executing ComfyUI prompt_id as a string, or None."""
+    try:
+        if prompt_server is None:
+            from server import PromptServer
+            prompt_server = getattr(PromptServer, "instance", None)
+        if prompt_server is not None:
+            pid = getattr(prompt_server, "last_prompt_id", None)
+            if isinstance(pid, str) and pid:
+                return pid
+            pq = getattr(prompt_server, "prompt_queue", None)
+            if pq is not None and hasattr(pq, "get_current_queue"):
+                running, _ = pq.get_current_queue()
+                if running and len(running) > 0 and len(running[0]) > 1:
+                    return str(running[0][1])
+    except Exception:
+        pass
+    return None
+
+
+_THUMB_PRUNE_LOCK = threading.Lock()
+_THUMB_WRITES_SINCE_PRUNE = 0
+
+
+def _prune_thumbnail_cache(thumbs_dir, max_cached_files=1000):
+    """Prunes oldest cached thumbnails when count exceeds max_cached_files."""
+    try:
+        entries = []
+        with os.scandir(thumbs_dir) as it:
+            for entry in it:
+                if entry.name.endswith(".webp") and entry.is_file():
+                    try:
+                        entries.append((entry.stat().st_mtime_ns, entry.path))
+                    except OSError:
+                        continue
+        if len(entries) <= max_cached_files:
+            return
+        entries.sort(key=lambda item: item[0])
+        to_remove = len(entries) - max_cached_files
+        for _, path in entries[:to_remove]:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def get_or_create_thumbnail(image_path, max_size=256, max_cached_files=1000, thumbs_dir=None):
     """
-    Reads a key setting from ComfyUI/user/default/SaturnNodes/.env safely.
-    Parsed values are cached until the file mtime changes.
+    Returns path to a cached WebP thumbnail (preserving alpha and EXIF orientation).
+    Uses normalized path keys, unique temp files, and periodic LRU pruning.
+    """
+    global _THUMB_WRITES_SINCE_PRUNE
+    if not image_path or not os.path.isfile(image_path):
+        return None
+    if thumbs_dir is None:
+        thumbs_dir = os.path.join(get_saturnnodes_user_dir(), "thumbnails")
+    os.makedirs(thumbs_dir, exist_ok=True)
+    try:
+        mtime = os.path.getmtime(image_path)
+    except OSError:
+        return None
+
+    norm_key = os.path.normcase(os.path.abspath(image_path))
+    digest = hashlib.md5(f"{norm_key}_{mtime}_{max_size}".encode("utf-8")).hexdigest()
+    thumb_path = os.path.join(thumbs_dir, f"{digest}.webp")
+    if os.path.isfile(thumb_path):
+        return thumb_path
+
+    tmp_path = f"{thumb_path}.tmp.{os.getpid()}.{threading.get_ident()}"
+    try:
+        from PIL import Image, ImageOps
+        with Image.open(image_path) as raw:
+            img = ImageOps.exif_transpose(raw)
+            has_alpha = img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info)
+            if has_alpha:
+                img = img.convert("RGBA")
+            elif img.mode != "RGB":
+                img = img.convert("RGB")
+            img.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
+            img.save(tmp_path, "WEBP", quality=82, method=4)
+        os.replace(tmp_path, thumb_path)
+        tmp_path = None
+    except Exception:
+        return None
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+    with _THUMB_PRUNE_LOCK:
+        _THUMB_WRITES_SINCE_PRUNE += 1
+        if _THUMB_WRITES_SINCE_PRUNE >= 50:
+            _THUMB_WRITES_SINCE_PRUNE = 0
+            _prune_thumbnail_cache(thumbs_dir, max_cached_files=max_cached_files)
+
+    return thumb_path
+
+
+def get_env_setting(key, default_val=None):
+    """
+    Reads a key setting from ComfyUI/user/default/SaturnNodes/.env safely,
+    falling back to os.environ and then default_val.
+    Parsed .env values are cached until the file mtime changes.
     """
     global _ENV_CACHE, _ENV_CACHE_MTIME
     user_dir = get_saturnnodes_user_dir()
@@ -261,7 +367,12 @@ def get_env_setting(key, default_val):
             _ENV_CACHE = parsed
             _ENV_CACHE_MTIME = mtime
 
-        return _ENV_CACHE.get(key, default_val)
+        if key in _ENV_CACHE:
+            return _ENV_CACHE[key]
+    env_fallback = os.environ.get(key)
+    if env_fallback is not None:
+        return env_fallback
+    return default_val
 
 def parse_pretty_name(filepath):
     if not filepath or filepath in ["[ NONE ]", "[ RANDOM ]"]:

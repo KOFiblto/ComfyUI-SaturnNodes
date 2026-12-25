@@ -95,6 +95,7 @@ async function extractPromptFromImageUrl(imgSrc) {
 
         let offset = 8;
         const textDecoder = new TextDecoder("utf-8");
+        const latin1Decoder = new TextDecoder("latin1");
         const metadata = {};
 
         while (offset < dataView.byteLength - 8) {
@@ -113,17 +114,33 @@ async function extractPromptFromImageUrl(imgSrc) {
                 const chunkData = new Uint8Array(arrayBuffer, offset + 8, length);
                 let nullIndex = 0;
                 while (nullIndex < chunkData.length && chunkData[nullIndex] !== 0) nullIndex++;
-                const keyword = textDecoder.decode(chunkData.subarray(0, nullIndex));
+                if (nullIndex >= chunkData.length) {
+                    offset += 12 + length;
+                    continue;
+                }
+                const keyword = latin1Decoder.decode(chunkData.subarray(0, nullIndex));
 
                 let textValue = "";
                 if (type === "tEXt") {
-                    textValue = textDecoder.decode(chunkData.subarray(nullIndex + 1));
+                    textValue = latin1Decoder.decode(chunkData.subarray(nullIndex + 1));
                 } else if (type === "iTXt") {
+                    if (nullIndex + 2 >= chunkData.length) {
+                        offset += 12 + length;
+                        continue;
+                    }
                     const compFlag = chunkData[nullIndex + 1];
                     let textStart = nullIndex + 3;
                     while (textStart < chunkData.length && chunkData[textStart] !== 0) textStart++;
+                    if (textStart >= chunkData.length) {
+                        offset += 12 + length;
+                        continue;
+                    }
                     textStart++;
                     while (textStart < chunkData.length && chunkData[textStart] !== 0) textStart++;
+                    if (textStart >= chunkData.length) {
+                        offset += 12 + length;
+                        continue;
+                    }
                     textStart++;
                     if (compFlag === 0) {
                         textValue = textDecoder.decode(chunkData.subarray(textStart));
@@ -230,79 +247,43 @@ async function extractPromptFromImageUrl(imgSrc) {
 
 /**
  * Helper to fetch image metadata and extract the positive prompt text.
+ * Prefers the backend endpoint to avoid downloading multi-MB raw binaries in JS.
  */
-
-async function getImagePromptAndMeta(imgSrc) {
-    if (!imgSrc) return null;
-    let url = new URL(imgSrc, window.location.origin);
-    let filename = url.searchParams.get("filename");
-    let type = url.searchParams.get("type") || "output";
-    let subfolder = url.searchParams.get("subfolder") || "";
-
-    if (!filename) {
-        const parts = url.pathname.split("/");
-        filename = decodeURIComponent(parts[parts.length - 1]);
-    }
-
-    let promptText = null;
-    try {
-        promptText = await extractPromptFromImageUrl(imgSrc);
-    } catch (_) {}
-
-    if (!promptText && filename) {
-        try {
-            const query = `filename=${encodeURIComponent(filename)}&type=${encodeURIComponent(type)}&subfolder=${encodeURIComponent(subfolder)}`;
-            const response = await api.fetchApi(`/saturnnodes/get_image_prompt?${query}`);
-            if (response.ok) {
-                const data = await response.json();
-                if (data && data.prompt) promptText = data.prompt;
-            }
-        } catch (_) {}
-    }
-
-    return {
-        promptText: promptText || "",
-        filename: filename || "image",
-        subfolder: subfolder || "",
-        type: type || "output"
-    };
-}
-
 async function copyImagePrompt(imgSrc) {
     if (!imgSrc) return false;
     let promptText = null;
 
-    // 1. Try client-side direct binary extraction first
+    // 1. Prefer server endpoint
     try {
-        promptText = await extractPromptFromImageUrl(imgSrc);
-    } catch (_) {}
+        const url = new URL(imgSrc, window.location.origin);
+        let filename = url.searchParams.get("filename");
+        let type = url.searchParams.get("type") || "output";
+        let subfolder = url.searchParams.get("subfolder") || "";
 
-    // 2. Fallback to server endpoint
-    if (!promptText) {
-        try {
-            let url = new URL(imgSrc, window.location.origin);
-            let filename = url.searchParams.get("filename");
-            let type = url.searchParams.get("type") || "output";
-            let subfolder = url.searchParams.get("subfolder") || "";
+        if (!filename) {
+            const parts = url.pathname.split("/").filter(Boolean);
+            filename = parts.length ? decodeURIComponent(parts[parts.length - 1]) : "";
+        }
 
-            if (!filename) {
-                const parts = url.pathname.split("/");
-                filename = decodeURIComponent(parts[parts.length - 1]);
-            }
-
-            if (filename) {
-                const query = `filename=${encodeURIComponent(filename)}&type=${encodeURIComponent(type)}&subfolder=${encodeURIComponent(subfolder)}`;
-                const response = await api.fetchApi(`/saturnnodes/get_image_prompt?${query}`);
-                if (response.ok) {
-                    const data = await response.json();
-                    if (data && data.prompt) {
-                        promptText = data.prompt;
-                    }
+        if (filename) {
+            const query = `filename=${encodeURIComponent(filename)}&type=${encodeURIComponent(type)}&subfolder=${encodeURIComponent(subfolder)}`;
+            const response = await api.fetchApi(`/saturnnodes/get_image_prompt?${query}`);
+            if (response && response.ok) {
+                const data = await response.json();
+                if (data && data.prompt) {
+                    promptText = data.prompt;
                 }
             }
-        } catch (e) {
-            console.warn("[SaturnNodes] Direct prompt fetch failed:", e);
         }
+    } catch (e) {
+        console.warn("[SaturnNodes] Direct prompt fetch failed:", e);
+    }
+
+    // 2. Fallback to client-side direct binary PNG chunk extraction
+    if (!promptText) {
+        try {
+            promptText = await extractPromptFromImageUrl(imgSrc);
+        } catch (_) {}
     }
 
     if (promptText) {
@@ -337,8 +318,13 @@ app.registerExtension({
                     content: "📋 Copy Prompt",
                     callback: async () => {
                         const img = imgs[this.imageIndex || 0];
-                        const src = typeof img === "string" ? img : (img?.src || img?.value);
+                        let src = typeof img === "string" ? img : (img?.src || img?.value);
                         if (!src) return;
+                        if (typeof img !== "string" && !img?.src && img?.value && (this.comfyClass === "LoadImage" || this.type === "LoadImage")) {
+                            const filename = String(img.value);
+                            const query = `filename=${encodeURIComponent(filename)}&type=input`;
+                            src = `/view?${query}`;
+                        }
                         const success = await copyImagePrompt(src);
                         if (!success) {
                             if (app.extensionManager?.toast?.add) {
@@ -364,7 +350,15 @@ let lastInteractedAssetCard = null;
 let lastInteractedAssetKey = null;
 
 const ASSET_CARD_SELECTOR =
-    "div[data-virtual-grid-item], [data-asset-id], .asset-card, [data-testid='asset-card'], [data-node-id], .lg-node, .comfy-image-preview, .group";
+    "div[data-virtual-grid-item], [data-asset-id], .asset-card, [data-testid='asset-card'], [data-node-id], .lg-node, .comfy-image-preview";
+
+function anyCopyActionEnabled() {
+    return (
+        isCopyEnabled("SaturnNodes.📋 Prompt Actions.01_EnableAssetsCopyPromptButton") ||
+        isCopyEnabled("SaturnNodes.📋 Prompt Actions.02_EnableContextMenuCopyPrompt") ||
+        isCopyEnabled("SaturnNodes.📋 Prompt Actions.04_EnableInspectAssetButton", false)
+    );
+}
 
 function assetIdentityKey(card) {
     if (!card) return null;
@@ -426,14 +420,14 @@ function getActiveImageSrc() {
     }
     // 2. From currently selected asset card in DOM
     const selected = document.querySelector(
-        'div[data-virtual-grid-item] [data-selected="true"], [data-asset-id][data-selected="true"], .group[data-selected="true"]'
+        'div[data-virtual-grid-item] [data-selected="true"], [data-asset-id][data-selected="true"], .asset-card[data-selected="true"]'
     );
     if (selected) {
         const img = selected.querySelector("img");
         if (img && img.src) return img.src;
     }
     // 3. Any active hover card
-    const hovered = document.querySelector("div[data-virtual-grid-item]:hover, .asset-card:hover, .group:hover");
+    const hovered = document.querySelector("div[data-virtual-grid-item]:hover, .asset-card:hover");
     if (hovered) {
         const img = hovered.querySelector("img");
         if (img && img.src) return img.src;
@@ -447,9 +441,7 @@ function injectCopyPromptNextToDownload(downloadBtn) {
 
     if (isQueueItemElement(downloadBtn)) return;
 
-    const card = downloadBtn.closest(
-        "div[data-virtual-grid-item], [data-asset-id], .asset-card, [data-testid='asset-card'], [data-node-id], .lg-node, .comfy-image-preview, .group"
-    );
+    const card = downloadBtn.closest(ASSET_CARD_SELECTOR);
     if (!card) return;
     if (isQueueItemElement(card)) return;
 
@@ -506,18 +498,21 @@ function injectCopyPromptNextToDownload(downloadBtn) {
                 const activeImg = liveCard.querySelector("img") || img;
                 if (!activeImg || !activeImg.src) return;
                 const success = await copyImagePrompt(activeImg.src);
+                if (copyBtn._resetTimer) clearTimeout(copyBtn._resetTimer);
                 if (hasModernIcons) {
                     copyBtn.innerHTML = success
                         ? `<i class="icon-[lucide--check] size-4 text-emerald-600 pointer-events-none"></i>`
                         : `<i class="icon-[lucide--x] size-4 text-rose-600 pointer-events-none"></i>`;
-                    setTimeout(() => {
+                    copyBtn._resetTimer = setTimeout(() => {
+                        copyBtn._resetTimer = null;
                         copyBtn.innerHTML = `<i class="icon-[lucide--copy] size-4 pointer-events-none"></i>`;
                     }, 2000);
                 } else {
                     copyBtn.innerHTML = success
                         ? `<svg class="size-4 text-emerald-600 pointer-events-none" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="20 6 9 17 4 12"/></svg>`
                         : `<svg class="size-4 text-rose-600 pointer-events-none" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`;
-                    setTimeout(() => {
+                    copyBtn._resetTimer = setTimeout(() => {
+                        copyBtn._resetTimer = null;
                         copyBtn.innerHTML = `<svg class="size-4 pointer-events-none" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>`;
                     }, 2000);
                 }
@@ -622,14 +617,19 @@ function injectContextMenuCopy(contextMenu) {
         copyItem.setAttribute("data-pc-section", "item");
         copyItem.setAttribute("data-p-active", "false");
         copyItem.setAttribute("data-p-focused", "false");
-        copyItem.innerHTML = `
-<div class="p-contextmenu-item-content" data-pc-section="itemcontent">
-  <button class="${btnClass}" tabindex="-1" data-pc-section="itemlink">
-    ${copyIconHtml}
-    <span>Copy prompt</span>
-  </button>
-</div>
-`;
+
+        const contentDiv = document.createElement("div");
+        contentDiv.className = "p-contextmenu-item-content";
+        contentDiv.setAttribute("data-pc-section", "itemcontent");
+
+        const btn = document.createElement("button");
+        btn.className = btnClass;
+        btn.setAttribute("tabindex", "-1");
+        btn.setAttribute("data-pc-section", "itemlink");
+        btn.innerHTML = `${copyIconHtml}<span>Copy prompt</span>`;
+
+        contentDiv.appendChild(btn);
+        copyItem.appendChild(contentDiv);
     } else {
         // Reka UI (ComfyUI frontend 1.61+): mirror the sibling menuitem's tag & classes
         copyItem = document.createElement(downloadLi.tagName.toLowerCase());
@@ -651,9 +651,6 @@ function injectContextMenuCopy(contextMenu) {
         } else {
             if (span) span.textContent = "No image found ❌";
         }
-        setTimeout(() => {
-            document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-        }, 500);
     });
 
     downloadLi.parentElement.insertBefore(copyItem, downloadLi.nextSibling);
@@ -711,13 +708,16 @@ function injectHoverCopyAction(overlayBar) {
         const liveImg = liveCard.querySelector("img") || img;
         if (!liveImg || !liveImg.src) return;
         const success = await copyImagePrompt(liveImg.src);
+        if (copyBtn._resetTimer) clearTimeout(copyBtn._resetTimer);
         if (success) {
             copyBtn.innerHTML = "<span class='text-sm pointer-events-none'>✅</span>";
-            setTimeout(() => (copyBtn.innerHTML = "<span class='text-sm pointer-events-none'>📋</span>"), 2000);
         } else {
             copyBtn.innerHTML = "<span class='text-sm pointer-events-none'>❌</span>";
-            setTimeout(() => (copyBtn.innerHTML = "<span class='text-sm pointer-events-none'>📋</span>"), 2000);
         }
+        copyBtn._resetTimer = setTimeout(() => {
+            copyBtn._resetTimer = null;
+            copyBtn.innerHTML = "<span class='text-sm pointer-events-none'>📋</span>";
+        }, 2000);
     };
 
     const moreBtn =
@@ -734,6 +734,7 @@ function injectHoverCopyAction(overlayBar) {
 
 // 6. Active Scanner for Dynamic Virtual Grid & Context Menus
 function scanAndInject() {
+    if (!anyCopyActionEnabled()) return;
     const downloadBtns = document.querySelectorAll(
         'button[aria-label="Download"], button[aria-label*="ownload" i]'
     );
@@ -750,14 +751,14 @@ function scanAndInject() {
 
 // Delegated hover listener for instant injection during virtual scrolling
 document.addEventListener("pointerover", (e) => {
+    if (!anyCopyActionEnabled()) return;
     const btn = e.target.closest?.('button[aria-label="Download"], button[aria-label*="ownload" i]');
     if (btn) {
         injectCopyPromptNextToDownload(btn);
         return;
     }
-    const card = e.target.closest?.('div[data-virtual-grid-item], [data-asset-id], .asset-card, .group');
+    const card = e.target.closest?.('div[data-virtual-grid-item], [data-asset-id], .asset-card');
     if (card) {
-        registerAssetInteraction(card);
         const cardDl = card.querySelector('button[aria-label="Download"], button[aria-label*="ownload" i]');
         if (cardDl) injectCopyPromptNextToDownload(cardDl);
     }
@@ -769,6 +770,7 @@ document.addEventListener("pointerover", (e) => {
 
 // MutationObserver for DOM changes
 const observer = new MutationObserver((mutations) => {
+    if (!anyCopyActionEnabled()) return;
     for (const mutation of mutations) {
         if (mutation.type === "childList") {
             for (const node of mutation.addedNodes) {

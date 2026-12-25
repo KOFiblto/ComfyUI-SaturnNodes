@@ -1,5 +1,23 @@
 import re
 import math
+from server import PromptServer
+
+
+def _safe_float(value, default=0.0):
+    try:
+        parsed = float(value)
+        return parsed if math.isfinite(parsed) else default
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _safe_int(value, default=0):
+    try:
+        if isinstance(value, float) and not math.isfinite(value):
+            return default
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
 
 class TextAspectRatioFinder:
     @classmethod
@@ -77,9 +95,9 @@ class TextAspectRatioFinder:
     ):
         text_str = str(text) if text is not None else ""
 
-        min_v = float(min_mp)
-        max_v = max(min_v, float(max_mp))
-        effective_mp = max(min_v, min(max_v, float(target_mp)))
+        min_v = max(0.01, _safe_float(min_mp, 0.1))
+        max_v = max(min_v, _safe_float(max_mp, 16.0))
+        effective_mp = max(min_v, min(max_v, _safe_float(target_mp, 1.0)))
 
         valid_ratios = []
         raw_items = [item.strip() for item in str(aspect_ratios or "").split(",") if item.strip()]
@@ -149,8 +167,7 @@ class TextAspectRatioFinder:
             err_msg = f"Aspect ratio '{found_ratio}' is invalid. Falling back to '1:1'."
             print(f"[SaturnNodes] Warning: {err_msg} ({e})")
             try:
-                from server import PromptServer
-                if hasattr(PromptServer, "instance") and PromptServer.instance:
+                if PromptServer.instance is not None:
                     PromptServer.instance.send_sync("saturnnodes_node_error_state", {
                         "node_id": str(unique_id or ""),
                         "title": "Aspect Ratio Warning",
@@ -169,13 +186,11 @@ class TextAspectRatioFinder:
         raw_h = math.sqrt(total_pixels / r)
         raw_w = raw_h * r
 
-        m = max(4, int(multiple_of))
+        m = max(4, _safe_int(multiple_of, 8))
         width = max(m, int(round(raw_w / m)) * m)
         height = max(m, int(round(raw_h / m)) * m)
 
         return (width, height, found_ratio)
-
-from server import PromptServer
 
 class PreviewImageSizeAspectRatio:
     @classmethod
@@ -208,10 +223,13 @@ class PreviewImageSizeAspectRatio:
         ratio_float=None,
         unique_id="default"
     ):
-        w_val = int(width) if width is not None and int(width) > 0 else 0
-        h_val = int(height) if height is not None and int(height) > 0 else 0
+        raw_w = _safe_int(width, 0)
+        raw_h = _safe_int(height, 0)
+        w_val = raw_w if raw_w > 0 else 0
+        h_val = raw_h if raw_h > 0 else 0
         ar_str = str(aspect_ratio).strip() if aspect_ratio is not None else ""
-        r_flt = float(ratio_float) if ratio_float is not None and float(ratio_float) > 0 else 0.0
+        raw_r = _safe_float(ratio_float, 0.0)
+        r_flt = raw_r if raw_r > 0 else 0.0
 
         calc_ratio = 1.0
         display_text = "1 x 1"
@@ -241,11 +259,12 @@ class PreviewImageSizeAspectRatio:
                 display_text = f"1 x {h_disp}"
 
         try:
-            PromptServer.instance.send_sync("saturnnodes_update_preview_aspect_ratio", {
-                "node_id": str(unique_id),
-                "ratio": calc_ratio,
-                "display_text": display_text
-            })
+            if PromptServer.instance is not None:
+                PromptServer.instance.send_sync("saturnnodes_update_preview_aspect_ratio", {
+                    "node_id": str(unique_id),
+                    "ratio": calc_ratio,
+                    "display_text": display_text
+                })
         except Exception:
             pass
 

@@ -8,6 +8,7 @@ import {
     stripImports,
 } from "./fake_dom.mjs";
 import { resolveLiveElement, resolveLiveWidgetElement } from "../web/js/live_dom.js";
+import { isNodeClass } from "../web/js/graph_utils.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "..");
@@ -72,6 +73,7 @@ const context = vm.createContext({
     isSaturnColorsEnabled: () => false,
     resolveLiveElement,
     resolveLiveWidgetElement,
+    isNodeClass,
     setTimeout,
     clearTimeout,
     Math,

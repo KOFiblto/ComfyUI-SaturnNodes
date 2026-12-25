@@ -739,6 +739,68 @@ class TestMaintenanceHelpers(CharacterPresetTestCase):
         self.assertEqual([c["id"] for c in cp.match_cards(p2, cards, match_index=1)], ["PersonB"])
         self.assertEqual([c["id"] for c in cp.match_cards(p2, cards, match_all=True)], ["Emma Watson Young", "PersonB"])
 
+    def test_case_only_rename_preserves_card_and_thumbnail(self):
+        save_card("chey", {"trigger": "Chey", "positive": "portrait"})
+        thumb_path = os.path.splitext(card_json_path("chey"))[0] + ".png"
+        with open(thumb_path, "wb") as handle:
+            handle.write(b"png-bytes")
+        with open(cp.USAGE_FILE, "w", encoding="utf-8") as handle:
+            json.dump({"chey": 5}, handle)
+
+        status, body = cp._save_card_with_rename(
+            "Chey",
+            "chey",
+            {"trigger": "Chey", "positive": "portrait updated"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body["card"]["id"], "Chey")
+        self.assertTrue(os.path.exists(card_json_path("Chey")))
+        self.assertEqual(load_card("Chey")["positive"], "portrait updated")
+        self.assertTrue(os.path.exists(os.path.splitext(card_json_path("Chey"))[0] + ".png"))
+        self.assertEqual(cp.load_usage().get("Chey"), 5)
+        self.assertNotIn("chey", cp.load_usage())
+
+    def test_rename_onto_distinct_existing_card_returns_409(self):
+        save_card("Alpha", {"trigger": "Alpha"})
+        save_card("Beta", {"trigger": "Beta"})
+        status, body = cp._save_card_with_rename("Beta", "Alpha", {"trigger": "Alpha"})
+        self.assertEqual(status, 409)
+        self.assertIn("exists", body["error"].lower())
+
+    def test_cycle_state_is_lru_capped_at_100(self):
+        state = {f"k_{i}": {"index": i, "last_updated": i} for i in range(120)}
+        cp._save_cycle_state(state)
+        loaded = cp._load_cycle_state()
+        self.assertEqual(len(loaded), 100)
+        self.assertNotIn("k_0", loaded)
+        self.assertIn("k_119", loaded)
+
+    def test_whole_word_unicode_and_uppercase_case_sensitive(self):
+        cards = [
+            {"id": "upper", "name": "Upper", "triggers": ["HERA"]},
+            {"id": "uni", "name": "Uni", "triggers": ["Élodie"]},
+        ]
+        self.assertEqual([c["id"] for c in cp.match_cards("AHERA", cards, "Whole Word", case_sensitive=True)], [])
+        self.assertEqual([c["id"] for c in cp.match_cards("meet HERA here", cards, "Whole Word", case_sensitive=True)], ["upper"])
+        self.assertEqual([c["id"] for c in cp.match_cards("avec Élodie!", cards, "Whole Word", case_sensitive=True)], ["uni"])
+
+    def test_match_cards_keeps_later_non_overlapping_trigger(self):
+        cards = [
+            {"id": "emma", "name": "Emma", "triggers": ["Emma Watson"]},
+            {"id": "young", "name": "Young", "triggers": ["Young Emma Watson"]},
+        ]
+        prompt = "Young Emma Watson meets Emma Watson later"
+        matched = cp.match_cards(prompt, cards, "Whole Word", match_all=True)
+        self.assertEqual([c["id"] for c in matched], ["young", "emma"])
+
+    def test_parse_selected_rejects_malformed_types(self):
+        self.assertEqual(parse_selected(123), [])
+        self.assertEqual(parse_selected({"a": 1}), [])
+        self.assertEqual(parse_selected([1, {"bad": True}, "valid"]), ["valid"])
+
+    def test_is_safe_card_id_rejects_windows_invalid_chars(self):
+        for bad in ['bad<name', 'bad>name', 'bad"name', 'bad|name', 'bad?name', 'bad*name']:
+            self.assertFalse(cp.is_safe_card_id(bad), bad)
 
 
 if __name__ == "__main__":

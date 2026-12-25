@@ -1,14 +1,36 @@
 import { app } from "/scripts/app.js";
 import { authenticatedFetch } from "./auth_helper.js";
+import { isNodeClass } from "./graph_utils.js";
 
 // SaturnNodes Local File Runner In-Memory Consent Gate Extension
 app.registerExtension({
     name: "ComfyUI.SaturnNodes.LocalRunner",
     async nodeCreated(node) {
-        if (node.comfyClass !== "RunLocalFileNode") return;
+        if (!isNodeClass(node, "RunLocalFileNode")) return;
 
         node._isAuthorized = false;
         node._authExpiresAt = 0;
+        let expiryTimer = null;
+
+        const clearExpiryTimer = () => {
+            if (expiryTimer !== null) {
+                clearTimeout(expiryTimer);
+                expiryTimer = null;
+            }
+        };
+
+        const scheduleExpiryTimer = () => {
+            clearExpiryTimer();
+            const remainingMs = node._authExpiresAt - Date.now();
+            if (remainingMs > 0) {
+                expiryTimer = setTimeout(() => {
+                    expiryTimer = null;
+                    node._isAuthorized = false;
+                    node._authExpiresAt = 0;
+                    updateVisualStatus();
+                }, remainingMs);
+            }
+        };
 
         const filePathWidget = node.widgets?.find(w => w.name === "file_path");
 
@@ -26,6 +48,7 @@ app.registerExtension({
                     authButton.name = `✅ Authorized (${remainingMin}m left)`;
                 }
             } else {
+                clearExpiryTimer();
                 node._isAuthorized = false;
                 node.title = "🪐 ⚡ Run Local File [DISARMED]";
                 node.color = "#7f1d1d";
@@ -43,6 +66,7 @@ app.registerExtension({
             "⚡ Authorize Run (5 min)",
             null,
             async () => {
+                if (authButton.disabled) return;
                 const scriptName = filePathWidget?.value?.trim() || "configured script";
                 const confirmed = confirm(
                     "🪐 SaturnNodes Security Verification\n\n" +
@@ -56,12 +80,13 @@ app.registerExtension({
 
                 if (!confirmed) return;
 
+                authButton.disabled = true;
                 try {
                     const resp = await authenticatedFetch("/saturnnodes/local_runner/authorize", {
                         method: "POST",
                         headers: { "Content-Type": "application/json" },
                         body: JSON.stringify({
-                            node_id: node.id,
+                            node_id: String(node.id),
                             file_path: filePathWidget?.value || ""
                         })
                     });
@@ -84,6 +109,7 @@ app.registerExtension({
 
                     node._isAuthorized = true;
                     node._authExpiresAt = Date.now() + (300 * 1000);
+                    scheduleExpiryTimer();
                     updateVisualStatus();
 
                     if (app.extensionManager?.toast?.add) {
@@ -97,15 +123,19 @@ app.registerExtension({
                 } catch (e) {
                     console.error("[SaturnNodes Security] Error authorizing script run:", e);
                     alert("❌ Error communicating with authorization service: " + e.message);
+                } finally {
+                    authButton.disabled = false;
                 }
             }
         );
+        authButton.serialize = false;
 
         // Intercept workflow load / configuration: ALWAYS disarm on load!
         const origOnConfigure = node.onConfigure;
         node.onConfigure = function(info) {
             if (origOnConfigure) origOnConfigure.apply(this, arguments);
             // GUARANTEE: Never let imported workflow or image auto-run with consent pre-checked
+            clearExpiryTimer();
             node._isAuthorized = false;
             node._authExpiresAt = 0;
             updateVisualStatus();
@@ -115,12 +145,19 @@ app.registerExtension({
         if (filePathWidget) {
             const origCallback = filePathWidget.callback;
             filePathWidget.callback = function(val) {
+                clearExpiryTimer();
                 node._isAuthorized = false;
                 node._authExpiresAt = 0;
                 updateVisualStatus();
                 if (origCallback) origCallback.apply(this, arguments);
             };
         }
+
+        const origOnRemoved = node.onRemoved;
+        node.onRemoved = function() {
+            clearExpiryTimer();
+            if (origOnRemoved) origOnRemoved.apply(this, arguments);
+        };
 
         // Draw security alert ribbon on canvas if disarmed
         const origOnDrawForeground = node.onDrawForeground;

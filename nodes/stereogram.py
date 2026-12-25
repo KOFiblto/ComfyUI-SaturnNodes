@@ -1,8 +1,11 @@
+import hashlib
 import os
+import threading
 import urllib.request
 import torch
 import torch.nn.functional as F
 import numpy as np
+import comfy.model_management
 
 try:
     import folder_paths
@@ -10,81 +13,110 @@ except ImportError:
     folder_paths = None
 
 # Global ONNX runtime session cache & predicted depth cache
+_DEPTH_LOCK = threading.RLock()
 _DEPTH_ORT_SESSION = None
 _PREDICTED_DEPTH_CACHE = {}
 
+_DEPTH_MODEL_FILENAME = "depth-anything-v2-small-518.onnx"
+_DEPTH_MODEL_SHA256 = "afb6a5c28f3b6bf1618c6e43f02073ef9dfdc70e937502d51603e57b0a1df10c"
+
+
+def _sha256_file(filepath):
+    digest = hashlib.sha256()
+    with open(filepath, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest().lower()
+
+
 def get_depth_model_path():
-    """Returns local path to Depth Anything V2 Small ONNX model."""
-    if folder_paths and hasattr(folder_paths, "models_dir") and folder_paths.models_dir:
-        base_dir = os.path.join(folder_paths.models_dir, "depth")
-    else:
-        base_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "models")
+    """Returns local path to Depth Anything V2 Small ONNX model inside ComfyUI models/depth."""
+    if not (folder_paths and hasattr(folder_paths, "models_dir") and folder_paths.models_dir):
+        raise RuntimeError("ComfyUI folder_paths.models_dir is unavailable; refusing to write models into custom node repo.")
+    base_dir = os.path.join(folder_paths.models_dir, "depth")
     os.makedirs(base_dir, exist_ok=True)
-    return os.path.join(base_dir, "depth-anything-v2-small-518.onnx")
+    return os.path.join(base_dir, _DEPTH_MODEL_FILENAME)
+
 
 def ensure_depth_model():
-    """Downloads Depth Anything V2 Small ONNX model if not already present."""
-    target_path = get_depth_model_path()
-    if os.path.exists(target_path) and os.path.getsize(target_path) > 10 * 1024 * 1024:
-        return target_path
+    """Downloads Depth Anything V2 Small ONNX model if not already present, verifying SHA-256."""
+    with _DEPTH_LOCK:
+        target_path = get_depth_model_path()
+        if os.path.exists(target_path) and os.path.getsize(target_path) > 10 * 1024 * 1024:
+            return target_path
 
-    temp_path = target_path + ".tmp"
-    urls = [
-        "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model.onnx",
-        "https://nqrlabs.com/Stereonix/models/depth-anything-v2-small-518.onnx"
-    ]
+        temp_path = f"{target_path}.tmp.{os.getpid()}.{threading.get_ident()}"
+        urls = [
+            "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model.onnx",
+            "https://nqrlabs.com/Stereonix/models/depth-anything-v2-small-518.onnx"
+        ]
 
-    print("[SaturnNodes 3D] Downloading Depth Anything V2 Small model (~94 MB)...")
-    for url in urls:
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": "ComfyUI-SaturnNodes"})
-            with urllib.request.urlopen(req, timeout=60) as resp, open(temp_path, "wb") as f:
-                total_size = int(resp.headers.get("Content-Length", 0))
-                downloaded = 0
-                last_pct = 0
-                while True:
-                    chunk = resp.read(1024 * 1024 * 2)
-                    if not chunk:
-                        break
-                    f.write(chunk)
-                    downloaded += len(chunk)
-                    if total_size > 0:
-                        pct = int((downloaded / total_size) * 100)
-                        if pct >= last_pct + 25 or pct == 100:
-                            print(f"[SaturnNodes 3D] Model download: {pct}% ({downloaded // (1024*1024)}MB / {total_size // (1024*1024)}MB)")
-                            last_pct = pct
+        print("[SaturnNodes 3D] Downloading Depth Anything V2 Small model (~94 MB)...")
+        for url in urls:
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "ComfyUI-SaturnNodes"})
+                with urllib.request.urlopen(req, timeout=60) as resp, open(temp_path, "wb") as f:
+                    total_size = int(resp.headers.get("Content-Length", 0))
+                    downloaded = 0
+                    last_pct = 0
+                    while True:
+                        comfy.model_management.throw_exception_if_processing_interrupted()
+                        chunk = resp.read(1024 * 1024 * 2)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        downloaded += len(chunk)
+                        if total_size > 0:
+                            pct = int((downloaded / total_size) * 100)
+                            if pct >= last_pct + 25 or pct == 100:
+                                print(f"[SaturnNodes 3D] Model download: {pct}% ({downloaded // (1024*1024)}MB / {total_size // (1024*1024)}MB)")
+                                last_pct = pct
 
-            if os.path.exists(temp_path) and os.path.getsize(temp_path) > 10 * 1024 * 1024:
-                os.replace(temp_path, target_path)
-                print(f"[SaturnNodes 3D] Successfully downloaded Depth Anything V2 to {target_path}")
-                return target_path
-        except Exception as e:
-            print(f"[SaturnNodes 3D] Download error from {url}: {e}")
-            if os.path.exists(temp_path):
-                try:
-                    os.remove(temp_path)
-                except OSError:
-                    pass
+                if os.path.exists(temp_path) and os.path.getsize(temp_path) > 10 * 1024 * 1024:
+                    actual_sha = _sha256_file(temp_path)
+                    if actual_sha != _DEPTH_MODEL_SHA256:
+                        raise RuntimeError(
+                            f"SHA-256 mismatch for downloaded depth model: expected {_DEPTH_MODEL_SHA256}, got {actual_sha}"
+                        )
+                    os.replace(temp_path, target_path)
+                    print(f"[SaturnNodes 3D] Successfully downloaded Depth Anything V2 to {target_path}")
+                    return target_path
+            except comfy.model_management.InterruptProcessingException:
+                if os.path.exists(temp_path):
+                    try:
+                        os.remove(temp_path)
+                    except OSError:
+                        pass
+                raise
+            except Exception as e:
+                print(f"[SaturnNodes 3D] Download error from {url}: {e}")
+                if os.path.exists(temp_path):
+                    try:
+                        os.remove(temp_path)
+                    except OSError:
+                        pass
 
-    raise RuntimeError("Failed to download Depth Anything V2 Small ONNX model.")
+        raise RuntimeError("Failed to download Depth Anything V2 Small ONNX model.")
+
 
 def get_ort_session():
     """Retrieves or loads the ONNX runtime session for depth estimation."""
     global _DEPTH_ORT_SESSION
-    if _DEPTH_ORT_SESSION is not None:
+    with _DEPTH_LOCK:
+        if _DEPTH_ORT_SESSION is not None:
+            return _DEPTH_ORT_SESSION
+
+        try:
+            import onnxruntime as ort
+        except ImportError:
+            raise RuntimeError("onnxruntime is required for built-in depth estimation. Install via: pip install onnxruntime")
+
+        model_path = ensure_depth_model()
+        available_providers = ort.get_available_providers()
+        providers = ["CUDAExecutionProvider", "CPUExecutionProvider"] if "CUDAExecutionProvider" in available_providers else ["CPUExecutionProvider"]
+        
+        _DEPTH_ORT_SESSION = ort.InferenceSession(model_path, providers=providers)
         return _DEPTH_ORT_SESSION
-
-    try:
-        import onnxruntime as ort
-    except ImportError:
-        raise RuntimeError("onnxruntime is required for built-in depth estimation. Install via: pip install onnxruntime")
-
-    model_path = ensure_depth_model()
-    available_providers = ort.get_available_providers()
-    providers = ["CUDAExecutionProvider", "CPUExecutionProvider"] if "CUDAExecutionProvider" in available_providers else ["CPUExecutionProvider"]
-    
-    _DEPTH_ORT_SESSION = ort.InferenceSession(model_path, providers=providers)
-    return _DEPTH_ORT_SESSION
 
 def predict_depth_map(image_np):
     """
@@ -93,6 +125,7 @@ def predict_depth_map(image_np):
     If onnxruntime or the model is unavailable, gracefully falls back to a pseudo-depth map.
     """
     H, W, _ = image_np.shape
+    rgb_np = image_np[..., :3]
     try:
         session = get_ort_session()
         if session is None:
@@ -107,7 +140,7 @@ def predict_depth_map(image_np):
 
         # Letterbox to 518x518 with black padding using PIL
         from PIL import Image
-        uint_img = (image_np * 255.0).clip(0, 255).astype(np.uint8)
+        uint_img = (rgb_np * 255.0).clip(0, 255).astype(np.uint8)
         scaled_pil = Image.fromarray(uint_img).resize((scaled_w, scaled_h), Image.Resampling.BILINEAR)
         scaled_img = np.array(scaled_pil, dtype=np.uint8)
 
@@ -163,8 +196,11 @@ def draw_alignment_dot(target_tensor, cx, cy, radius=5):
     inner = dist_sq <= (radius ** 2)
     outer = (dist_sq <= ((radius + 1.5) ** 2)) & (~inner)
 
-    target_tensor[yy[outer], xx[outer]] = 0.0
-    target_tensor[yy[inner], xx[inner]] = 1.0
+    target_tensor[yy[outer], xx[outer], :3] = 0.0
+    target_tensor[yy[inner], xx[inner], :3] = 1.0
+    if target_tensor.shape[-1] > 3:
+        target_tensor[yy[outer], xx[outer], 3:] = 1.0
+        target_tensor[yy[inner], xx[inner], 3:] = 1.0
 
 
 class SaturnStereo3D:
@@ -245,17 +281,6 @@ class SaturnStereo3D:
                     "default": "Smooth (Bilinear Grid)",
                     "tooltip": "Hole-filling interpolation for occlusion gaps."
                 }),
-                "preview_zoom": ([
-                    "Fit",
-                    "25%",
-                    "33%",
-                    "50%",
-                    "75%",
-                    "100%"
-                ], {
-                    "default": "50%",
-                    "tooltip": "Scale preview for easier cross-eye viewing on canvas (does not affect full output)."
-                }),
             },
             "optional": {
                 "depth_map": ("IMAGE", {
@@ -290,10 +315,12 @@ class SaturnStereo3D:
         outer_border=0,
         alignment_dots=True,
         fill_method="Smooth (Bilinear Grid)",
-        preview_zoom="50%",
         depth_map=None,
         **kwargs
     ):
+        # Always operate on 3-channel RGB for stereoscopic compositing
+        if image.shape[-1] > 3:
+            image = image[..., :3]
         device = image.device
         B, H, W, C = image.shape
 
@@ -324,21 +351,20 @@ class SaturnStereo3D:
             # Automatic Depth Estimation via Depth Anything V2 Small ONNX (cached for instant slider responsiveness)
             cpu_img = image.detach().cpu().numpy()
             for b in range(B):
-                # Fast signature based on shape, sum, and corner samples
-                img_slice = cpu_img[b]
-                cache_key = (
-                    img_slice.shape,
-                    round(float(img_slice.sum()), 2),
-                    round(float(img_slice[0, 0, 0]), 4),
-                    round(float(img_slice[-1, -1, -1]), 4)
-                )
-                if cache_key in _PREDICTED_DEPTH_CACHE:
-                    d_np = _PREDICTED_DEPTH_CACHE[cache_key]
-                else:
+                comfy.model_management.throw_exception_if_processing_interrupted()
+                img_slice = np.ascontiguousarray(cpu_img[b])
+                digest = hashlib.sha256()
+                digest.update(str(img_slice.shape).encode("utf-8"))
+                digest.update(img_slice.tobytes())
+                cache_key = digest.hexdigest()
+                with _DEPTH_LOCK:
+                    d_np = _PREDICTED_DEPTH_CACHE.get(cache_key)
+                if d_np is None:
                     d_np = predict_depth_map(img_slice)
-                    while len(_PREDICTED_DEPTH_CACHE) >= 16:
-                        _PREDICTED_DEPTH_CACHE.pop(next(iter(_PREDICTED_DEPTH_CACHE)))
-                    _PREDICTED_DEPTH_CACHE[cache_key] = d_np
+                    with _DEPTH_LOCK:
+                        while len(_PREDICTED_DEPTH_CACHE) >= 16:
+                            _PREDICTED_DEPTH_CACHE.pop(next(iter(_PREDICTED_DEPTH_CACHE)))
+                        _PREDICTED_DEPTH_CACHE[cache_key] = d_np
                 depth_tensors.append(torch.from_numpy(d_np).to(device=device, dtype=torch.float32))
 
         depth_batch = torch.stack(depth_tensors, dim=0) # [B, H, W]
@@ -456,21 +482,16 @@ class SaturnStereo3D:
                 # Center coordinates above left and right panels
                 cx_left = border + (W // 2)
                 cx_right = border + W + gap_w + (W // 2)
-                cy_dot = border // 2 if border >= 18 else min(16, H // 12)
+                cy_dot = border // 2 if border >= 18 else max(0, min(16, H // 12))
 
                 dot_radius = max(4, min(8, W // 100))
-                for b in range(B):
-                    draw_alignment_dot(stereogram[b], cx_left, cy_dot, radius=dot_radius)
-                    draw_alignment_dot(stereogram[b], cx_right, cy_dot, radius=dot_radius)
+                if border > 0 or H >= (dot_radius * 2 + 4):
+                    for b in range(B):
+                        draw_alignment_dot(stereogram[b], cx_left, cy_dot, radius=dot_radius)
+                        draw_alignment_dot(stereogram[b], cx_right, cy_dot, radius=dot_radius)
 
         # 7. Convert Depth to 3-channel image for output
         depth_output = depth_cropped.unsqueeze(-1).repeat(1, 1, 1, 3)
-
-        try:
-            import comfy.model_management
-            comfy.model_management.soft_empty_cache()
-        except Exception:
-            pass
 
         return (stereogram, left_eye, right_eye, depth_output)
 

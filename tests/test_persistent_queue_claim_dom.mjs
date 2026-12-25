@@ -89,8 +89,8 @@ await extension.setup();
 
 assert.deepEqual(
     [...apiEvents.keys()].sort(),
-    ["executing", "execution_start", "status"],
-    "persistent queue must listen for queue status events"
+    ["executing", "execution_start", "reconnected", "status"],
+    "persistent queue must listen for queue status and reconnect events"
 );
 
 // No claim before the 500ms startup delay.
@@ -110,10 +110,15 @@ assert.deepEqual(
     "claim body must carry the API client id"
 );
 
-// Status events re-claim ownership (a reconnecting tab takes over recovery).
+// Duplicate status events for the same client id must NOT re-claim ownership.
 apiEvents.get("status")[0]();
 await flush();
-assert.equal(fetchCalls.length, 2, "status events must re-claim queue ownership");
+assert.equal(fetchCalls.length, 1, "duplicate status events for the same clientId must not re-claim");
+
+// Reconnecting explicitly re-claims ownership for the same client id.
+apiEvents.get("reconnected")[0]();
+await flush();
+assert.equal(fetchCalls.length, 2, "reconnect event must re-claim queue ownership");
 assert.deepEqual(JSON.parse(fetchCalls[1].options.body), { client_id: "client-abc" });
 
 // A client without an id must not send a claim.

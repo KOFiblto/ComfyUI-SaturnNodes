@@ -25,6 +25,8 @@ class TestPromptQueueIterator(unittest.TestCase):
         self.node = PromptQueueIterator()
         self.temp_dir = tempfile.mkdtemp()
         self.state_file = os.path.join(self.temp_dir, "test_state.json")
+        if pi.PromptServer.instance is not None:
+            pi.PromptServer.instance.last_prompt_id = None
 
     def tearDown(self):
         shutil.rmtree(self.temp_dir, ignore_errors=True)
@@ -482,6 +484,35 @@ class TestPromptQueueIterator(unittest.TestCase):
             pi.STATE_FILE = old_file
             pi.USER_DIR = old_user
             invalidate_state_cache()
+
+    def test_random_cycle_reshuffles_after_cycle_one(self):
+        pack = "A\n\nB\n\nC\n\nD"
+        state_db = {}
+        shuffle_calls = 0
+
+        def fake_shuffle(seq):
+            nonlocal shuffle_calls
+            shuffle_calls += 1
+            if shuffle_calls == 2:
+                seq.reverse()
+
+        with patch("nodes.prompt_iterator.load_state", side_effect=lambda: dict(state_db)), \
+             patch("nodes.prompt_iterator.save_state", side_effect=lambda s: state_db.update(s)), \
+             patch("nodes.prompt_iterator.PromptServer.instance.send_sync"), \
+             patch("nodes.prompt_iterator.random.shuffle", side_effect=fake_shuffle):
+            cycle1 = [
+                self.node.process_queue(pop_mode="Random (Cycle)", text=pack, unique_id="reshuffle_node")[0]
+                for _ in range(4)
+            ]
+            cycle2 = [
+                self.node.process_queue(pop_mode="Random (Cycle)", text=pack, unique_id="reshuffle_node")[0]
+                for _ in range(4)
+            ]
+
+        self.assertEqual(cycle1, ["A", "B", "C", "D"])
+        self.assertEqual(cycle2, ["D", "C", "B", "A"])
+        self.assertEqual(shuffle_calls, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

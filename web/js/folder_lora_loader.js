@@ -3,6 +3,21 @@ import { api } from "/scripts/api.js";
 import { isSaturnColorsEnabled } from "../saturnnodes_colors.js";
 import { authenticatedFetch } from "./auth_helper.js";
 import { resolveLiveWidgetElement } from "./live_dom.js";
+import { isNodeClass } from "./graph_utils.js";
+
+function safeStorageGet(key) {
+    try {
+        return localStorage.getItem(key);
+    } catch (_) {
+        return null;
+    }
+}
+
+function safeStorageSet(key, value) {
+    try {
+        localStorage.setItem(key, value);
+    } catch (_) {}
+}
 
 // Hash folder name to get a consistent color for the border
 function getFolderBorderColor(folderName) {
@@ -439,7 +454,7 @@ app.registerExtension({
     name: "ComfyUI.SaturnNodes.FolderLoraLoader",
     async nodeCreated(node) {
         // --- 1. ORIGINAL DROPDOWN NODES ---
-        if (node.comfyClass === "FolderLoraLoader" || node.comfyClass === "FolderLoraLoaderPretty" || node.type === "FolderLoraLoader" || node.type === "FolderLoraLoaderPretty") {
+        if (isNodeClass(node, "FolderLoraLoader") || isNodeClass(node, "FolderLoraLoaderPretty")) {
             const folderWidget = node.widgets.find(w => w.name === "folder");
             const loraWidget = node.widgets.find(w => w.name === "lora_name");
             
@@ -528,6 +543,13 @@ app.registerExtension({
                     return result;
                 };
 
+                const origOnRemoved = node.onRemoved;
+                node.onRemoved = function() {
+                    clearTimeout(debounceTimer);
+                    activeRequest = null;
+                    if (origOnRemoved) origOnRemoved.apply(this, arguments);
+                };
+
                 setTimeout(() => {
                     const initValue = hiddenWidget.value || loraWidget.value;
                     if (initValue && initValue !== "[ NONE ]") {
@@ -539,359 +561,8 @@ app.registerExtension({
             }
         }
 
-        // --- 2. VISUAL PRETTY PICKER V1 ---
-        if (node.comfyClass === "FolderLoraLoaderVisualPretty") {
-            // Force node size to look wide and accommodate the visual picker viewport
-            node.size = [380, 320];
-
-            node.computeSize = function() {
-                return [380, 320];
-            };
-
-            const folderWidget = node.widgets.find(w => w.name === "folder");
-            
-            const getHiddenWidget = (name, defaultVal) => {
-                const widgets = node.widgets.filter(w => w.name === name);
-                if (widgets.length > 1) {
-                    for (let i = 1; i < widgets.length; i++) {
-                        node.widgets.splice(node.widgets.indexOf(widgets[i]), 1);
-                    }
-                }
-                if (widgets.length === 1) {
-                    widgets[0].hidden = true;
-                    widgets[0].computeSize = () => [0, 0];
-                    return widgets[0];
-                }
-                const w = node.addWidget("text", name, defaultVal, () => {}, { serialize: true });
-                w.hidden = true;
-                w.computeSize = () => [0, 0];
-                return w;
-            };
-            const hiddenWidget = getHiddenWidget("_selected_lora", "[ NONE ]");
-
-            // Create Visual HTML DOM Element
-            const viewContainer = document.createElement("div");
-            viewContainer.className = "lora-visual-container grid-layout";
-            node.properties = node.properties || {};
-            const initialZoom = node.properties["tile_size"] != null
-                ? node.properties["tile_size"]
-                : (localStorage.getItem("comfy_lora_picker_zoom") || "80");
-            node.properties["tile_size"] = parseInt(initialZoom);
-            viewContainer.style.setProperty("--lora-tile-size", `${initialZoom}px`);
-
-            // Embed DOM Widget inside the node container
-            const domWidget = node.addDOMWidget("lora_visual_picker", "HTML", viewContainer, {
-                getValue() { return hiddenWidget.value; },
-                setValue(val) { hiddenWidget.value = val; },
-                serialize: false
-            });
-
-            viewContainer.style.setProperty("height", "100%", "important");
-            viewContainer.style.setProperty("max-height", "100%", "important");
-            viewContainer.style.setProperty("box-sizing", "border-box", "important");
-
-            domWidget.computeLayoutSize = function() {
-                return { minHeight: 160, maxHeight: undefined, minWidth: 300 };
-            };
-            delete domWidget.computeSize;
-
-            const onResize = node.onResize;
-            node.onResize = function(size) {
-                if (onResize) onResize.apply(this, arguments);
-                if (size) {
-                    node.userCustomHeight = size[1];
-                }
-            };
-
-            // Add Zoom slider widget
-            const zoomWidget = node.addWidget(
-                "slider",
-                "tile_size",
-                parseInt(initialZoom),
-                (val) => {
-                    node.properties = node.properties || {};
-                    node.properties["tile_size"] = val;
-                    viewContainer.style.setProperty("--lora-tile-size", `${val}px`);
-                    if (app.graph) app.graph.setDirtyCanvas(true, true);
-                },
-                { min: 50, max: 180, step: 1 }
-            );
-            zoomWidget.serialize = false;
-
-            let activeRequest = null;
-            let debounceTimer = null;
-
-            const updateVisualGrid = async () => {
-                const folder = folderWidget.value || "";
-                const currentRequest = Symbol();
-                activeRequest = currentRequest;
-
-                try {
-                    const response = await api.fetchApi(`/saturnnodes/folder_lora_loader/get_loras?folder=${encodeURIComponent(folder)}&pretty=true`);
-                    if (activeRequest !== currentRequest) return;
-                    const data = await response.json();
-
-                    viewContainer.innerHTML = "";
-                    if (viewContainer._tileObserver) {
-                        try { viewContainer._tileObserver.disconnect(); } catch (_) {}
-                    }
-                    const tileObserver = new IntersectionObserver((entries, observer) => {
-                        entries.forEach(entry => {
-                            if (entry.isIntersecting) {
-                                const img = entry.target;
-                                if (img.dataset.src) {
-                                    img.src = img.dataset.src;
-                                    img.removeAttribute("data-src");
-                                }
-                                observer.unobserve(img);
-                            }
-                        });
-                    }, { root: viewContainer, rootMargin: "150px" });
-                    viewContainer._tileObserver = tileObserver;
-
-                    // Calculate Top 3 Ranks by versionless pretty name
-                    const getTop3Ranks = () => {
-                        const prettyCounts = {};
-                        if (data.usage && data.mapping) {
-                            Object.entries(data.mapping).forEach(([displayName, systemPath]) => {
-                                const count = data.usage[systemPath] || 0;
-                                if (count > 0) {
-                                    let prettyName = displayName;
-                                    if (prettyName.includes(" - ")) {
-                                        prettyName = prettyName.split(" - ", 2)[1];
-                                    }
-                                    prettyName = prettyName.replace(/\s+V\d+(\.\d+)?$/i, "").trim();
-                                    prettyCounts[prettyName] = Math.max(prettyCounts[prettyName] || 0, count);
-                                }
-                            });
-                        }
-                        
-                        const sorted = Object.entries(prettyCounts)
-                            .sort((a, b) => b[1] - a[1]);
-                            
-                        const ranks = { rank1: [], rank2: [], rank3: [] };
-                        const uniqueCounts = [...new Set(sorted.map(x => x[1]))];
-                        
-                        sorted.forEach(([name, count]) => {
-                            if (count === uniqueCounts[0]) ranks.rank1.push(name);
-                            else if (count === uniqueCounts[1]) ranks.rank2.push(name);
-                            else if (count === uniqueCounts[2]) ranks.rank3.push(name);
-                        });
-                        return ranks;
-                    };
-                    const ranks = getTop3Ranks();
-
-                    // Helper to create special tiles (NONE and RANDOM)
-                    const createSpecialTile = (name, labelText, borderCol, bgClass) => {
-                        const tile = document.createElement("div");
-                        tile.className = "lora-tile " + bgClass;
-                        tile.dataset.loraName = name;
-                        tile.style.borderColor = borderCol;
-                        tile.dataset.folderColor = borderCol;
-
-                        const curWidget = getHiddenWidget();
-                        const hiddenVal = curWidget.value;
-                        if (hiddenVal === name) {
-                            tile.className += " selected";
-                            tile.style.borderColor = "#00ff66";
-                        }
-
-                        const fallback = document.createElement("div");
-                        fallback.className = "lora-tile-fallback " + bgClass;
-                        fallback.innerText = labelText;
-                        tile.appendChild(fallback);
-
-                        const label = document.createElement("div");
-                        label.className = "lora-tile-label";
-                        label.innerText = labelText;
-                        tile.appendChild(label);
-
-                        tile.addEventListener("click", () => {
-                            const siblings = viewContainer.querySelectorAll(".lora-tile");
-                            siblings.forEach(s => {
-                                s.classList.remove("selected");
-                                if (s.dataset.folderColor) {
-                                    s.style.borderColor = s.dataset.folderColor;
-                                } else {
-                                    s.style.borderColor = "";
-                                }
-                            });
-                            tile.classList.add("selected");
-                            tile.style.borderColor = "#00ff66";
-                            
-                            const w = getHiddenWidget();
-                            w.value = name;
-                            if (w.callback) w.callback(name);
-                            node.triggerSlotEvent?.(0);
-                        });
-
-                        viewContainer.appendChild(tile);
-                    };
-
-                    // NONE and RANDOM tiles at the top
-                    createSpecialTile("[ NONE ]", "NONE", "#ff3333", "lora-tile-none");
-                    createSpecialTile("[ RANDOM ]", "RANDOM", "#ffaa00", "lora-tile-random");
-
-                    const bypassThumbs = getBypassThumbnailDownscaling();
-
-                    data.names.forEach(loraName => {
-                        if (loraName === "[ NONE ]" || loraName === "[ RANDOM ]") return;
-
-                        const tile = document.createElement("div");
-                        tile.className = "lora-tile";
-                        tile.dataset.loraName = loraName;
-                        
-                        const subFolder = loraName.includes(" - ") ? loraName.split(" - ")[0] : "";
-                        const borderCol = getFolderBorderColor(subFolder);
-                        if (borderCol) {
-                            tile.style.borderColor = borderCol;
-                            tile.dataset.folderColor = borderCol;
-                        }
-
-                        const curWidget = getHiddenWidget();
-                        if (curWidget.value === loraName) {
-                            tile.className += " selected";
-                            tile.style.borderColor = "#00ff66";
-                        }
-
-                        const img = document.createElement("img");
-                        img.loading = "lazy";
-                        img.dataset.src = `/saturnnodes/folder_lora_loader/get_preview?lora=${encodeURIComponent(loraName)}&folder=${encodeURIComponent(folder)}&pretty=true` + (bypassThumbs ? "&full=true" : "&size=200");
-                        tileObserver.observe(img);
-                        
-                        img.onerror = () => {
-                            img.remove();
-                            const fallback = document.createElement("div");
-                            fallback.className = "lora-tile-fallback";
-                            fallback.innerText = loraName;
-                            tile.prepend(fallback);
-                        };
-                        tile.appendChild(img);
-
-                        // Rank classification based on versionless pretty name
-                        let tilePrettyName = loraName;
-                        if (tilePrettyName.includes(" - ")) {
-                            tilePrettyName = tilePrettyName.split(" - ", 2)[1];
-                        }
-                        tilePrettyName = tilePrettyName.replace(/\s+V\d+(\.\d+)?$/i, "").trim();
-
-                        const systemPath = data.mapping[loraName];
-                        const usageCount = (data.usage && systemPath) ? (data.usage[systemPath] || 0) : 0;
-                        const isOver100 = usageCount >= 100;
-
-                        let rankClass = "";
-                        if (ranks.rank1.includes(tilePrettyName)) {
-                            rankClass = isOver100 ? "rank-1-100" : "rank-1";
-                        } else if (ranks.rank2.includes(tilePrettyName)) {
-                            rankClass = isOver100 ? "rank-2-100" : "rank-2";
-                        } else if (ranks.rank3.includes(tilePrettyName)) {
-                            rankClass = isOver100 ? "rank-3-100" : "rank-3";
-                        } else if (isOver100) {
-                            rankClass = "over-100";
-                        }
-
-                        if (rankClass) {
-                            tile.classList.add(rankClass);
-                        }
-
-                        if (usageCount > 0) {
-                            const badge = document.createElement("div");
-                            badge.className = "lora-tile-badge";
-                            if (rankClass) badge.classList.add(rankClass);
-                            badge.innerText = isOver100 ? `🔥 ${usageCount}` : usageCount;
-                            tile.appendChild(badge);
-                        }
-
-                        // Add bottom caption label
-                        const label = document.createElement("div");
-                        label.className = "lora-tile-label";
-                        label.innerText = loraName;
-                        tile.appendChild(label);
-
-                        // Trigger click selection
-                        tile.addEventListener("click", () => {
-                            const siblings = viewContainer.querySelectorAll(".lora-tile");
-                            siblings.forEach(s => {
-                                s.classList.remove("selected");
-                                if (s.dataset.folderColor) {
-                                    s.style.borderColor = s.dataset.folderColor;
-                                } else {
-                                    s.style.borderColor = "";
-                                }
-                            });
-                            tile.classList.add("selected");
-                            tile.style.borderColor = "#00ff66";
-                            
-                            const w = getHiddenWidget();
-                            w.value = loraName;
-                            if (w.callback) w.callback(loraName);
-                            node.triggerSlotEvent?.(0);
-                        });
-
-                        viewContainer.appendChild(tile);
-                    });
-                } catch (e) {
-                    console.error("Failed to build visual picker", e);
-                }
-            };
-
-            folderWidget.callback = () => {
-                clearTimeout(debounceTimer);
-                debounceTimer = setTimeout(() => updateVisualGrid(), 350);
-            };
-
-            const originalOnConfigure = node.onConfigure;
-            node.onConfigure = function(config) {
-                if (originalOnConfigure) originalOnConfigure.apply(this, arguments);
-
-                if (config && config.size && config.size[1]) {
-                    node.userCustomHeight = config.size[1];
-                }
-
-                const savedTileSize = (config && config.properties && config.properties["tile_size"] != null)
-                    ? config.properties["tile_size"]
-                    : (node.properties && node.properties["tile_size"] != null ? node.properties["tile_size"] : null);
-
-                if (savedTileSize != null) {
-                    node.properties = node.properties || {};
-                    node.properties["tile_size"] = savedTileSize;
-                    if (zoomWidget) {
-                        zoomWidget.value = parseInt(savedTileSize);
-                    }
-                    if (viewContainer && viewContainer.style) {
-                        viewContainer.style.setProperty("--lora-tile-size", `${savedTileSize}px`);
-                    }
-                }
-                
-                // Selections are device-local and cleared on load/reload.
-                const curWidget = hiddenWidget;
-                if (curWidget) {
-                    curWidget.value = "[ NONE ]";
-                }
-                setTimeout(() => updateVisualGrid(), 100);
-            };
-
-            const originalOnSerialize = node.onSerialize;
-            node.onSerialize = function(o) {
-                const result = originalOnSerialize ? originalOnSerialize.apply(this, arguments) : undefined;
-                if (o && Array.isArray(o.widgets_values) && Array.isArray(this.widgets)) {
-                    let sIdx = 0;
-                    for (const w of this.widgets) {
-                        if (w.serialize === false || w.options?.serialize === false) continue;
-                        if (w === hiddenWidget && sIdx < o.widgets_values.length) {
-                            o.widgets_values[sIdx] = "[ NONE ]";
-                        }
-                        sIdx += 1;
-                    }
-                }
-                return result;
-            };
-
-            setTimeout(() => updateVisualGrid(), 100);
-        }
-
-        // --- 3. VISUAL PRETTY PICKER V2 (Collapsible folders & Multi-selection) ---
-        if (node.comfyClass === "VisualLoraLoader" || node.type === "VisualLoraLoader") {
+        // --- 2. VISUAL PRETTY PICKER V2 (Collapsible folders & Multi-selection) ---
+        if (isNodeClass(node, "VisualLoraLoader")) {
             node.size = [380, 360];
 
             const folderWidget = node.widgets.find(w => w.name === "folder");
@@ -961,7 +632,7 @@ app.registerExtension({
             node.properties = node.properties || {};
             const initialZoom = node.properties["tile_size"] != null
                 ? node.properties["tile_size"]
-                : (localStorage.getItem("comfy_lora_picker_zoom") || "80");
+                : (safeStorageGet("comfy_lora_picker_zoom") || "80");
             node.properties["tile_size"] = parseInt(initialZoom);
             viewContainer.style.setProperty("--lora-tile-size", `${initialZoom}px`);
 
@@ -1270,6 +941,7 @@ app.registerExtension({
                     node.properties = node.properties || {};
                     node.properties["tile_size"] = val;
                     viewContainer.style.setProperty("--lora-tile-size", `${val}px`);
+                    safeStorageSet("comfy_lora_picker_zoom", String(val));
                     if (app.graph) app.graph.setDirtyCanvas(true, true);
                 },
                 { min: 50, max: 180, step: 1 }
@@ -1359,6 +1031,9 @@ app.registerExtension({
             let activeRequest = null;
             let debounceTimer = null;
             let foldersMap = {};
+            let lastLoraData = null;
+            let currentImageObserver = null;
+            let sizeUpdateTimer = null;
 
             const getSelectedLoras = () => {
                 const curWidget = getHiddenWidget();
@@ -1463,17 +1138,13 @@ app.registerExtension({
                 node.triggerSlotEvent?.(0);
             };
 
-            const updateVisualGrid = async () => {
-                const folder = folderWidget.value || "";
-                const scrapeOnNew = getHiddenScrapeWidget().value;
-                const currentRequest = Symbol();
-                activeRequest = currentRequest;
-
+            const renderVisualGrid = (data) => {
+                if (!data) return;
                 try {
-                    const response = await api.fetchApi(`/saturnnodes/folder_lora_loader/get_loras?folder=${encodeURIComponent(folder)}&pretty=true&scrape_on_new=${encodeURIComponent(scrapeOnNew)}`);
-                    if (activeRequest !== currentRequest) return;
-                    const data = await response.json();
-
+                    if (currentImageObserver) {
+                        try { currentImageObserver.disconnect(); } catch (_) {}
+                        currentImageObserver = null;
+                    }
                     gridContainer.innerHTML = "";
 
                     foldersMap = {};
@@ -1617,6 +1288,7 @@ app.registerExtension({
                             }
                         });
                     }, { root: gridContainer, rootMargin: "150px" });
+                    currentImageObserver = imageObserver;
 
                     // --- Render folder groups ---
                     const bypassThumbs = getBypassThumbnailDownscaling();
@@ -1627,7 +1299,7 @@ app.registerExtension({
 
                         const folderContainer = document.createElement("div");
                         folderContainer.className = "lora-folder-container";
-                        const isCollapsed = localStorage.getItem(`comfy_lora_picker_folder_collapsed_${subFolder}`) === "true";
+                        const isCollapsed = safeStorageGet(`comfy_lora_picker_folder_collapsed_${subFolder}`) === "true";
                         if (isCollapsed) {
                             folderContainer.classList.add("collapsed");
                         }
@@ -1683,7 +1355,7 @@ app.registerExtension({
                         header.addEventListener("click", () => {
                             const collapsed = folderContainer.classList.toggle("collapsed");
                             header.classList.toggle("collapsed", collapsed);
-                            localStorage.setItem(`comfy_lora_picker_folder_collapsed_${subFolder}`, collapsed ? "true" : "false");
+                            safeStorageSet(`comfy_lora_picker_folder_collapsed_${subFolder}`, collapsed ? "true" : "false");
                         });
 
                         folderContainer.appendChild(header);
@@ -1792,7 +1464,26 @@ app.registerExtension({
 
                     // Set initial checkboxes state
                     updateFolderCheckboxes();
-                    setTimeout(() => updateNodeSize(), 50);
+                    clearTimeout(sizeUpdateTimer);
+                    sizeUpdateTimer = setTimeout(() => updateNodeSize(), 50);
+                } catch (e) {
+                    console.error("Failed to build visual picker v2", e);
+                }
+            };
+
+            const updateVisualGrid = async () => {
+                const folder = folderWidget.value || "";
+                const scrapeOnNew = getHiddenScrapeWidget().value;
+                const currentRequest = Symbol();
+                activeRequest = currentRequest;
+
+                try {
+                    const response = await api.fetchApi(`/saturnnodes/folder_lora_loader/get_loras?folder=${encodeURIComponent(folder)}&pretty=true&scrape_on_new=${encodeURIComponent(scrapeOnNew)}`);
+                    if (activeRequest !== currentRequest) return;
+                    const data = await response.json();
+                    if (activeRequest !== currentRequest) return;
+                    lastLoraData = data;
+                    renderVisualGrid(data);
                 } catch (e) {
                     console.error("Failed to build visual picker v2", e);
                 }
@@ -1809,7 +1500,11 @@ app.registerExtension({
                     const origCb = w.callback;
                     w.callback = function() {
                         if (origCb) origCb.apply(this, arguments);
-                        updateVisualGrid();
+                        if (lastLoraData) {
+                            renderVisualGrid(lastLoraData);
+                        } else {
+                            updateVisualGrid();
+                        }
                     };
                 }
             });
@@ -1846,14 +1541,14 @@ app.registerExtension({
 
                 const curModeWidget = getHiddenModeWidget();
                 const modeIndex = node.widgets.indexOf(curModeWidget);
-                const savedMode = (config.widgets_values && modeIndex !== -1) ? config.widgets_values[modeIndex] : curModeWidget.value;
+                const savedMode = (config?.widgets_values && modeIndex !== -1) ? config.widgets_values[modeIndex] : curModeWidget.value;
                 if (savedMode) {
                     curModeWidget.value = savedMode;
                 }
 
                 const curScrapeWidget = getHiddenScrapeWidget();
                 const scrapeIndex = node.widgets.indexOf(curScrapeWidget);
-                const savedScrape = (config.widgets_values && scrapeIndex !== -1) ? config.widgets_values[scrapeIndex] : curScrapeWidget.value;
+                const savedScrape = (config?.widgets_values && scrapeIndex !== -1) ? config.widgets_values[scrapeIndex] : curScrapeWidget.value;
                 if (curScrapeWidget) {
                     const sVal = String(savedScrape ?? "true");
                     curScrapeWidget.value = (sVal === "false") ? "false" : "true";
@@ -1897,7 +1592,7 @@ app.registerExtension({
                     const badgeText = label;
                     const tw = ctx.measureText(badgeText).width;
                     const bx = node.size[0] - tw - 16;
-                    const by = -LiteGraph.NODE_TITLE_HEIGHT + 3;
+                    const by = -(globalThis.LiteGraph?.NODE_TITLE_HEIGHT ?? 30) + 3;
 
                     if (isSaturn) {
                         ctx.fillStyle = count > 0 ? "rgba(180, 140, 95, 0.25)" : "rgba(255, 255, 255, 0.08)";
@@ -1929,6 +1624,18 @@ app.registerExtension({
             node.onResize = function() {
                 if (origOnResize) origOnResize.apply(this, arguments);
                 node._enforceFixedLoraBadgeSize?.();
+            };
+
+            const origOnRemoved = node.onRemoved;
+            node.onRemoved = function() {
+                clearTimeout(debounceTimer);
+                clearTimeout(sizeUpdateTimer);
+                activeRequest = null;
+                if (currentImageObserver) {
+                    try { currentImageObserver.disconnect(); } catch (_) {}
+                    currentImageObserver = null;
+                }
+                if (origOnRemoved) origOnRemoved.apply(this, arguments);
             };
 
             syncModeToggleUI();

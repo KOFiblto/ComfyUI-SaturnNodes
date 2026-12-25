@@ -1,15 +1,36 @@
 import { app } from "/scripts/app.js";
 import { api } from "/scripts/api.js";
+import { findGraphNode, isNodeClass } from "./graph_utils.js";
 
 app.registerExtension({
     name: "ComfyUI.SaturnNodes.PreviewImageSizeAspectRatio",
 
     async beforeRegisterNodeDef(nodeType, nodeData) {
-        if (nodeData.name !== "PreviewImageSizeAspectRatio" && nodeData.name !== "TextAspectRatioFinder") return;
+        if (nodeData.name !== "PreviewImageSizeAspectRatio") return;
 
-        if (nodeData.name === "PreviewImageSizeAspectRatio") {
-            const onNodeCreated = nodeType.prototype.onNodeCreated;
-            nodeType.prototype.onNodeCreated = function() {
+        const origComputeSize = nodeType.prototype.computeSize;
+        nodeType.prototype.computeSize = function() {
+            if (origComputeSize) {
+                const sz = origComputeSize.apply(this, arguments);
+                return [Math.max(230, sz?.[0] || 0), Math.max(160, sz?.[1] || 0)];
+            }
+            return [230, 160];
+        };
+
+        const origOnResize = nodeType.prototype.onResize;
+        nodeType.prototype.onResize = function(size) {
+            if (origOnResize) origOnResize.apply(this, arguments);
+            if (this.size) {
+                this.size[0] = Math.max(230, size?.[0] ?? this.size[0]);
+                this.size[1] = Math.max(160, size?.[1] ?? this.size[1]);
+            }
+            if (typeof this.updateDomPreview === "function") {
+                this.updateDomPreview();
+            }
+        };
+
+        const onNodeCreated = nodeType.prototype.onNodeCreated;
+        nodeType.prototype.onNodeCreated = function() {
                 if (onNodeCreated) onNodeCreated.apply(this, arguments);
 
                 // STRICTLY REMOVE ALL OUTPUT SLOTS (Once on node creation)
@@ -279,29 +300,16 @@ app.registerExtension({
 
                     ctx.restore();
                 };
-
-                nodeType.prototype.computeSize = function() {
-                    return [230, 160];
-                };
-
-                nodeType.prototype.onResize = function(size) {
-                    this.size[0] = Math.max(230, size[0]);
-                    this.size[1] = Math.max(160, size[1]);
-                    if (typeof this.updateDomPreview === "function") {
-                        this.updateDomPreview();
-                    }
-                };
             };
-        }
     }
 });
 
 api.addEventListener("saturnnodes_update_preview_aspect_ratio", (event) => {
-    const detail = event.detail;
-    if (!detail || !detail.node_id) return;
+    const detail = event?.detail;
+    if (!detail || detail.node_id === undefined || detail.node_id === null || detail.node_id === "") return;
 
-    const node = app.graph.getNodeById(detail.node_id);
-    if (node && (node.type === "PreviewImageSizeAspectRatio" || node.type === "TextAspectRatioFinder")) {
+    const node = findGraphNode(detail.node_id, app.graph);
+    if (isNodeClass(node, "PreviewImageSizeAspectRatio")) {
         node.aspect_ratio_data = {
             ratio: detail.ratio,
             display_text: detail.display_text
@@ -309,6 +317,6 @@ api.addEventListener("saturnnodes_update_preview_aspect_ratio", (event) => {
         if (typeof node.updateDomPreview === "function") {
             node.updateDomPreview();
         }
-        app.graph.setDirtyCanvas(true, true);
+        app.graph?.setDirtyCanvas(true, true);
     }
 });

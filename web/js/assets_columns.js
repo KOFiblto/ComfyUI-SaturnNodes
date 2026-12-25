@@ -1,4 +1,5 @@
 import { app } from "/scripts/app.js";
+import { getScreenProfileKey } from "./graph_utils.js";
 
 /**
  * 🪐 SaturnNodes — Assets Pane Per-Screen Size Multiplier Slider
@@ -36,11 +37,6 @@ function isAdaptiveAspectEnabled() {
         if (raw !== null) return JSON.parse(raw) !== false;
     } catch (_) {}
     return true;
-}
-
-function getScreenProfileKey() {
-    if (typeof window === "undefined" || !window.screen) return "default";
-    return `${window.screen.width}x${window.screen.height}`;
 }
 
 function clampScale(val) {
@@ -157,7 +153,6 @@ function detectBasePx(gridEl) {
     return detectedBasePx;
 }
 
-let resizeRaf = null;
 function applyScaleStyle(scale) {
     const s = clampScale(scale);
     let style = document.getElementById(STYLE_ID);
@@ -175,14 +170,6 @@ function applyScaleStyle(scale) {
                 grid-template-columns: repeat(auto-fill, minmax(min(${minPx}px, 100%), 1fr)) !important;
             }
         `;
-    }
-    if (!resizeRaf) {
-        resizeRaf = requestAnimationFrame(() => {
-            resizeRaf = null;
-            try {
-                window.dispatchEvent(new Event("resize"));
-            } catch (_) {}
-        });
     }
 }
 
@@ -245,7 +232,7 @@ function updateBarUI(bar, scale) {
         slider.value = String(scale);
     }
     if (label) {
-        label.textContent = `${scale.toFixed(scale % 1 === 0 ? 1 : 2).replace(/0$/, "")}x`;
+        label.textContent = `${scale % 1 === 0 ? scale.toFixed(1) : scale.toFixed(2).replace(/0$/, "")}x`;
     }
 }
 
@@ -304,8 +291,9 @@ function getCardMediaRatio(card) {
         if (img.complete && img.naturalWidth > 0 && img.naturalHeight > 0) {
             return img.naturalWidth / img.naturalHeight;
         }
-        if (!img._saturnArHooked) {
-            img._saturnArHooked = true;
+        const srcKey = img.currentSrc || img.src || "";
+        if (img.dataset.saturnArSrc !== srcKey) {
+            img.dataset.saturnArSrc = srcKey;
             img.addEventListener("load", () => scheduleAdaptiveSync(), { once: true });
         }
         return null;
@@ -315,8 +303,9 @@ function getCardMediaRatio(card) {
         if (vid.videoWidth > 0 && vid.videoHeight > 0) {
             return vid.videoWidth / vid.videoHeight;
         }
-        if (!vid._saturnArHooked) {
-            vid._saturnArHooked = true;
+        const srcKey = vid.currentSrc || vid.src || "";
+        if (vid.dataset.saturnArSrc !== srcKey) {
+            vid.dataset.saturnArSrc = srcKey;
             vid.addEventListener("loadedmetadata", () => scheduleAdaptiveSync(), { once: true });
         }
     }
@@ -348,7 +337,6 @@ function updateAdaptiveRowAspects(gridEl) {
         .filter((t) => t && t !== "none").length;
     const cols = Math.max(1, computedCols);
 
-    let changed = false;
     for (let i = 0; i < cards.length; i += cols) {
         const row = cards.slice(i, i + cols);
         const ratios = [];
@@ -375,18 +363,8 @@ function updateAdaptiveRowAspects(gridEl) {
             if (box.getAttribute("data-saturn-ar") !== "1" || box.style.getPropertyValue("--saturn-row-aspect") !== ratioStr) {
                 box.setAttribute("data-saturn-ar", "1");
                 box.style.setProperty("--saturn-row-aspect", ratioStr);
-                changed = true;
             }
         }
-    }
-
-    if (changed && !resizeRaf) {
-        resizeRaf = requestAnimationFrame(() => {
-            resizeRaf = null;
-            try {
-                window.dispatchEvent(new Event("resize"));
-            } catch (_) {}
-        });
     }
 }
 
@@ -454,7 +432,27 @@ app.registerExtension({
             }, 150);
         };
 
-        const observer = new MutationObserver(scheduleSync);
+        const ASSETS_SELECTOR = "[data-asset-grid-scroller], div[data-virtual-grid-item]";
+        const mutationTouchesAssets = (mutations) => {
+            for (const m of mutations) {
+                if (m.type !== "childList") continue;
+                if (m.target?.nodeType === 1 && (m.target.matches?.(ASSETS_SELECTOR) || m.target.closest?.(ASSETS_SELECTOR))) {
+                    return true;
+                }
+                for (const node of m.addedNodes || []) {
+                    if (node.nodeType === 1 && (node.matches?.(ASSETS_SELECTOR) || node.querySelector?.(ASSETS_SELECTOR))) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+
+        const observer = new MutationObserver((mutations) => {
+            if (mutationTouchesAssets(mutations)) {
+                scheduleSync();
+            }
+        });
         observer.observe(document.body, { childList: true, subtree: true });
 
         setTimeout(syncAssetsPane, 500);

@@ -101,14 +101,14 @@ class TestLoadRecentExtended(unittest.TestCase):
     def test_missing_or_empty_folder_returns_dummy(self):
         missing = os.path.join(self.temp_dir, "does-not-exist")
         tensor = self._load(folder=os.path.relpath(missing, folder_paths.get_output_directory()))
-        self.assertEqual(tuple(tensor.shape), (1, 512, 512, 3))
+        self.assertEqual(tuple(tensor.shape), (1, 64, 64, 3))
         self.assertEqual(tensor.dtype, torch.float32)
         self.assertEqual(float(tensor.sum()), 0.0)
 
         empty = os.path.join(self.temp_dir, "empty")
         os.makedirs(empty)
         tensor = self._load(folder=os.path.relpath(empty, folder_paths.get_output_directory()))
-        self.assertEqual(tuple(tensor.shape), (1, 512, 512, 3))
+        self.assertEqual(tuple(tensor.shape), (1, 64, 64, 3))
         self.assertEqual(float(tensor.sum()), 0.0)
 
     def test_corrupt_image_returns_dummy_instead_of_raising(self):
@@ -118,14 +118,14 @@ class TestLoadRecentExtended(unittest.TestCase):
         os.utime(path, (1_700_000_000, 1_700_000_000))
 
         tensor = self._load(amount=1, index=0)
-        self.assertEqual(tuple(tensor.shape), (1, 512, 512, 3))
+        self.assertEqual(tuple(tensor.shape), (1, 64, 64, 3))
         self.assertEqual(float(tensor.sum()), 0.0)
 
     def test_unsupported_extensions_are_ignored(self):
         with open(os.path.join(self.temp_dir, "notes.txt"), "w", encoding="utf-8") as handle:
             handle.write("not an image")
         tensor = self._load(amount=5, index=0)
-        self.assertEqual(tuple(tensor.shape), (1, 512, 512, 3))
+        self.assertEqual(tuple(tensor.shape), (1, 64, 64, 3))
         self.assertEqual(float(tensor.sum()), 0.0)
 
     def test_returned_tensor_is_float_rgb_in_zero_one_range(self):
@@ -138,6 +138,39 @@ class TestLoadRecentExtended(unittest.TestCase):
         self.assertEqual(tensor.dtype, torch.float32)
         self.assertEqual(tensor[0, :, :, 0].tolist(), [[1.0, 1.0, 1.0], [1.0, 1.0, 1.0]])
         self.assertEqual(tensor[0, :, :, 1].tolist(), [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
+
+
+class TestAutoWatcherCorruptSkip(unittest.TestCase):
+    def setUp(self):
+        from nodes.auto_watcher import LoadImageFromFolder
+        self.watcher = LoadImageFromFolder()
+        in_dir = folder_paths.get_input_directory()
+        os.makedirs(in_dir, exist_ok=True)
+        self.temp_dir = tempfile.mkdtemp(dir=in_dir)
+        self.rel_dir = os.path.relpath(self.temp_dir, in_dir)
+
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def test_skips_corrupt_file_and_loads_valid_image(self):
+        corrupt = os.path.join(self.temp_dir, "00_corrupt.png")
+        with open(corrupt, "wb") as handle:
+            handle.write(b"not-a-valid-png")
+        valid = os.path.join(self.temp_dir, "01_valid.png")
+        Image.new("RGB", (8, 8), color="blue").save(valid)
+
+        img_tensor, has_image = self.watcher.watch(
+            folder=self.rel_dir,
+            wait_if_folder_is_empty=False,
+            rescan_interval=1,
+            sort_by="name",
+            regex_filter=".*",
+            delete_image=False,
+            unique_id="corrupt_skip_test",
+        )
+        self.assertTrue(has_image)
+        self.assertEqual(tuple(img_tensor.shape), (1, 8, 8, 3))
+        self.assertEqual(float(img_tensor[0, 0, 0, 2]), 1.0)
 
 
 if __name__ == "__main__":

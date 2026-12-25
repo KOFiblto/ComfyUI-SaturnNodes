@@ -1,7 +1,7 @@
 /* SaturnNodes PauseQueue CSS */
 
 :root {
-    --pq-unpaused-color: #059669;
+    --pq-unpaused-color: #16a34a;
     --pq-paused-color: #ea580c;
 }
 
@@ -73,7 +73,7 @@
 }
 
 .pq-button-group.pq-state-paused .pq-main-btn:hover {
-    background-color: #f97316;
+    background-color: color-mix(in srgb, var(--pq-paused-color) 85%, white);
 }
 
 .pq-dropdown-btn {
@@ -85,7 +85,7 @@
     height: 100%;
     border: none;
     border-left: 1px solid rgba(0, 0, 0, 0.2);
-    background-color: #047857;
+    background-color: color-mix(in srgb, var(--pq-unpaused-color) 80%, black);
     color: #ffffff;
     cursor: pointer;
     border-top-right-radius: 0.5rem;
@@ -97,15 +97,15 @@
 }
 
 .pq-dropdown-btn:hover {
-    background-color: #059669;
+    background-color: var(--pq-unpaused-color);
 }
 
 .pq-button-group.pq-state-paused .pq-dropdown-btn {
-    background-color: #c2410c;
+    background-color: color-mix(in srgb, var(--pq-paused-color) 80%, black);
 }
 
 .pq-button-group.pq-state-paused .pq-dropdown-btn:hover {
-    background-color: #ea580c;
+    background-color: var(--pq-paused-color);
 }
 
 .pq-dropdown-menu {

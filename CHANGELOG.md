@@ -7,8 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [2.7.0] - Unreleased
 
+### Fixed
+- **Character Presets**: Preserved `tags`, `notes`, and `enabled` on edit; fixed Windows case-only rename data loss (with HTTP `409` on distinct collision); fixed double-click editor lock and modal `keydown` leaks; surfaced `thumbnail_error` instead of hiding it; fixed Fetch CivitAI guard on duplicates; fixed Unicode/uppercase trigger boundaries and non-overlapping match preservation; capped `character_cycle_state.json` at 100 entries and cleaned/migrated `character_usage.json`.
+- **Queue, Pause, Restart & Assets Restore**: Flushed `persistent_queue.json` before `os._exit(0)`; fixed `patched_delete()` first-match semantics and `restore_queue()` TOCTOU race; locked `batch_meta`; fixed `PauseQueueManager` busy-spin on interrupt while paused; validated pause route payloads; guarded `execute_restart`/`execute_shutdown` with `_executing`; updated `assets_restore.py` for ComfyUI `0.48.0` (deduplicated records, removed `set_reference_metadata` call, non-blocking daemon launch).
+- **UI & Overlays**: Fixed Power sidebar self-close bug and overbroad `[aria-label*="Power"]` selector; fixed `SketchColorPicker` live-mutating on hover; fixed `renderSettingButton()` inline `!important` overrides; added automatic HTTP `403` CSRF token refresh/retry in `auth_helper.js`; fixed Tab-Safe Batch Submission defaulting unknown/random-named widgets to `"randomize"`; fixed `assets_columns.js` scale formatting (`1.0x`) and cascading `window.resize`; fixed `preview_node.js` frame-by-frame reflow thrashing; fixed `PreviewManager` out-of-order blob revocation & idle polling; fixed `VisualLoraLoader` `IntersectionObserver` leaks & client-side sort caching; fixed `Copy Prompt` disabled short-circuit, `LoadImage` resolution, and bounds-checked PNG parsing; fixed `PromptQueueIterator` `Random (Cycle)` reshuffling and `Custom Regex` capture groups; fixed `LoadImageFromFolder` corrupt-file loop and uninterruptible sleep; fixed `SaturnDecision` concurrency/deadlock/removed cancel API; fixed `Stereogram` content-hash cache key and repo-folder download fallback.
+
+### Security
+- Stripped `item[5]` sensitive auth/API tokens before persisting `persistent_queue.json`.
+- Stripped `Authorization` / `Cookie` headers on external image CDN downloads, fixed TMDB v3 Bearer header, hardened SSRF guard with DNS IP `is_global` checks and redirect re-validation, and pinned SHA-256 verification on `stereogram.py` model download.
+- Bound `RunLocalFileNode` authorization to canonical relative path + parameters + working directory, rejected empty path and `cmd.exe` metacharacters on `.bat`/`.cmd`.
+- Scoped `saturnnodes_remote_connection` WS alerts strictly to verified loopback client `sid`s, escaped XSS sinks in `power_sidebar.js` and `copy_prompt.js`, and made `is_local_request(None)` / `is_same_origin_or_direct(None)` fail closed.
+- Confined `/saturnnodes/get_image_prompt` strictly to the requested base directory and enforced `is_safe_path` / `is_same_origin_or_direct` consistently.
+
 ### Removed
 - **Visual Image Loader**: Removed `VisualImageLoader` node, its frontend browser, and `IMAGE_LOADER_METADATA_LIMIT` (prompt extraction for Copy Prompt moved to lightweight `nodes/prompt_metadata.py`).
+- **Dead Code & Repo Junk**: Removed unused `FolderLoraLoaderVisualPretty` branch, dead `openImportModal()`, dead `getImagePromptAndMeta()`, dead `TrayIconManager` callbacks, orphan routes, legacy setting IDs, stale `LORA_LOADER_AUDIT.md`, duplicate 94.5 MiB `models/` ONNX copy, and legacy root runtime JSONs.
+
+### Changed
+- **Shared Core**: Consolidated `atomic_write_text`/`atomic_write_json` (guaranteed `.tmp` cleanup), `parse_env_bool`, `get_current_prompt_id`, and `get_or_create_thumbnail` in `nodes/utils.py`, plus `isNodeClass`, `findGraphNode`, `getScreenProfileKey`, and `getBoolSetting` in `web/js/graph_utils.js`.
+- **Packaging, CI & Docs**: Locked down `.comfyignore`, added Node.js + `compileall` + `node --check` to GitHub Actions CI, and synced `README.md`, `WALKTHROUGH.md`, `SECURITY.md`, `AGENTS.md`, and `.env.example`.
 
 ## [2.6.4-beta.1] - 2026-12-25
 

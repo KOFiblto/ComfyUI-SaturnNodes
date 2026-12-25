@@ -37,7 +37,7 @@ class TestLoadRecent(unittest.TestCase):
 
     def test_load_recent_empty_directory_returns_dummy(self):
         out_tensor, = self.node.load_single_image(output_folder=self.rel_dir, amount=5, index=0)
-        self.assertEqual(out_tensor.shape, (1, 512, 512, 3))
+        self.assertEqual(out_tensor.shape, (1, 64, 64, 3))
 
 if __name__ == "__main__":
     unittest.main()

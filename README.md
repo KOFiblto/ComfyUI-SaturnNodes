@@ -86,35 +86,16 @@ The node's control bar exposes three maintenance buttons — each asks for confi
 - **`tile_size`** (`SLIDER`, UI): Adjust thumbnail card size (persisted per node in workflow JSON).
 - **`display_mode`** (`COMBO`, *Advanced*): `Scrollable` vs `Show All`.
 - **`sort_loras_by`** (`COMBO`, *Advanced*): Sort by `Name (A-Z)`, `Name (Z-A)`, `Date Modified (Newest First)`, `Date Modified (Oldest First)`, or `Usage (Most Used First)`.
+- **`sort_folders_by`** (`COMBO`, *Advanced*): Folder sort order.
+- **`folder_position`** (`COMBO`, *Advanced*): `Folders First` vs `Folders Last`.
+- **`content_alignment`** (`COMBO`, *Advanced*): `Left Aligned` vs `Right Aligned`.
+- **`output_format`** (`COMBO`, *Advanced*): Output name format (`Parsed Name`, `Filename`, `Filename without extension`, `Relative Path`, `Full Path`, `Custom Regex`).
+- **`custom_regex`** (`STRING`, *Advanced*): Regex used when `output_format` is `Custom Regex`.
 
 #### Outputs
 - **`MODEL`**: Patched model.
 - **`CLIP`**: Patched CLIP.
 - **`lora_name`** (`STRING`): Comma-separated list of active LoRA names.
-
-> [!NOTE]
-> Frontend V1 and V2 are supported, though `VisualLoraLoader` breaks on Frontend V1 for now (will be fixed). Frontend V2 (Vue UI) is recommended for visual LoRA browsing.
-</details>
-
-<details>
-<summary><b>🪐 📷 Visual Image Loader</b> (<code>VisualImageLoader</code>)</summary>
-
-#### Overview
-Visual thumbnail browser for image folders with instant preview selection, independent per-node thumbnail zoom sizing, and EXIF positive prompt metadata extraction. Path access is strictly confined to ComfyUI `input`, `output`, and `temp` directories for safe operation.
-
-#### Inputs & Widgets
-- **`folder`** (`STRING`): Folder path to load images from (confined to ComfyUI input/output/temp).
-- **`tile_size`** (`SLIDER`, UI): Adjust thumbnail card size (persisted per node in workflow JSON).
-- **`display_mode`** (`COMBO`, *Advanced*): `Scrollable` vs `Show All`.
-- **`sort_images_by`** (`COMBO`, *Advanced*): `Name (A-Z)`, `Name (Z-A)`, `Date Modified (Newest First)`, `Date Modified (Oldest First)`.
-
-Folder scans run off ComfyUI's event loop, thumbnails are cached on disk, and prompt metadata is extracted only for the newest `IMAGE_LOADER_METADATA_LIMIT` images (default `128`, configurable in Settings).
-
-#### Outputs
-- **`IMAGE`**: Selected image tensor.
-- **`positive_prompt`** (`STRING`): Extracted prompt metadata.
-- **`width`** (`INT`): Image width.
-- **`height`** (`INT`): Image height.
 </details>
 
 <details>
@@ -146,13 +127,14 @@ Loads the N newest images from an output directory with step-through index selec
 - **`output_folder`** (`STRING`): Target output directory.
 - **`amount`** (`INT`): Number of newest images to pool (1-100).
 - **`index`** (`INT`): Step index selection.
+- **`order`** (`COMBO`): Sort direction (`Newest First` vs `Oldest First`).
 
 #### Outputs
 - **`IMAGE`**: Output image tensor.
 </details>
 
 <details>
-<summary><b>🪐 👁️ Live Latent Preview</b> (<code>PreviewLatentLiveNode</code>)</summary>
+<summary><b>🪐 👁️ Live Latent Preview</b> (<code>PreviewLatentLive</code>)</summary>
 
 #### Overview
 Canvas rendering node that listens to sampler WebSocket latent binary streams and displays real-time live previews on the canvas during generation.
@@ -208,6 +190,7 @@ Computes image dimensions and aspect ratio from an input image tensor and format
 
 #### Inputs & Widgets
 - **`image`** (`IMAGE`): Input image tensor.
+- **`ratio_float`** (`FLOAT`, *Optional Input*): Optional float aspect ratio override.
 
 #### Outputs
 - **`width`** (`INT`): Image width.
@@ -219,22 +202,25 @@ Computes image dimensions and aspect ratio from an input image tensor and format
 <summary><b>🪐 🔎 Text LoRA Finder & Loader</b> (<code>TextLoraFinder</code>)</summary>
 
 #### Overview
-Scans input prompt text for `<lora:name:strength>` tags or names matching a folder on disk, dynamically applies them, and returns patched models along with sanitized prompt text.
+Scans input prompt text for LoRA names matching a folder on disk (or a custom regex), dynamically applies them, and returns patched models plus the loaded LoRA summary string.
 
 #### Inputs & Widgets
 - **`model`** (`MODEL`): Input model.
 - **`clip`** (`CLIP`): Input CLIP.
 - **`folder`** (`STRING`): Subfolder to search for LoRA files.
-- **`fallback_strength_model`** (`FLOAT`): Default model strength if omitted in prompt tag.
-- **`fallback_strength_clip`** (`FLOAT`): Default CLIP strength if omitted in prompt tag.
-- **`clean_prompt`** (`BOOLEAN`): Strips matched `<lora:...>` tags from output text.
-- **`text`** (`STRING`, *Optional Input*): Input prompt text.
+- **`search_for`** (`COMBO`): Which part of the LoRA name to match against the prompt.
+- **`custom_regex`** (`STRING`): Custom regex pattern (supports capture group `group(1)` when present).
+- **`search_mode`** (`COMBO`): `First match (Front)` vs `Last match (Back)`.
+- **`find_amount`** (`INT`): Maximum number of LoRAs to load.
+- **`strength_model`** (`FLOAT`): Model strength applied to matched LoRAs.
+- **`strength_clip`** (`FLOAT`): CLIP strength applied to matched LoRAs.
+- **`output_format`** (`COMBO`): Output format for the returned `loras` string.
+- **`text`** (`STRING`, *Optional Input*): Input prompt text to scan.
 
 #### Outputs
 - **`MODEL`**: Patched model.
 - **`CLIP`**: Patched CLIP.
-- **`text`** (`STRING`): Cleaned prompt text.
-- **`lora_name`** (`STRING`): Comma-separated list of loaded LoRAs.
+- **`loras`** (`STRING`): Summary list of matched/loaded LoRAs.
 </details>
 
 <details>
@@ -283,14 +269,15 @@ Multiline text prompt input node that functions identically to a standard multil
 Performs multiple text replacements in a single step using comma-separated or newline-separated find/replace lists, with support for exact phrases and regex matching.
 
 #### Inputs & Widgets
-- **`text`** (`STRING`, Multiline): Input text to modify.
-- **`find_text`** (`STRING`, Multiline): Search terms (comma-separated or lines).
-- **`replace_text`** (`STRING`, Multiline): Replacement terms.
+- **`find`** (`STRING`, Multiline): Search terms (comma-separated list or regex patterns).
+- **`replace`** (`STRING`, Multiline): Replacement terms.
 - **`case_sensitive`** (`BOOLEAN`): Toggle case-sensitive matching.
-- **`use_regex`** (`BOOLEAN`): Treat find patterns as regular expressions.
+- **`search_mode`** (`COMBO`): `Comma Separated List` vs `Regex Pattern`.
+- **`text`** (`STRING`, *Optional Input*): Input text to modify.
 
 #### Outputs
 - **`text`** (`STRING`): Modified text.
+- **`replaced_count`** (`INT`): Number of non-empty replacements applied.
 </details>
 
 <details>
@@ -539,6 +526,8 @@ Configure options directly under ComfyUI Settings (⚙ gear icon):
 <summary><b>🎨 UI Tweaks</b></summary>
 
 - **`Full-Width Workflow Tabs`** (`boolean`, *Default: true*): Expands top workflow tabs so the full workflow filename is visible whenever space permits, and shrinks/truncates them smoothly only when too many tabs are open.
+- **`Muted Pastel Workflow Tab Colors`** (`boolean`, *Default: true*): Gives each open workflow tab a distinct muted pastel color so tabs are visually separated without harsh saturation.
+- **`Adaptive Assets Row Aspect Ratio`** (`boolean`, *Default: true*): Adapts each row in the Assets sidebar to the aspect ratio of its images instead of forcing `1:1` letterboxed squares.
 </details>
 
 <details>
@@ -564,7 +553,7 @@ Configure options directly under ComfyUI Settings (⚙ gear icon):
 For the comprehensive engineering standard, threat model, and review precedents enforced by the ComfyUI-Manager maintainers, see the full **[ComfyUI Custom Node Security & Compliance Rulebook](SECURITY_AUDIT_PLAYBOOK.md)**.
 
 - **Local Runner Sandbox & Operator Authorization Gate:** The `Run Local File` node enforces single-use interactive operator authorization (`⚡ Authorize Run (5 min)`), strictly confines execution to `ComfyUI/scripts/`, never uses `shell=True`, terminates whole process trees on timeout or cancellation, and **never persists authorization inside workflow JSON or image metadata**.
-- **CSRF Defense & Fetch Metadata Validation:** All administrative endpoints (`/saturnnodes/settings`, `/saturnnodes/power/*`, `/saturnnodes/local_runner/*`, `/saturnnodes/scrapes/clear`, `/saturnnodes/pause_queue/*`, `/saturnnodes/persistent_queue/*`, `/saturnnodes/image_loader/*`, `/saturnnodes/folder_lora_loader/*`) enforce loopback checks, `Sec-Fetch-Site` header checks (blocking cross-site requests from visited web pages), and cryptographic per-session `X-SaturnNodes-CSRF-Token` headers.
+- **CSRF Defense & Fetch Metadata Validation:** All administrative endpoints (`/saturnnodes/settings`, `/saturnnodes/power/*`, `/saturnnodes/local_runner/*`, `/saturnnodes/scrapes/clear`, `/saturnnodes/pause_queue/*`, `/saturnnodes/persistent_queue/*`, `/saturnnodes/character_presets/*`, `/saturnnodes/folder_lora_loader/*`, `/saturnnodes/network/*`, `/saturnnodes/disabled_nodes`, `/saturnnodes/batch_queue/*`, `/saturnnodes/assets/*`, `/saturnnodes/prompt_iterator/*`, `/saturnnodes/auth/token`, `/saturnnodes/debug/export`) enforce loopback checks, `Sec-Fetch-Site` header checks (blocking cross-site requests from visited web pages), and cryptographic per-session `X-SaturnNodes-CSRF-Token` headers.
 - **Two-Step Ephemeral Ticket Handshake for Power Actions:** Process restart and shutdown controls are disabled by default (`ALLOW_PROCESS_MANAGEMENT=false`), require CSRF authentication, and execute only after a single-use 30-second ephemeral ticket confirmation handshake.
 - **Universal Loopback Protection:** All administrative and queue endpoints strictly verify loopback origin (`127.0.0.1` / `::1`), rejecting external network requests with `403 Forbidden`.
 - **Directory Traversal Protection:** Image loading and thumbnail routes are strictly confined to ComfyUI `input`, `output`, and `temp` directories with traversal guards.

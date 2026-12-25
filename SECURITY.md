@@ -33,7 +33,7 @@ Instead, please report security vulnerabilities directly to the maintainer via G
   - `security_consent` input widget was removed from `INPUT_TYPES` to ensure authorization parameters NEVER travel within workflow JSON or embedded PNG metadata.
   - Workflows loaded from the internet or images dropped onto the canvas cannot execute local scripts without explicit manual authorization.
   - Execution requires an interactive user action on the canvas node via `[⚡ Authorize Run]`, which registers single-use authorization exclusively in server RAM with a 5-minute TTL.
-- **Filesystem Path Confinement**: Image loading (`VisualImageLoader`) and thumbnail file streaming endpoints are strictly confined to standard ComfyUI `input`, `output`, and `temp` directories with path canonicalization and directory traversal guards.
+- **Filesystem Path Confinement**: Image loading, prompt metadata extraction, and thumbnail file streaming endpoints are strictly confined to standard ComfyUI `input`, `output`, `temp`, `models/loras`, and SaturnNodes user directories with path canonicalization and directory traversal guards.
 - **Opt-In Network Requests**: External metadata and preview scraping (Civitai / TMDB) are completely opt-in and disabled by default.
 - **No Dynamic Package Installation**: Runtime `pip` execution (`install.py` / `subprocess`) is eliminated; all dependencies are transparently listed in `requirements.txt`.
 - **Local Environment**: All API keys (Civitai / TMDB) are stored locally in `.env` and are strictly excluded from git tracking via `.gitignore`. Sensitive keys are masked in server log outputs.

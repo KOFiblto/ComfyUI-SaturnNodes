@@ -252,6 +252,10 @@ const context = vm.createContext({
     app,
     api,
     authenticatedFetch: async () => null,
+    getBoolSetting: (targetApp, id, fallback = false) => {
+        const val = targetApp?.extensionManager?.setting?.get?.(id);
+        return val === undefined || val === null ? Boolean(fallback) : Boolean(val);
+    },
     document,
     localStorage,
     MutationObserver: FakeMutationObserver,

@@ -24,7 +24,7 @@ class TestAutoWatcher(unittest.TestCase):
 
     def test_create_dummy_image(self):
         dummy = self.node.create_dummy_image()
-        self.assertEqual(dummy.shape, (1, 512, 512, 3))
+        self.assertEqual(dummy.shape, (1, 64, 64, 3))
 
     def test_get_filtered_files_by_regex(self):
         img = Image.new("RGB", (64, 64), color="blue")
@@ -57,7 +57,7 @@ class TestAutoWatcher(unittest.TestCase):
             regex_filter=".*"
         )
         self.assertFalse(has_image)
-        self.assertEqual(img_tensor.shape, (1, 512, 512, 3))
+        self.assertEqual(img_tensor.shape, (1, 64, 64, 3))
 
     def test_sequential_cycle_when_delete_false(self):
         """Verify that when delete_image=False, consecutive runs cycle through files instead of loading the same file forever."""

@@ -38,6 +38,8 @@ const context = vm.createContext({
     api: { addEventListener() {} },
     authenticatedFetch: async () => null,
     updateAllSaturnNodeColors() {},
+    SATURN_NODE_TYPES: new Set(["FolderLoraLoader", "VisualLoraLoader"]),
+    getScreenProfileKey: () => "1920x1080",
     localStorage: { getItem: () => null, setItem() {} },
     fetch: async () => ({ ok: false, json: async () => ({}) }),
     MutationObserver: class { observe() {} disconnect() {} },

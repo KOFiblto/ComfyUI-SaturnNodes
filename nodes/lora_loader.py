@@ -1,29 +1,38 @@
 import os
-import fnmatch
-import json
-import time
-import hashlib
 import asyncio
 import atexit
-import folder_paths
-import urllib.request
-import urllib.parse
+import fnmatch
+import hashlib
+import ipaddress
+import json
+import random
+import socket
 import threading
-from aiohttp import web
-from server import PromptServer
-from comfy.utils import load_torch_file
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import comfy.model_management
 import comfy.sd
+import folder_paths
+from aiohttp import web
+from comfy.utils import load_torch_file
+from server import PromptServer
 
 from .utils import (
+    atomic_write_json,
+    format_lora_output_name,
+    get_current_prompt_id,
+    get_env_setting,
+    get_or_create_thumbnail as _shared_get_or_create_thumbnail,
+    get_saturnnodes_user_dir,
+    is_authenticated_local_request,
+    is_local_request,
+    is_safe_path,
+    is_same_origin_or_direct,
+    parse_env_bool,
     parse_pretty_name,
     parse_pretty_name_with_version,
-    format_lora_output_name,
-    sanitize_folder_path,
-    get_saturnnodes_user_dir,
-    is_local_request,
-    is_authenticated_local_request,
-    is_safe_path,
-    get_env_setting
 )
 
 LORA_CATEGORY = "🪐 SaturnNodes/Loaders"
@@ -36,11 +45,15 @@ LORA_OUTPUT_FORMAT_CHOICES = [
     "Custom Regex"
 ]
 
-CURRENT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 USER_DIR = get_saturnnodes_user_dir()
 ENV_FILE = os.path.join(USER_DIR, ".env")
 LORA_STATE_FILE = os.path.join(USER_DIR, "lora_loader_state.json")
 HASH_CACHE_FILE = os.path.join(USER_DIR, "lora_hash_cache.json")
+THUMBNAILS_DIR = os.path.join(USER_DIR, "thumbnails")
+
+_MAX_IMAGE_DOWNLOAD_BYTES = 15 * 1024 * 1024
+_FAILED_SCRAPE_TTL_SECONDS = 7 * 24 * 3600
+_IMAGE_DOWNLOAD_HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
 
 _LORA_STATE_LOCK = threading.RLock()
 
@@ -77,10 +90,7 @@ def save_lora_cycle_state(state):
                 keep = set(sorted(state.keys(), key=lambda k: _entry_timestamp(state[k]), reverse=True)[:100])
                 for k in [k for k in state.keys() if k not in keep]:
                     del state[k]
-            temp_file = LORA_STATE_FILE + ".tmp"
-            with open(temp_file, "w", encoding="utf-8") as f:
-                json.dump(state, f, indent=4, ensure_ascii=False)
-            os.replace(temp_file, LORA_STATE_FILE)
+            atomic_write_json(LORA_STATE_FILE, state, indent=4)
         except Exception as e:
             print(f"[SaturnNodes] Error saving lora loader cycle state: {e}")
 
@@ -146,10 +156,7 @@ def flush_lora_usage():
         try:
             ensure_user_dir()
             usage_file = _usage_file_path()
-            temp_file = usage_file + ".tmp"
-            with open(temp_file, "w", encoding="utf-8") as f:
-                json.dump(_USAGE_CACHE, f, indent=4, ensure_ascii=False)
-            os.replace(temp_file, usage_file)
+            atomic_write_json(usage_file, _USAGE_CACHE, indent=4)
             _USAGE_DIRTY = False
         except Exception as e:
             print(f"[SaturnNodes] Error updating lora usage: {e}")
@@ -186,10 +193,7 @@ def reset_lora_usage_file():
     with _USAGE_LOCK:
         ensure_user_dir()
         usage_file = _usage_file_path()
-        temp_file = usage_file + ".tmp"
-        with open(temp_file, "w", encoding="utf-8") as f:
-            json.dump({}, f, indent=4)
-        os.replace(temp_file, usage_file)
+        atomic_write_json(usage_file, {}, indent=4)
         _USAGE_CACHE = {}
         _USAGE_DIRTY = False
 
@@ -233,14 +237,11 @@ def _load_hash_cache():
 def _save_hash_cache():
     try:
         ensure_user_dir()
-        temp_file = HASH_CACHE_FILE + ".tmp"
-        with open(temp_file, "w", encoding="utf-8") as f:
-            json.dump(_HASH_CACHE, f, indent=2, ensure_ascii=False)
-        os.replace(temp_file, HASH_CACHE_FILE)
+        atomic_write_json(HASH_CACHE_FILE, _HASH_CACHE, indent=2)
     except Exception:
         pass
 
-def get_file_sha256_cached(filepath):
+def get_file_sha256_cached(filepath, flush=True):
     """Hash a LoRA once and reuse it while mtime/size stay unchanged."""
     try:
         before = os.stat(filepath)
@@ -274,7 +275,8 @@ def get_file_sha256_cached(filepath):
                     keep = set(sorted(cache.keys(), key=lambda k: int(cache[k].get("last_updated", 0)), reverse=True)[:1000])
                     for k in [k for k in cache.keys() if k not in keep]:
                         del cache[k]
-                _save_hash_cache()
+                if flush:
+                    _save_hash_cache()
     except OSError:
         pass
     return digest
@@ -282,7 +284,7 @@ def get_file_sha256_cached(filepath):
 def is_safe_external_image_url(url_str):
     """
     Validates that a scraped image URL uses a safe web scheme (https/http)
-    and does not target internal loopback, private networks, or metadata services (SSRF protection).
+    and resolves exclusively to globally routable public IPs (SSRF protection).
     """
     if not url_str or not isinstance(url_str, str):
         return False
@@ -293,22 +295,93 @@ def is_safe_external_image_url(url_str):
         hostname = (parsed.hostname or "").lower().strip()
         if not hostname:
             return False
-        disallowed_prefixes = (
-            "127.", "10.", "192.168.", "172.16.", "172.17.", "172.18.", "172.19.",
-            "172.20.", "172.21.", "172.22.", "172.23.", "172.24.", "172.25.",
-            "172.26.", "172.27.", "172.28.", "172.29.", "172.30.", "172.31.",
-            "169.254.", "0.0.0.0", "::1", "localhost"
-        )
-        if any(hostname == prefix or hostname.startswith(prefix) for prefix in disallowed_prefixes):
+        if hostname in ("localhost", "localhost.localdomain") or hostname.endswith(".local"):
             return False
+
+        # If hostname is a literal IP, validate it directly.
+        try:
+            literal_ip = ipaddress.ip_address(hostname)
+            return literal_ip.is_global
+        except ValueError:
+            pass
+
+        # Resolve DNS and ensure EVERY returned address is globally routable.
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        addr_infos = socket.getaddrinfo(hostname, port, proto=socket.IPPROTO_TCP)
+        if not addr_infos:
+            return False
+        for info in addr_infos:
+            ip_str = info[4][0]
+            ip_obj = ipaddress.ip_address(ip_str)
+            if not ip_obj.is_global:
+                return False
         return True
     except Exception:
         return False
 
+
+class _SafeImageRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Re-validates every HTTP redirect target against SSRF rules before following."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        if not is_safe_external_image_url(resolved):
+            raise urllib.error.URLError(f"Blocked unsafe redirect target: {resolved}")
+        new_req = super().redirect_request(req, fp, code, msg, headers, resolved)
+        if new_req is not None:
+            # Ensure credentials are never forwarded across redirects.
+            new_req.remove_header("Authorization")
+            new_req.remove_header("Cookie")
+        return new_req
+
+
+def _download_image_bytes(img_url, timeout=15):
+    """Downloads an image safely without auth headers, validating redirects, content type, and size."""
+    if not is_safe_external_image_url(img_url):
+        return None
+    opener = urllib.request.build_opener(_SafeImageRedirectHandler())
+    req = urllib.request.Request(img_url, headers=dict(_IMAGE_DOWNLOAD_HEADERS))
+    with opener.open(req, timeout=timeout) as resp:
+        content_type = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if not content_type.startswith("image/"):
+            return None
+        declared_len = resp.headers.get("Content-Length")
+        if declared_len:
+            try:
+                if int(declared_len) > _MAX_IMAGE_DOWNLOAD_BYTES:
+                    return None
+            except ValueError:
+                pass
+        chunks = []
+        total = 0
+        while True:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _MAX_IMAGE_DOWNLOAD_BYTES:
+                return None
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+
+def _is_failed_scrape_cached(failed_scrapes, key, now_ts):
+    entry = failed_scrapes.get(key)
+    if not entry:
+        return False
+    if isinstance(entry, dict):
+        ts = entry.get("ts", 0)
+        try:
+            return (now_ts - float(ts)) < _FAILED_SCRAPE_TTL_SECONDS
+        except (TypeError, ValueError):
+            return False
+    return False
+
+
 def scrape_missing_images_sync():
     try:
-        civitai_enabled = get_env_setting("ENABLE_CIVITAI_SCRAPING", "false").lower() in ["true", "1", "yes"]
-        tmdb_enabled = get_env_setting("ENABLE_TMDB_SCRAPING", "false").lower() in ["true", "1", "yes"]
+        civitai_enabled = parse_env_bool(get_env_setting("ENABLE_CIVITAI_SCRAPING", "false"), default=False)
+        tmdb_enabled = parse_env_bool(get_env_setting("ENABLE_TMDB_SCRAPING", "false"), default=False)
         if not civitai_enabled and not tmdb_enabled:
             return
 
@@ -318,122 +391,147 @@ def scrape_missing_images_sync():
         if os.path.exists(failed_scrapes_file):
             try:
                 with open(failed_scrapes_file, "r", encoding="utf-8") as f:
-                    failed_scrapes = json.load(f)
+                    loaded = json.load(f)
+                    if isinstance(loaded, dict):
+                        failed_scrapes = loaded
             except Exception:
                 pass
 
+        now_ts = time.time()
         all_loras = folder_paths.get_filename_list("loras")
         modified = False
+        hash_dirty = False
 
-        for lora in all_loras:
-            preview = find_preview_image(lora)
-            if preview:
-                continue
-            
-            pretty_name = parse_pretty_name(lora)
-            if not pretty_name or pretty_name in ["[ NONE ]", "[ RANDOM ]"]:
-                continue
+        try:
+            for lora in all_loras:
+                preview = find_preview_image(lora)
+                if preview:
+                    continue
 
-            if pretty_name in failed_scrapes:
-                continue
+                pretty_name = parse_pretty_name(lora)
+                if not pretty_name or pretty_name in ["[ NONE ]", "[ RANDOM ]"]:
+                    continue
 
-            lora_path = folder_paths.get_full_path("loras", lora)
-            if not lora_path or not os.path.exists(lora_path):
-                continue
+                lora_path = folder_paths.get_full_path("loras", lora)
+                if not lora_path or not os.path.exists(lora_path):
+                    continue
 
-            success = False
+                cache_key = os.path.normcase(os.path.abspath(lora_path))
+                if _is_failed_scrape_cached(failed_scrapes, cache_key, now_ts):
+                    continue
 
-            if civitai_enabled:
-                try:
-                    file_hash = get_file_sha256_cached(lora_path)
-                    civitai_url = f"https://civitai.com/api/v1/model-versions/by-hash/{file_hash}"
-                    headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
-                    if civitai_key:
-                        headers['Authorization'] = f"Bearer {civitai_key}"
-                    
-                    req = urllib.request.Request(civitai_url, headers=headers)
-                    with urllib.request.urlopen(req, timeout=12) as resp:
-                        data = json.loads(resp.read().decode('utf-8'))
-                        images = data.get("images", [])
-                        if images and len(images) > 0:
-                            img_url = images[0].get("url")
-                            if img_url and is_safe_external_image_url(img_url):
-                                dest_path = os.path.splitext(lora_path)[0] + ".jpg"
-                                img_req = urllib.request.Request(img_url, headers=headers)
-                                with urllib.request.urlopen(img_req, timeout=15) as img_resp:
-                                    img_data = img_resp.read()
-                                try:
-                                    with open(dest_path, "wb") as f:
-                                        f.write(img_data)
-                                    print(f"[SaturnNodes] Scraped Civitai preview for {pretty_name}")
-                                    success = True
-                                except (PermissionError, OSError) as write_err:
-                                    print(f"[SaturnNodes] Warning: Could not save preview image to '{dest_path}': {write_err}")
-                except urllib.error.HTTPError as http_err:
-                    if http_err.code in (401, 403):
-                        print(f"[SaturnNodes] Notice: Civitai API authentication failed (HTTP {http_err.code}). Check your CIVITAI_API_KEY in settings.")
-                except Exception:
-                    pass
+                success = False
+                saw_permanent_miss = False
+                saw_transient_error = False
 
-            if not success and tmdb_enabled and tmdb_key:
-                try:
-                    clean_person = parse_pretty_name(lora)
-                    search_terms = [clean_person]
-                    words = clean_person.split()
-                    if len(words) >= 2:
-                        search_terms.append(" ".join(words[1:]))
+                if civitai_enabled:
+                    try:
+                        file_hash = get_file_sha256_cached(lora_path, flush=False)
+                        hash_dirty = True
+                        civitai_url = f"https://civitai.com/api/v1/model-versions/by-hash/{file_hash}"
+                        api_headers = dict(_IMAGE_DOWNLOAD_HEADERS)
+                        if civitai_key:
+                            api_headers["Authorization"] = f"Bearer {civitai_key}"
 
-                    tmdb_headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
-                    if tmdb_key.startswith("eyJ"):
-                        tmdb_headers['Authorization'] = f"Bearer {tmdb_key}"
-
-                    for term in search_terms:
-                        if success:
-                            break
-                        encoded_term = urllib.parse.quote(term)
-                        if tmdb_key.startswith("eyJ"):
-                            url = f"https://api.themoviedb.org/3/search/person?query={encoded_term}&include_adult=true"
+                        req = urllib.request.Request(civitai_url, headers=api_headers)
+                        with urllib.request.urlopen(req, timeout=12) as resp:
+                            data = json.loads(resp.read().decode("utf-8"))
+                            images = data.get("images", [])
+                            if images and len(images) > 0:
+                                img_url = images[0].get("url")
+                                if img_url:
+                                    img_data = _download_image_bytes(img_url, timeout=15)
+                                    if img_data:
+                                        dest_path = os.path.splitext(lora_path)[0] + ".jpg"
+                                        try:
+                                            with open(dest_path, "wb") as f:
+                                                f.write(img_data)
+                                            print(f"[SaturnNodes] Scraped Civitai preview for {pretty_name}")
+                                            success = True
+                                        except (PermissionError, OSError) as write_err:
+                                            print(f"[SaturnNodes] Warning: Could not save preview image to '{dest_path}': {write_err}")
+                            else:
+                                saw_permanent_miss = True
+                    except urllib.error.HTTPError as http_err:
+                        if http_err.code == 404:
+                            saw_permanent_miss = True
+                        elif http_err.code in (401, 403):
+                            saw_transient_error = True
+                            print(f"[SaturnNodes] Notice: Civitai API authentication failed (HTTP {http_err.code}). Check your CIVITAI_API_KEY in settings.")
                         else:
-                            tmdb_headers['Authorization'] = f"Bearer {tmdb_key}"
-                            url = f"https://api.themoviedb.org/3/search/person?api_key={tmdb_key}&query={encoded_term}&include_adult=true"
+                            saw_transient_error = True
+                    except Exception:
+                        saw_transient_error = True
 
-                        req = urllib.request.Request(url, headers=tmdb_headers)
-                        with urllib.request.urlopen(req, timeout=10) as response:
-                            data = json.loads(response.read().decode('utf-8'))
-                        results = data.get("results", [])
-                        for res in results:
-                            profile_path = res.get("profile_path")
-                            if profile_path:
-                                img_url = f"https://image.tmdb.org/t/p/w500{profile_path}"
-                                if is_safe_external_image_url(img_url):
-                                    dest_path = os.path.splitext(lora_path)[0] + ".jpg"
-                                    img_req = urllib.request.Request(img_url, headers=tmdb_headers)
-                                    with urllib.request.urlopen(img_req, timeout=15) as img_resp:
-                                        img_data = img_resp.read()
-                                    try:
-                                        with open(dest_path, "wb") as f:
-                                            f.write(img_data)
-                                        print(f"[SaturnNodes] Scraped TMDB preview for {pretty_name} (via '{term}')")
-                                        success = True
-                                        break
-                                    except (PermissionError, OSError) as write_err:
-                                        print(f"[SaturnNodes] Warning: Could not save preview image to '{dest_path}': {write_err}")
-                except urllib.error.HTTPError as http_err:
-                    if http_err.code in (401, 403):
-                        print(f"[SaturnNodes] Notice: TMDB API authentication failed (HTTP {http_err.code}). Check your TMDB_API_KEY in settings.")
-                except Exception:
-                    pass
+                if not success and tmdb_enabled and tmdb_key:
+                    try:
+                        clean_person = parse_pretty_name(lora)
+                        search_terms = [clean_person]
+                        words = clean_person.split()
+                        if len(words) >= 2:
+                            search_terms.append(" ".join(words[1:]))
 
-            if not success:
-                failed_scrapes[pretty_name] = True
-                modified = True
+                        is_jwt = tmdb_key.startswith("eyJ")
+                        tmdb_api_headers = dict(_IMAGE_DOWNLOAD_HEADERS)
+                        if is_jwt:
+                            tmdb_api_headers["Authorization"] = f"Bearer {tmdb_key}"
+
+                        tmdb_found_any = False
+                        for term in search_terms:
+                            if success:
+                                break
+                            encoded_term = urllib.parse.quote(term)
+                            if is_jwt:
+                                url = f"https://api.themoviedb.org/3/search/person?query={encoded_term}&include_adult=true"
+                            else:
+                                encoded_key = urllib.parse.quote(tmdb_key, safe="")
+                                url = f"https://api.themoviedb.org/3/search/person?api_key={encoded_key}&query={encoded_term}&include_adult=true"
+
+                            req = urllib.request.Request(url, headers=tmdb_api_headers)
+                            with urllib.request.urlopen(req, timeout=10) as response:
+                                data = json.loads(response.read().decode("utf-8"))
+                            results = data.get("results", [])
+                            for res in results:
+                                profile_path = res.get("profile_path")
+                                if profile_path:
+                                    tmdb_found_any = True
+                                    img_url = f"https://image.tmdb.org/t/p/w500{profile_path}"
+                                    img_data = _download_image_bytes(img_url, timeout=15)
+                                    if img_data:
+                                        dest_path = os.path.splitext(lora_path)[0] + ".jpg"
+                                        try:
+                                            with open(dest_path, "wb") as f:
+                                                f.write(img_data)
+                                            print(f"[SaturnNodes] Scraped TMDB preview for {pretty_name} (via '{term}')")
+                                            success = True
+                                            break
+                                        except (PermissionError, OSError) as write_err:
+                                            print(f"[SaturnNodes] Warning: Could not save preview image to '{dest_path}': {write_err}")
+                        if not success and not tmdb_found_any:
+                            saw_permanent_miss = True
+                    except urllib.error.HTTPError as http_err:
+                        if http_err.code == 404:
+                            saw_permanent_miss = True
+                        elif http_err.code in (401, 403):
+                            saw_transient_error = True
+                            print(f"[SaturnNodes] Notice: TMDB API authentication failed (HTTP {http_err.code}). Check your TMDB_API_KEY in settings.")
+                        else:
+                            saw_transient_error = True
+                    except Exception:
+                        saw_transient_error = True
+
+                # Only cache permanent 404/not-found misses, never transient errors.
+                if not success and saw_permanent_miss and not saw_transient_error:
+                    failed_scrapes[cache_key] = {"ts": int(now_ts), "reason": "not_found"}
+                    modified = True
+        finally:
+            if hash_dirty:
+                with _HASH_CACHE_LOCK:
+                    _save_hash_cache()
 
         if modified:
             try:
-                temp_file = failed_scrapes_file + ".tmp"
-                with open(temp_file, "w", encoding="utf-8") as f:
-                    json.dump(failed_scrapes, f, indent=4, ensure_ascii=False)
-                os.replace(temp_file, failed_scrapes_file)
+                atomic_write_json(failed_scrapes_file, failed_scrapes, indent=4)
             except Exception:
                 pass
     except Exception as e:
@@ -445,6 +543,24 @@ def start_async_scraping():
         if scraping_thread is None or not scraping_thread.is_alive():
             scraping_thread = threading.Thread(target=scrape_missing_images_sync, daemon=True)
             scraping_thread.start()
+
+def _insert_mapping_entry(mapping, display_name, lora):
+    key = display_name
+    if key in mapping and mapping[key] != lora:
+        idx = 2
+        while f"{display_name} ({idx})" in mapping and mapping[f"{display_name} ({idx})"] != lora:
+            idx += 1
+        key = f"{display_name} ({idx})"
+    mapping[key] = lora
+
+
+def _matches_folder_prefix(norm_lora_lower, raw_filter):
+    if not raw_filter:
+        return True
+    if norm_lora_lower.startswith(raw_filter + "/"):
+        return True
+    return False
+
 
 def get_filtered_loras_mapping(folder_filter, pretty=False):
     all_loras = folder_paths.get_filename_list("loras")
@@ -463,7 +579,7 @@ def get_filtered_loras_mapping(folder_filter, pretty=False):
             if lora_dir and pretty:
                 display_name += f"{lora_dir.split('/')[-1]} - "
             display_name += parse_pretty_name_with_version(lora) if pretty else lora
-            mapping[display_name] = lora
+            _insert_mapping_entry(mapping, display_name, lora)
         elif is_wildcard:
             if clean_filter == "" or norm_lora.lower().startswith(clean_filter.lower() + "/") or norm_lora.lower() == clean_filter.lower():
                 subfolder_path = lora_dir[len(clean_filter):].strip("/") if clean_filter else lora_dir
@@ -477,45 +593,39 @@ def get_filtered_loras_mapping(folder_filter, pretty=False):
                 if sub_name and pretty:
                     display_name += f"{sub_name} - "
                 display_name += parse_pretty_name_with_version(lora) if pretty else lora
-                mapping[display_name] = lora
+                _insert_mapping_entry(mapping, display_name, lora)
         else:
             if lora_dir.lower() == clean_filter.lower():
                 display_name = parse_pretty_name_with_version(lora) if pretty else lora
-                mapping[display_name] = lora
+                _insert_mapping_entry(mapping, display_name, lora)
             elif fnmatch.fnmatch(lora_dir.lower(), clean_filter.lower() + "*"):
                 parent_matched_dir = lora_dir.split('/')[0]
                 if fnmatch.fnmatch(parent_matched_dir.lower(), clean_filter.lower() + "*") and lora_dir == parent_matched_dir:
                     display_name = parse_pretty_name_with_version(lora) if pretty else lora
-                    mapping[display_name] = lora
+                    _insert_mapping_entry(mapping, display_name, lora)
     return mapping
 
-server = PromptServer.instance
-routes = server.routes
 
-@routes.get("/saturnnodes/folder_lora_loader/get_loras")
-async def get_loras_endpoint(request):
-    if not is_local_request(request):
-        return web.json_response({"error": "Forbidden: Local access only"}, status=403)
-    folder = request.query.get("folder", "")
-    pretty = request.query.get("pretty", "false").lower() == "true"
-    scrape_on_new = request.query.get("scrape_on_new", "false").lower() == "true"
-    
+def get_or_create_thumbnail(img_path, max_size=256):
+    """Cached WebP thumbnail delegating to the shared helper in nodes.utils."""
+    thumb = _shared_get_or_create_thumbnail(img_path, max_size=max_size, thumbs_dir=THUMBNAILS_DIR)
+    return thumb if thumb else img_path
+
+
+def _collect_loras_payload(folder, pretty):
     mapping = get_filtered_loras_mapping(folder, pretty=pretty)
-    if scrape_on_new:
-        start_async_scraping()
-    
-    usage_enabled = get_env_setting("ENABLE_LORA_USAGE", "true").lower() in ["true", "1", "yes"]
+    usage_enabled = parse_env_bool(get_env_setting("ENABLE_LORA_USAGE", "true"), default=True)
     usage_by_path = {}
     mtime_by_path = {}
-    
+
     all_loras = folder_paths.get_filename_list("loras")
     usage_data = load_usage_data() if usage_enabled else {}
-    
+
     for lora in all_loras:
         pretty_name = parse_pretty_name(lora)
         if usage_enabled:
             usage_by_path[lora] = usage_data.get(pretty_name, 0)
-        
+
         full_path = folder_paths.get_full_path("loras", lora)
         if full_path and os.path.exists(full_path):
             try:
@@ -523,69 +633,62 @@ async def get_loras_endpoint(request):
             except OSError:
                 mtime_by_path[lora] = 0
 
-    return web.json_response({
+    return {
         "names": list(mapping.keys()),
         "mapping": mapping,
         "usage": usage_by_path,
-        "mtime": mtime_by_path
-    })
+        "mtime": mtime_by_path,
+    }
 
-THUMBNAILS_DIR = os.path.join(USER_DIR, "thumbnails")
 
-def get_or_create_thumbnail(img_path, max_size=256):
-    """
-    Returns path to a high-speed cached WebP thumbnail of img_path with max dimension max_size.
-    Cached on disk and invalidated if source file mtime changes.
-    """
-    try:
-        from PIL import Image
-        mtime = os.path.getmtime(img_path)
-        hash_src = f"{img_path}_{mtime}_{max_size}".encode("utf-8")
-        cache_key = hashlib.md5(hash_src).hexdigest()
-        os.makedirs(THUMBNAILS_DIR, exist_ok=True)
-        thumb_path = os.path.join(THUMBNAILS_DIR, f"thumb_{cache_key}.webp")
-
-        if os.path.exists(thumb_path) and os.path.getsize(thumb_path) > 0:
-            return thumb_path
-
-        with Image.open(img_path) as img:
-            w, h = img.size
-            if w <= max_size and h <= max_size:
-                return img_path
-
-            if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
-                img = img.convert("RGBA")
-            else:
-                img = img.convert("RGB")
-
-            # BICUBIC produces crisp, smooth, high-quality thumbnails from 4K/6MP sources
-            # while executing significantly faster than LANCZOS to avoid CPU contention.
-            img.thumbnail((max_size, max_size), Image.Resampling.BICUBIC)
-            temp_path = thumb_path + ".tmp"
-            # method=1 gives high quality WebP at ~10x the speed of method=4, eliminating CPU spikes
-            img.save(temp_path, format="WEBP", quality=85, method=1)
-            os.replace(temp_path, thumb_path)
-            return thumb_path
-    except Exception:
-        return img_path
-
-@routes.get("/saturnnodes/folder_lora_loader/get_preview")
-async def get_preview_endpoint(request):
-    if not is_local_request(request):
-        return web.Response(status=403)
-    system_path = request.query.get("system_path", "")
-    lora_name = request.query.get("lora", "")
-    folder = request.query.get("folder", "")
-    pretty = request.query.get("pretty", "true").lower() == "true"
-    full = request.query.get("full", "false").lower() == "true"
-
+def _resolve_preview_for_request(system_path, lora_name, folder, pretty):
     if not system_path and lora_name:
         mapping = get_filtered_loras_mapping(folder, pretty=pretty)
         system_path = mapping.get(lora_name, lora_name)
+    if not system_path or system_path == "[ NONE ]":
+        return None
+    img_path = find_preview_image(system_path)
+    if not img_path or not os.path.isfile(img_path):
+        return None
+    try:
+        lora_roots = folder_paths.get_folder_paths("loras") or []
+    except Exception:
+        lora_roots = []
+    if lora_roots and not is_safe_path(img_path, allowed_bases=lora_roots):
+        return None
+    return img_path
 
-    if system_path and system_path != "[ NONE ]":
-        img_path = find_preview_image(system_path)
-        if img_path and os.path.exists(img_path) and os.path.isfile(img_path):
+
+if PromptServer.instance is not None:
+    server = PromptServer.instance
+    routes = server.routes
+
+    @routes.get("/saturnnodes/folder_lora_loader/get_loras")
+    async def get_loras_endpoint(request):
+        if not is_local_request(request) or not is_same_origin_or_direct(request):
+            return web.json_response({"error": "Forbidden: Local access only"}, status=403)
+        folder = request.query.get("folder", "")
+        pretty = request.query.get("pretty", "false").lower() == "true"
+        scrape_on_new = request.query.get("scrape_on_new", "false").lower() == "true"
+
+        if scrape_on_new:
+            start_async_scraping()
+
+        payload = await asyncio.to_thread(_collect_loras_payload, folder, pretty)
+        return web.json_response(payload)
+
+    @routes.get("/saturnnodes/folder_lora_loader/get_preview")
+    async def get_preview_endpoint(request):
+        if not is_local_request(request) or not is_same_origin_or_direct(request):
+            return web.Response(status=403)
+        system_path = request.query.get("system_path", "")
+        lora_name = request.query.get("lora", "")
+        folder = request.query.get("folder", "")
+        pretty = request.query.get("pretty", "true").lower() == "true"
+        full = request.query.get("full", "false").lower() == "true"
+
+        img_path = await asyncio.to_thread(_resolve_preview_for_request, system_path, lora_name, folder, pretty)
+        if img_path:
             if full:
                 return web.FileResponse(img_path)
             try:
@@ -593,75 +696,76 @@ async def get_preview_endpoint(request):
                 thumb_size = max(64, min(1024, thumb_size))
             except Exception:
                 thumb_size = 256
-            serve_path = await asyncio.to_thread(get_or_create_thumbnail, img_path, max_size=thumb_size)
+            serve_path = await asyncio.to_thread(get_or_create_thumbnail, img_path, thumb_size)
             return web.FileResponse(serve_path)
 
-    return web.Response(status=404)
+        return web.Response(status=404)
 
-@routes.post("/saturnnodes/folder_lora_loader/reset_cycle")
-async def reset_lora_cycle_endpoint(request):
-    """Clears Sequential/Random cycle counters + prompt->LoRA assignments for one node (or all)."""
-    if not is_authenticated_local_request(request):
-        return web.json_response({"error": "Forbidden: Local authenticated access only"}, status=403)
-    try:
-        data = await request.json()
-    except Exception:
-        data = {}
-    node_id = str(data.get("node_id", "")).strip()
-    try:
-        state = load_lora_cycle_state()
-        removed = 0
-        if node_id and node_id != "all":
-            prefixes = (f"seq_{node_id}_", f"rand_{node_id}_", f"noreplace_{node_id}_")
-            for k in list(state.keys()):
-                if k.startswith(prefixes):
-                    del state[k]
-                    removed += 1
-        else:
-            removed = len(state)
-            state = {}
-        save_lora_cycle_state(state)
-        return web.json_response({"status": "ok", "removed": removed})
-    except Exception as e:
-        return web.json_response({"status": "error", "message": str(e)}, status=500)
-
-@routes.post("/saturnnodes/folder_lora_loader/reset_usage")
-async def reset_lora_usage_endpoint(request):
-    """Empties lora_usage.json (usage badges + usage-based sortings)."""
-    if not is_authenticated_local_request(request):
-        return web.json_response({"error": "Forbidden: Local authenticated access only"}, status=403)
-    try:
-        reset_lora_usage_file()
-        return web.json_response({"status": "ok"})
-    except Exception as e:
-        return web.json_response({"status": "error", "message": str(e)}, status=500)
-
-@routes.post("/saturnnodes/folder_lora_loader/clear_cache")
-async def clear_lora_cache_endpoint(request):
-    """Deletes cached WebP thumbnails (regenerated on demand)."""
-    if not is_authenticated_local_request(request):
-        return web.json_response({"error": "Forbidden: Local authenticated access only"}, status=403)
-    removed = 0
-    try:
-        cache_dir = os.path.realpath(THUMBNAILS_DIR)
-        canonical_user = os.path.realpath(USER_DIR)
+    @routes.post("/saturnnodes/folder_lora_loader/reset_cycle")
+    async def reset_lora_cycle_endpoint(request):
+        """Clears Sequential/Random cycle counters + prompt->LoRA assignments for one node (or all)."""
+        if not is_authenticated_local_request(request):
+            return web.json_response({"error": "Forbidden: Local authenticated access only"}, status=403)
         try:
-            if os.path.commonpath([canonical_user, cache_dir]) != canonical_user:
-                return web.json_response({"status": "error", "message": "Security: cache path escapes user directory"}, status=403)
+            data = await request.json()
         except Exception:
-            return web.json_response({"status": "error", "message": "Security path validation error"}, status=403)
-        if os.path.isdir(cache_dir):
-            for name in os.listdir(cache_dir):
-                entry = os.path.join(cache_dir, name)
-                if os.path.isfile(entry):
-                    try:
-                        os.remove(entry)
-                        removed += 1
-                    except Exception:
-                        pass
-        return web.json_response({"status": "ok", "removed": removed})
-    except Exception as e:
-        return web.json_response({"status": "error", "message": str(e)}, status=500)
+            data = {}
+        node_id = str(data.get("node_id", "")).strip()
+        try:
+            with _LORA_STATE_LOCK:
+                state = load_lora_cycle_state()
+                removed = 0
+                if node_id and node_id != "all":
+                    prefixes = (f"seq_{node_id}_", f"rand_{node_id}_", f"noreplace_{node_id}_")
+                    for k in list(state.keys()):
+                        if k.startswith(prefixes):
+                            del state[k]
+                            removed += 1
+                else:
+                    removed = len(state)
+                    state = {}
+                save_lora_cycle_state(state)
+            return web.json_response({"status": "ok", "removed": removed})
+        except Exception as e:
+            return web.json_response({"status": "error", "message": str(e)}, status=500)
+
+    @routes.post("/saturnnodes/folder_lora_loader/reset_usage")
+    async def reset_lora_usage_endpoint(request):
+        """Empties lora_usage.json (usage badges + usage-based sortings)."""
+        if not is_authenticated_local_request(request):
+            return web.json_response({"error": "Forbidden: Local authenticated access only"}, status=403)
+        try:
+            reset_lora_usage_file()
+            return web.json_response({"status": "ok"})
+        except Exception as e:
+            return web.json_response({"status": "error", "message": str(e)}, status=500)
+
+    @routes.post("/saturnnodes/folder_lora_loader/clear_cache")
+    async def clear_lora_cache_endpoint(request):
+        """Deletes cached WebP thumbnails (regenerated on demand)."""
+        if not is_authenticated_local_request(request):
+            return web.json_response({"error": "Forbidden: Local authenticated access only"}, status=403)
+        removed = 0
+        try:
+            cache_dir = os.path.realpath(THUMBNAILS_DIR)
+            canonical_user = os.path.realpath(USER_DIR)
+            try:
+                if os.path.commonpath([canonical_user, cache_dir]) != canonical_user:
+                    return web.json_response({"status": "error", "message": "Security: cache path escapes user directory"}, status=403)
+            except Exception:
+                return web.json_response({"status": "error", "message": "Security path validation error"}, status=403)
+            if os.path.isdir(cache_dir):
+                for name in os.listdir(cache_dir):
+                    entry = os.path.join(cache_dir, name)
+                    if os.path.isfile(entry):
+                        try:
+                            os.remove(entry)
+                            removed += 1
+                        except Exception:
+                            pass
+            return web.json_response({"status": "ok", "removed": removed})
+        except Exception as e:
+            return web.json_response({"status": "error", "message": str(e)}, status=500)
 
 class FolderLoraLoader:
     @classmethod
@@ -703,10 +807,10 @@ class FolderLoraLoader:
         
         if not resolved_path or resolved_path == "[ NONE ]":
             all_loras = folder_paths.get_filename_list("loras")
-            raw_filter = (folder or "").replace("\\", "/").strip().rstrip("/").lower()
+            raw_filter = (folder or "").replace("\\", "/").strip().rstrip("*").strip("/").lower()
             for lora in all_loras:
                 norm_lora = lora.replace("\\", "/").lower()
-                if raw_filter and not norm_lora.startswith(raw_filter):
+                if not _matches_folder_prefix(norm_lora, raw_filter):
                     continue
                 if lora == active_lora or parse_pretty_name(lora) == active_lora:
                     resolved_path = lora
@@ -721,11 +825,15 @@ class FolderLoraLoader:
         if not lora_path or not os.path.exists(lora_path):
             return (model, clip, out_name)
 
-        lora = load_torch_file(lora_path, safe_load=True)
-        model_lora, clip_lora = comfy.sd.load_lora_for_models(
-            model, clip, lora, strength_model, strength_clip
-        )
-        return (model_lora, clip_lora, out_name)
+        try:
+            lora = load_torch_file(lora_path, safe_load=True)
+            model_lora, clip_lora = comfy.sd.load_lora_for_models(
+                model, clip, lora, strength_model, strength_clip
+            )
+            return (model_lora, clip_lora, out_name)
+        except Exception as e:
+            print(f"[SaturnNodes] Error loading LoRA '{resolved_path}': {e}")
+            return (model, clip, out_name)
 
 class FolderLoraLoaderPretty(FolderLoraLoader):
     @classmethod
@@ -757,7 +865,6 @@ class FolderLoraLoaderPretty(FolderLoraLoader):
             return (model, clip, "")
 
         if active_lora == "[ RANDOM ]":
-            import random
             mapping = get_filtered_loras_mapping(folder, pretty=True)
             valid_choices = [k for k, v in mapping.items() if k not in ["[ NONE ]", "[ RANDOM ]"] and v and v != "[ NONE ]"]
             if valid_choices:
@@ -774,10 +881,10 @@ class FolderLoraLoaderPretty(FolderLoraLoader):
         
         if not resolved_path or resolved_path == "[ NONE ]":
             all_loras = folder_paths.get_filename_list("loras")
-            raw_filter = (folder or "").replace("\\", "/").strip().rstrip("/").lower()
+            raw_filter = (folder or "").replace("\\", "/").strip().rstrip("*").strip("/").lower()
             for lora in all_loras:
                 norm_lora = lora.replace("\\", "/").lower()
-                if raw_filter and not norm_lora.startswith(raw_filter):
+                if not _matches_folder_prefix(norm_lora, raw_filter):
                     continue
                 if parse_pretty_name(lora) == display_name:
                     resolved_path = lora
@@ -795,32 +902,17 @@ class FolderLoraLoaderPretty(FolderLoraLoader):
         lora_path = folder_paths.get_full_path("loras", resolved_path)
         if not lora_path or not os.path.exists(lora_path):
             return (model, clip, out_name)
-            
-        lora = load_torch_file(lora_path, safe_load=True)
-        model_lora, clip_lora = comfy.sd.load_lora_for_models(
-            model, clip, lora, strength_model, strength_clip
-        )
-        increment_lora_usage(resolved_path)
-        return (model_lora, clip_lora, out_name)
 
-def get_current_prompt_id():
-    try:
-        from server import PromptServer
-        server = PromptServer.instance
-        if hasattr(server, "prompt_queue"):
-            queue = server.prompt_queue
-            mutex = getattr(queue, "mutex", None)
-            if mutex:
-                with mutex:
-                    items = list(queue.currently_running.values())
-            else:
-                items = list(queue.currently_running.values())
-            for item in items:
-                if isinstance(item, (tuple, list)) and len(item) > 1:
-                    return str(item[1])
-    except Exception:
-        pass
-    return None
+        try:
+            lora = load_torch_file(lora_path, safe_load=True)
+            model_lora, clip_lora = comfy.sd.load_lora_for_models(
+                model, clip, lora, strength_model, strength_clip
+            )
+            increment_lora_usage(resolved_path)
+            return (model_lora, clip_lora, out_name)
+        except Exception as e:
+            print(f"[SaturnNodes] Error loading LoRA '{resolved_path}': {e}")
+            return (model, clip, out_name)
 
 def _remember_lora_assignment(assigned, prompt_id, item, limit=50):
     """Insert/refresh a prompt→LoRA mapping, keeping the most recent entries."""
@@ -910,10 +1002,8 @@ def select_a_lora(mode, unique_id, valid_choices, prompt_id=None):
                 selected = order[index % len(order)] if order else None
                 index += 1
             elif mode == "Random":
-                import random
                 selected = random.choice(valid_choices)
             elif mode == "Random (No Replace)":
-                import random
                 pool = [x for x in pool if x in valid_choices]
                 if not pool:
                     pool = list(valid_choices)
@@ -992,7 +1082,11 @@ class VisualLoraLoader(FolderLoraLoaderPretty):
         loras_to_load = []
         if active_lora.startswith("[") and active_lora.endswith("]"):
             try:
-                loras_to_load = json.loads(active_lora)
+                parsed = json.loads(active_lora)
+                if isinstance(parsed, list):
+                    loras_to_load = [item for item in parsed if isinstance(item, str)]
+                else:
+                    loras_to_load = [active_lora]
             except Exception:
                 loras_to_load = [active_lora]
         else:
@@ -1011,7 +1105,8 @@ class VisualLoraLoader(FolderLoraLoaderPretty):
         lora_mapping = get_filtered_loras_mapping(folder, pretty=True)
 
         for item in loras_to_load:
-            if item == "[ NONE ]" or not item:
+            comfy.model_management.throw_exception_if_processing_interrupted()
+            if not isinstance(item, str) or item == "[ NONE ]" or not item:
                 continue
 
             display_name = item
@@ -1022,10 +1117,10 @@ class VisualLoraLoader(FolderLoraLoaderPretty):
 
             if not resolved_path or resolved_path == "[ NONE ]":
                 all_loras = folder_paths.get_filename_list("loras")
-                raw_filter = (folder or "").replace("\\", "/").strip().rstrip("/").rstrip("*").strip("/").lower()
+                raw_filter = (folder or "").replace("\\", "/").strip().rstrip("*").strip("/").lower()
                 for lora in all_loras:
                     norm_lora = lora.replace("\\", "/").lower()
-                    if raw_filter and not norm_lora.startswith(raw_filter):
+                    if not _matches_folder_prefix(norm_lora, raw_filter):
                         continue
                     if lora == item or parse_pretty_name(lora) == display_name or parse_pretty_name_with_version(lora) == display_name:
                         resolved_path = lora
@@ -1046,11 +1141,15 @@ class VisualLoraLoader(FolderLoraLoaderPretty):
             if not lora_path or not os.path.exists(lora_path):
                 continue
 
-            lora = load_torch_file(lora_path, safe_load=True)
-            current_model, current_clip = comfy.sd.load_lora_for_models(
-                current_model, current_clip, lora, strength_model, strength_clip
-            )
-            increment_lora_usage(resolved_path)
+            try:
+                lora = load_torch_file(lora_path, safe_load=True)
+                current_model, current_clip = comfy.sd.load_lora_for_models(
+                    current_model, current_clip, lora, strength_model, strength_clip
+                )
+                increment_lora_usage(resolved_path)
+            except Exception as e:
+                print(f"[SaturnNodes] Error loading LoRA '{resolved_path}': {e}")
+                continue
             
             out_name = format_lora_output_name(resolved_path, display_name, output_format=active_format, custom_regex=custom_regex)
             if out_name:

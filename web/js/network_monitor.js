@@ -45,8 +45,12 @@ function escapeHtml(str) {
         .replace(/&/g, "&amp;")
         .replace(/</g, "&lt;")
         .replace(/>/g, "&gt;")
-        .replace(/"/g, "&quot;");
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
 }
+
+let activeModalClose = null;
+let fallbackBannerContainer = null;
 
 function showRemoteConnectionToast(entry) {
     if (!isLocalBrowserTab()) return;
@@ -68,24 +72,57 @@ function showRemoteConnectionToast(entry) {
         } catch (_) {}
     }
 
-    // Fallback banner if PrimeVue/Reka toast API is unavailable
+    // Fallback stacked banners if PrimeVue/Reka toast API is unavailable
+    if (!fallbackBannerContainer || !fallbackBannerContainer.isConnected) {
+        fallbackBannerContainer = document.createElement("div");
+        fallbackBannerContainer.style.cssText = `
+            position: fixed; top: 16px; right: 16px; z-index: 99999;
+            display: flex; flex-direction: column; gap: 8px;
+            max-width: 420px; pointer-events: none;
+        `;
+        document.body.appendChild(fallbackBannerContainer);
+    }
+
     const banner = document.createElement("div");
+    banner.setAttribute("role", "alert");
     banner.style.cssText = `
-        position: fixed; top: 16px; right: 16px; z-index: 99999;
-        max-width: 420px; padding: 10px 14px; border-radius: 8px;
+        padding: 10px 14px; border-radius: 8px; pointer-events: auto;
         background: #27272a; border: 1px solid #f59e0b; color: #f4f4f5;
         font-family: Inter, system-ui, sans-serif; font-size: 12px;
         box-shadow: 0 10px 25px rgba(0,0,0,0.6);
+        display: flex; align-items: flex-start; justify-content: space-between; gap: 10px;
     `;
-    banner.innerHTML = `<div style="font-weight:600;color:#fbbf24;margin-bottom:3px;">Remote Network Connection</div><div>${escapeHtml(detail)}</div>`;
-    document.body.appendChild(banner);
-    setTimeout(() => banner.remove(), 8000);
+    const textWrap = document.createElement("div");
+    textWrap.innerHTML = `<div style="font-weight:600;color:#fbbf24;margin-bottom:3px;">Remote Network Connection</div><div>${escapeHtml(detail)}</div>`;
+    const dismissBtn = document.createElement("button");
+    dismissBtn.type = "button";
+    dismissBtn.textContent = "×";
+    dismissBtn.setAttribute("aria-label", "Dismiss alert");
+    dismissBtn.style.cssText = `
+        background: transparent; border: none; color: #a1a1aa;
+        cursor: pointer; font-size: 16px; line-height: 1; padding: 0 2px;
+    `;
+    const removeBanner = () => {
+        banner.remove();
+        if (fallbackBannerContainer && fallbackBannerContainer.children.length === 0) {
+            fallbackBannerContainer.remove();
+            fallbackBannerContainer = null;
+        }
+    };
+    dismissBtn.onclick = removeBanner;
+    banner.append(textWrap, dismissBtn);
+    fallbackBannerContainer.appendChild(banner);
+    setTimeout(removeBanner, 8000);
 }
 
 export async function openRemoteConnectionsModal() {
     if (typeof document === "undefined") return;
-    const existing = document.getElementById(MODAL_ID);
-    if (existing) existing.remove();
+    if (activeModalClose) {
+        activeModalClose();
+    } else {
+        const existing = document.getElementById(MODAL_ID);
+        if (existing) existing.remove();
+    }
 
     const overlay = document.createElement("div");
     overlay.id = MODAL_ID;
@@ -97,6 +134,9 @@ export async function openRemoteConnectionsModal() {
     `;
 
     const modal = document.createElement("div");
+    modal.setAttribute("role", "dialog");
+    modal.setAttribute("aria-modal", "true");
+    modal.setAttribute("aria-label", "Remote Network Connections");
     modal.style.cssText = `
         width: min(860px, 95vw); max-height: 82vh;
         display: flex; flex-direction: column;
@@ -147,8 +187,10 @@ export async function openRemoteConnectionsModal() {
 
     const closeModal = () => {
         document.removeEventListener("keydown", onKey);
+        if (activeModalClose === closeModal) activeModalClose = null;
         overlay.remove();
     };
+    activeModalClose = closeModal;
     const onKey = (e) => {
         if (e.key === "Escape") closeModal();
     };
@@ -158,15 +200,19 @@ export async function openRemoteConnectionsModal() {
         if (e.target === overlay) closeModal();
     });
 
+    let requestToken = 0;
     const loadData = async () => {
+        const myToken = ++requestToken;
         body.innerHTML = `<div style="opacity:0.7;">Loading...</div>`;
         try {
             const res = await authenticatedFetch("/saturnnodes/network/connections?limit=150");
+            if (myToken !== requestToken) return;
             if (!res || !res.ok) {
                 body.innerHTML = `<div style="color:#f87171;">Failed to load remote connections (HTTP ${res?.status || "?"}). Only accessible from localhost.</div>`;
                 return;
             }
             const data = await res.json();
+            if (myToken !== requestToken) return;
             const unique = Array.isArray(data.unique_ips) ? data.unique_ips : [];
             const recent = Array.isArray(data.recent) ? data.recent : [];
 
@@ -236,9 +282,15 @@ export async function openRemoteConnectionsModal() {
     clearBtn.onclick = async () => {
         if (!window.confirm("Clear the recorded remote connections log?")) return;
         try {
-            await authenticatedFetch("/saturnnodes/network/clear", { method: "POST" });
+            const res = await authenticatedFetch("/saturnnodes/network/clear", { method: "POST" });
+            if (!res || !res.ok) {
+                body.innerHTML = `<div style="color:#f87171;">Failed to clear remote connections log (HTTP ${res?.status || "?"}).</div>`;
+                return;
+            }
             await loadData();
-        } catch (_) {}
+        } catch (err) {
+            body.innerHTML = `<div style="color:#f87171;">Error clearing connections log: ${escapeHtml(err?.message || err)}</div>`;
+        }
     };
 
     modal.append(header, body);

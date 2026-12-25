@@ -54,10 +54,11 @@ class SaturnTextSplit:
                     else:
                         t1, t2 = input_text, ""
                 else:
-                    # Backward: find all matches and take the last match
-                    matches = list(re.finditer(delimiter, input_text))
-                    if matches:
-                        last_match = matches[-1]
+                    # Backward: iterate lazily and keep only the last match
+                    last_match = None
+                    for m in re.finditer(delimiter, input_text):
+                        last_match = m
+                    if last_match is not None:
                         start, end = last_match.span()
                         t1 = input_text[:start]
                         t2 = input_text[end:]

@@ -1,6 +1,7 @@
 import { app } from "/scripts/app.js";
 import { isSaturnColorsEnabled } from "../saturnnodes_colors.js";
 import { resolveLiveWidgetElement } from "./live_dom.js";
+import { isNodeClass } from "./graph_utils.js";
 
 function countPromptsInText(text, separator, customRegex) {
     if (!text || !text.trim()) return 0;
@@ -11,18 +12,17 @@ function countPromptsInText(text, separator, customRegex) {
         const patStr = (customRegex || "").trim() || "\\n\\s*\\n+";
         try {
             const re = new RegExp(patStr, "g");
+            let fullMatchRe = null;
+            try {
+                fullMatchRe = new RegExp(`^(?:${patStr})$`);
+            } catch (_) {
+                fullMatchRe = null;
+            }
             const rawBlocks = cleanText.split(re);
             let count = 0;
             for (const b of rawBlocks) {
-                const s = b.trim();
-                if (s) {
-                    try {
-                        if (!new RegExp(`^(?:${patStr})$`).test(b)) {
-                            count++;
-                        }
-                    } catch (_) {
-                        count++;
-                    }
+                if (b.trim() && (!fullMatchRe || !fullMatchRe.test(b))) {
+                    count++;
                 }
             }
             return count;
@@ -43,10 +43,20 @@ function countPromptsInText(text, separator, customRegex) {
 app.registerExtension({
     name: "ComfyUI.SaturnNodes.PromptCounter",
     async nodeCreated(node) {
-        if (node.comfyClass === "PromptCounter") {
+        if (isNodeClass(node, "PromptCounter")) {
             const textWidget = node.widgets?.find(w => w.name === "text");
             const sepWidget = node.widgets?.find(w => w.name === "separator");
             const regexWidget = node.widgets?.find(w => w.name === "custom_regex");
+            const pendingTimers = new Set();
+            let hookedTextEl = null;
+            const scheduleTimer = (fn, ms) => {
+                const id = setTimeout(() => {
+                    pendingTimers.delete(id);
+                    fn();
+                }, ms);
+                pendingTimers.add(id);
+                return id;
+            };
 
             // Live Prompt Count preview widget matching ResolutionSelector styling
             let countWidget = node.widgets?.find(w => w.name === "prompt_count_preview" || w._isPromptCount);
@@ -129,7 +139,7 @@ app.registerExtension({
             node._updateCounterBadgeColor = updatePromptBadgeColor;
 
             function getWidgetEl(w) {
-                return w ? (w.element || w.inputEl || null) : null;
+                return w ? (w.element || null) : null;
             }
 
             function updateCount() {
@@ -174,21 +184,33 @@ app.registerExtension({
                 app.graph?.setDirtyCanvas(true, true);
             }
 
+            const onTextInput = () => {
+                if (hookedTextEl && textWidget) {
+                    textWidget.value = hookedTextEl.value;
+                    updateCount();
+                }
+            };
+            const onTextPaste = () => {
+                scheduleTimer(() => {
+                    if (hookedTextEl && textWidget) {
+                        textWidget.value = hookedTextEl.value;
+                        updateCount();
+                    }
+                }, 20);
+            };
+
             // Hook DOM input listener on text textarea
             function hookInputEl() {
                 const textEl = getWidgetEl(textWidget);
-                if (textEl && !textEl._promptCounterHooked) {
-                    textEl._promptCounterHooked = true;
-                    textEl.addEventListener("input", () => {
-                        textWidget.value = textEl.value;
-                        updateCount();
-                    });
-                    textEl.addEventListener("paste", () => {
-                        setTimeout(() => {
-                            textWidget.value = textEl.value;
-                            updateCount();
-                        }, 20);
-                    });
+                if (textEl === hookedTextEl) return;
+                if (hookedTextEl) {
+                    hookedTextEl.removeEventListener("input", onTextInput);
+                    hookedTextEl.removeEventListener("paste", onTextPaste);
+                }
+                hookedTextEl = textEl;
+                if (hookedTextEl) {
+                    hookedTextEl.addEventListener("input", onTextInput);
+                    hookedTextEl.addEventListener("paste", onTextPaste);
                 }
             }
 
@@ -234,19 +256,9 @@ app.registerExtension({
                 };
             }
 
-            // Also draw title pill badge when node is collapsed
+            // Draw title pill badge when node is collapsed
             const origOnDrawForeground = node.onDrawForeground;
             node.onDrawForeground = function(ctx) {
-                hookInputEl();
-
-                // If textWidget value changed without callback
-                const textEl = getWidgetEl(textWidget);
-                const currentVal = (textEl ? textEl.value : textWidget?.value) || "";
-                if (currentVal !== node._lastPromptVal) {
-                    node._lastPromptVal = currentVal;
-                    updateCount();
-                }
-
                 if (node.flags?.collapsed) {
                     const isSaturn = isSaturnColorsEnabled();
                     const count = node._promptCount ?? 0;
@@ -256,7 +268,7 @@ app.registerExtension({
                     const badgeText = label;
                     const tw = ctx.measureText(badgeText).width;
                     const bx = node.size[0] - tw - 16;
-                    const by = -LiteGraph.NODE_TITLE_HEIGHT + 3;
+                    const by = -(globalThis.LiteGraph?.NODE_TITLE_HEIGHT ?? 30) + 3;
 
                     if (isSaturn) {
                         ctx.fillStyle = count > 0 ? "rgba(180, 140, 95, 0.25)" : "rgba(255, 255, 255, 0.08)";
@@ -294,14 +306,26 @@ app.registerExtension({
             const origOnConfigure = node.onConfigure;
             node.onConfigure = function() {
                 if (origOnConfigure) origOnConfigure.apply(this, arguments);
-                setTimeout(() => {
+                scheduleTimer(() => {
                     hookInputEl();
                     node._enforceFixedBadgeSize?.();
                     updateCount();
                 }, 40);
             };
 
-            setTimeout(() => {
+            const origOnRemoved = node.onRemoved;
+            node.onRemoved = function() {
+                for (const id of pendingTimers) clearTimeout(id);
+                pendingTimers.clear();
+                if (hookedTextEl) {
+                    hookedTextEl.removeEventListener("input", onTextInput);
+                    hookedTextEl.removeEventListener("paste", onTextPaste);
+                    hookedTextEl = null;
+                }
+                if (origOnRemoved) origOnRemoved.apply(this, arguments);
+            };
+
+            scheduleTimer(() => {
                 hookInputEl();
                 updateCount();
             }, 20);

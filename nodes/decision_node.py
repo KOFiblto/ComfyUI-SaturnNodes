@@ -5,36 +5,62 @@ import subprocess
 from server import PromptServer
 from aiohttp import web
 import comfy.model_management
-from .utils import is_authenticated_local_request
+from .utils import is_authenticated_local_request, get_current_prompt_id
+
+VALID_DECISION_ACTIONS = {"continue", "cancel", "stop"}
+
+def _make_decision_key(unique_id, prompt_id=None):
+    return (str(prompt_id) if prompt_id is not None else "", str(unique_id))
 
 class DecisionManager:
+    _lock = threading.Lock()
     _waiting_events = {}
     _actions = {}
 
     @classmethod
-    def register_wait(cls, unique_id, event):
-        cls._waiting_events[unique_id] = event
-        cls._actions[unique_id] = "continue"
+    def register_wait(cls, unique_id, event, prompt_id=None):
+        key = _make_decision_key(unique_id, prompt_id)
+        with cls._lock:
+            cls._waiting_events[key] = event
+            cls._actions[key] = "continue"
 
     @classmethod
-    def unregister_wait(cls, unique_id):
-        if unique_id in cls._waiting_events:
-            del cls._waiting_events[unique_id]
-        if unique_id in cls._actions:
-            del cls._actions[unique_id]
+    def unregister_wait(cls, unique_id, prompt_id=None):
+        key = _make_decision_key(unique_id, prompt_id)
+        with cls._lock:
+            cls._waiting_events.pop(key, None)
+            cls._actions.pop(key, None)
 
     @classmethod
-    def get_action(cls, unique_id):
-        action = cls._actions.get(unique_id, "continue")
-        cls.unregister_wait(unique_id)
-        return action
+    def get_action(cls, unique_id, prompt_id=None):
+        key = _make_decision_key(unique_id, prompt_id)
+        with cls._lock:
+            action = cls._actions.pop(key, "continue")
+            cls._waiting_events.pop(key, None)
+            return action
 
     @classmethod
-    def trigger_action(cls, unique_id, action):
-        if unique_id in cls._waiting_events:
-            cls._actions[unique_id] = action
-            cls._waiting_events[unique_id].set()
-            return True
+    def trigger_action(cls, unique_id, action, prompt_id=None):
+        if action not in VALID_DECISION_ACTIONS:
+            return False
+        if not isinstance(unique_id, (str, int)):
+            return False
+        uid_str = str(unique_id)
+        with cls._lock:
+            target_key = None
+            if prompt_id is not None:
+                cand = _make_decision_key(uid_str, prompt_id)
+                if cand in cls._waiting_events:
+                    target_key = cand
+            else:
+                for key in list(cls._waiting_events.keys()):
+                    if key[1] == uid_str:
+                        target_key = key
+                        break
+            if target_key is not None:
+                cls._actions[target_key] = action
+                cls._waiting_events[target_key].set()
+                return True
         return False
 
 
@@ -89,8 +115,8 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
                 subprocess.Popen(["powershell", "-NoProfile", "-Command", ps_script], creationflags=subprocess.CREATE_NO_WINDOW)
             elif sys.platform == 'darwin':
                 # macOS native AppleScript Notification
-                escape_title = title.replace('"', '\\"')
-                escape_message = message.replace('"', '\\"')
+                escape_title = str(title).replace('\\', '\\\\').replace('"', '\\"')
+                escape_message = str(message).replace('\\', '\\\\').replace('"', '\\"')
                 apple_script = f'display notification "{escape_message}" with title "{escape_title}"'
                 subprocess.Popen(["osascript", "-e", apple_script])
             else:
@@ -107,14 +133,17 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
             return (False,)
 
         # Notify frontend
-        PromptServer.instance.send_sync("saturnnodes_decision_waiting", {"node_id": unique_id})
+        server = getattr(PromptServer, "instance", None)
+        prompt_id = get_current_prompt_id(server)
+        if server is not None and hasattr(server, "send_sync"):
+            server.send_sync("saturnnodes_decision_waiting", {"node_id": unique_id, "prompt_id": prompt_id})
 
         if send_os_notification:
             self.send_notification("ComfyUI SaturnNodes", "Workflow paused! Waiting for your decision.")
 
         # Wait for user input
         event = threading.Event()
-        DecisionManager.register_wait(unique_id, event)
+        DecisionManager.register_wait(unique_id, event, prompt_id=prompt_id)
 
         import time
         try:
@@ -125,24 +154,26 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
                     event.wait(0.5)
                 if not event.is_set():
                     print(f"[SaturnNodes] Node {unique_id} timed out. Auto-continuing...")
-                    DecisionManager.unregister_wait(unique_id)
-                    # Notify frontend to update UI back to normal
-                    PromptServer.instance.send_sync("saturnnodes_decision_resolved", {"node_id": unique_id})
+                    DecisionManager.unregister_wait(unique_id, prompt_id=prompt_id)
+                    if server is not None and hasattr(server, "send_sync"):
+                        server.send_sync("saturnnodes_decision_resolved", {"node_id": unique_id, "prompt_id": prompt_id})
                     return (False,)
             else:
                 while not event.is_set():
                     comfy.model_management.throw_exception_if_processing_interrupted()
                     event.wait(0.5)
         except Exception:
-            DecisionManager.unregister_wait(unique_id)
-            PromptServer.instance.send_sync("saturnnodes_decision_resolved", {"node_id": unique_id})
+            DecisionManager.unregister_wait(unique_id, prompt_id=prompt_id)
+            if server is not None and hasattr(server, "send_sync"):
+                server.send_sync("saturnnodes_decision_resolved", {"node_id": unique_id, "prompt_id": prompt_id})
             raise
 
         # Retrieve action
-        action = DecisionManager.get_action(unique_id)
-        
+        action = DecisionManager.get_action(unique_id, prompt_id=prompt_id)
+
         # Notify frontend that the decision has been resolved
-        PromptServer.instance.send_sync("saturnnodes_decision_resolved", {"node_id": unique_id})
+        if server is not None and hasattr(server, "send_sync"):
+            server.send_sync("saturnnodes_decision_resolved", {"node_id": unique_id, "prompt_id": prompt_id})
 
         if action == "cancel":
             print(f"[SaturnNodes] Node {unique_id} cancelled.")
@@ -151,12 +182,12 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
             print(f"[SaturnNodes] Node {unique_id} stopped workflow.")
             stop_dispatched = False
             try:
-                # Attempt to cancel current execution queue
-                if hasattr(PromptServer, "instance") and hasattr(PromptServer.instance, "prompt_queue"):
-                    PromptServer.instance.prompt_queue.cancel_current_execution()
+                pq = getattr(server, "prompt_queue", None) if server is not None else None
+                if pq is not None and hasattr(pq, "interrupt_if_running"):
+                    pq.interrupt_if_running()
                     stop_dispatched = True
             except Exception as e:
-                print(f"[SaturnNodes] Notice: cancel_current_execution: {e}")
+                print(f"[SaturnNodes] Notice: interrupt_if_running: {e}")
             try:
                 import nodes
                 if hasattr(nodes, "interrupt_processing"):
@@ -184,18 +215,26 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
 
 
 # Register API Route
-@PromptServer.instance.routes.post("/saturnnodes/decision")
-async def handle_decision(request):
-    if not is_authenticated_local_request(request):
-        return web.json_response({"error": "Forbidden: Local authenticated access only"}, status=403)
-    try:
-        data = await request.json()
-        node_id = data.get("node_id")
-        action = data.get("action")
+_decision_server = getattr(PromptServer, "instance", None)
+if _decision_server is not None and hasattr(_decision_server, "routes"):
+    @_decision_server.routes.post("/saturnnodes/decision")
+    async def handle_decision(request):
+        if not is_authenticated_local_request(request):
+            return web.json_response({"error": "Forbidden: Local authenticated access only"}, status=403)
+        try:
+            data = await request.json()
+            node_id = data.get("node_id")
+            action = data.get("action")
+            prompt_id = data.get("prompt_id")
 
-        if DecisionManager.trigger_action(node_id, action):
-            return web.json_response({"status": "ok"})
-        else:
-            return web.json_response({"status": "error", "message": "Node is not waiting."}, status=400)
-    except Exception as e:
-        return web.json_response({"status": "error", "message": str(e)}, status=500)
+            if not isinstance(node_id, (str, int)):
+                return web.json_response({"status": "error", "message": "Invalid node_id."}, status=400)
+            if action not in VALID_DECISION_ACTIONS:
+                return web.json_response({"status": "error", "message": "Invalid action."}, status=400)
+
+            if DecisionManager.trigger_action(node_id, action, prompt_id=prompt_id):
+                return web.json_response({"status": "ok"})
+            else:
+                return web.json_response({"status": "error", "message": "Node is not waiting."}, status=400)
+        except Exception as e:
+            return web.json_response({"status": "error", "message": str(e)}, status=500)

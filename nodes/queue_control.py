@@ -8,13 +8,17 @@ import atexit
 from aiohttp import web
 from server import PromptServer
 from .tray_icon import TrayIconManager, is_tray_icon_enabled
-from .assets_restore import assets_restore_manager, is_assets_restore_enabled
+from .assets_restore import assets_restore_manager, is_assets_restore_enabled, is_restored_generation_time_enabled
 from .generation_times import patch_prompt_queue as patch_generation_times
-from .utils import get_saturnnodes_user_dir, is_local_request, is_authenticated_local_request, get_env_setting
+from .utils import (
+    atomic_write_json,
+    get_saturnnodes_user_dir,
+    is_local_request,
+    is_authenticated_local_request,
+    get_env_setting,
+    parse_env_bool,
+)
 
-QUEUE_CATEGORY = "🪐 SaturnNodes/Queue"
-
-CURRENT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 USER_DIR = get_saturnnodes_user_dir()
 PERSISTENT_FILE = os.path.join(USER_DIR, "persistent_queue.json")
 
@@ -24,18 +28,16 @@ PERSISTENT_FILE = os.path.join(USER_DIR, "persistent_queue.json")
 PERSISTENT_QUEUE_SCHEMA_VERSION = 1
 
 def is_persistent_queue_enabled():
-    val = get_env_setting("ENABLE_PERSISTENT_QUEUE", "true").lower()
-    return val in ["true", "1", "yes"]
+    return parse_env_bool(get_env_setting("ENABLE_PERSISTENT_QUEUE", "true"), default=True)
 
 def is_process_management_enabled():
-    val = get_env_setting("ALLOW_PROCESS_MANAGEMENT", "false").lower()
-    return val in ["true", "1", "yes"]
+    return parse_env_bool(get_env_setting("ALLOW_PROCESS_MANAGEMENT", "false"), default=False)
 
 class PauseQueueManager:
     def __init__(self):
         default_state = get_env_setting("DEFAULT_PAUSE_STATE", "Running")
         default_mode = get_env_setting("DEFAULT_PAUSE_MODE", "after_finish")
-        self.persist_state = get_env_setting("PERSIST_PAUSE_STATE", "false").lower() in ["true", "1", "yes"]
+        self.persist_state = parse_env_bool(get_env_setting("PERSIST_PAUSE_STATE", "false"), default=False)
         self.state_file = os.path.join(USER_DIR, "pause_state.json")
 
         paused = (default_state.lower() != "running")
@@ -66,11 +68,7 @@ class PauseQueueManager:
         if not self.persist_state:
             return
         try:
-            os.makedirs(USER_DIR, exist_ok=True)
-            temp_file = self.state_file + ".tmp"
-            with open(temp_file, "w", encoding="utf-8") as f:
-                json.dump({"paused": bool(self.paused), "mode": self.mode}, f)
-            os.replace(temp_file, self.state_file)
+            atomic_write_json(self.state_file, {"paused": bool(self.paused), "mode": self.mode}, indent=None)
         except Exception:
             pass
 
@@ -105,6 +103,10 @@ class PauseQueueManager:
                         try:
                             import comfy.model_management as mm
                             if hasattr(mm, "processing_interrupted") and mm.processing_interrupted():
+                                self.paused = False
+                                self.is_waiting = False
+                                self.event.set()
+                                self._persist_pause_state()
                                 break
                         except Exception:
                             pass
@@ -270,6 +272,7 @@ class PersistentQueueManager:
         self.batch_meta_updated = {}
         self.recently_finished = {}
         self.is_restoring = False
+        self._restore_in_progress = False
         self._patched = False
         self.has_claimed_once = False
         self._save_timer = None
@@ -476,29 +479,11 @@ class PersistentQueueManager:
             self._save_dirty = False
             return
         try:
-            os.makedirs(USER_DIR, exist_ok=True)
-            temp_file = PERSISTENT_FILE + ".tmp"
             payload = {
                 "schema_version": PERSISTENT_QUEUE_SCHEMA_VERSION,
                 "items": self.persistent_items,
             }
-            with open(temp_file, "w", encoding="utf-8") as f:
-                json.dump(payload, f, separators=(",", ":"), default=str)
-                f.flush()
-                try:
-                    os.fsync(f.fileno())
-                except OSError:
-                    pass
-            # Windows can transiently lock the destination (antivirus, indexer,
-            # backup). Retry briefly instead of dropping the save.
-            for attempt in range(3):
-                try:
-                    os.replace(temp_file, PERSISTENT_FILE)
-                    break
-                except PermissionError:
-                    if attempt == 2:
-                        raise
-                    time.sleep(0.05)
+            atomic_write_json(PERSISTENT_FILE, payload, indent=None, retries=3)
             self._save_dirty = False
         except Exception as e:
             print(f"[SaturnNodes PersistentQueue] Error saving persistent queue file: {e}")
@@ -514,17 +499,20 @@ class PersistentQueueManager:
         try:
             if isinstance(item_tuple, (tuple, list)):
                 item_list = list(item_tuple)
+                if len(item_list) > 5:
+                    # Never persist sensitive auth/API tokens stored in queue item[5].
+                    item_list[5] = {}
                 prompt_id = item_list[1] if len(item_list) > 1 else None
                 if prompt_id is None or prompt_id == "":
                     return
                 pid_str = str(prompt_id)
-                entry = {
-                    "prompt_id": pid_str,
-                    "item": item_list
-                }
-                if pid_str in self.batch_meta:
-                    entry["batch_info"] = self.batch_meta[pid_str]
                 with self.lock:
+                    entry = {
+                        "prompt_id": pid_str,
+                        "item": item_list
+                    }
+                    if pid_str in self.batch_meta:
+                        entry["batch_info"] = self.batch_meta[pid_str]
                     self.recently_finished.pop(pid_str, None)
                     self.persistent_items = [x for x in self.persistent_items if str(x.get("prompt_id")) != pid_str]
                     self.persistent_items.append(entry)
@@ -548,8 +536,9 @@ class PersistentQueueManager:
             self.persistent_items = [x for x in self.persistent_items if str(x.get("prompt_id")) != pid_str]
             self.batch_meta.pop(pid_str, None)
             self.batch_meta_updated.pop(pid_str, None)
-            self._mark_finished_locked(pid_str)
             changed = len(self.persistent_items) != initial_count
+            if changed:
+                self._mark_finished_locked(pid_str)
         if changed and is_persistent_queue_enabled():
             self.save_to_file()
             print(f"[SaturnNodes PersistentQueue] Removed prompt {pid_str} from disk.")
@@ -612,17 +601,17 @@ class PersistentQueueManager:
         if hasattr(queue, "delete_queue_item"):
             original_delete = queue.delete_queue_item
             def patched_delete(fn, *args, **kwargs):
-                to_delete = []
-                try:
-                    with queue.mutex:
-                        to_delete = [item[1] for item in queue.queue if fn(item) and len(item) > 1]
-                except Exception:
-                    to_delete = []
-                res = original_delete(fn, *args, **kwargs)
-                # Only forget persistence after the in-memory delete succeeded;
-                # otherwise a failed cancel would silently lose crash recovery.
-                for pid in to_delete:
-                    self.remove_item(pid)
+                matched_pid = []
+                def _capturing_fn(item):
+                    if matched_pid:
+                        return False
+                    hit = bool(fn(item))
+                    if hit and isinstance(item, (tuple, list)) and len(item) > 1:
+                        matched_pid.append(item[1])
+                    return hit
+                res = original_delete(_capturing_fn, *args, **kwargs)
+                if res and matched_pid:
+                    self.remove_item(matched_pid[0])
                 return res
             queue.delete_queue_item = patched_delete
 
@@ -655,157 +644,142 @@ class PersistentQueueManager:
         self._patched = True
 
     def restore_queue(self, active_client_id=None):
-        if self.has_claimed_once:
-            return
-
-        if not is_persistent_queue_enabled():
-            print("[SaturnNodes PersistentQueue] Auto-recovery is disabled in settings.")
-            self.has_claimed_once = True
-            return
-
-        server = PromptServer.instance
-        if not hasattr(server, "prompt_queue") or not self.persistent_items:
-            self.has_claimed_once = True
-            return
-
-        restored_state_setting = str(
-            get_env_setting("PERSISTENT_QUEUE_RESTORED_STATE", "Match Default")
-        ).strip().lower()
-        if restored_state_setting == "force paused":
-            pause_manager.set_pause(True)
-        elif restored_state_setting == "force running":
-            pause_manager.set_pause(False)
-
-        # Repair duplicates/mismatched prompt ids before restoring. A
-        # hand-edited file must never queue the same prompt twice or leave an
-        # entry that task_done cannot remove.
         with self.lock:
-            normalized, repaired = self._normalize_items(list(self.persistent_items))
-            if repaired:
-                self.persistent_items = normalized
-                self._save_dirty = True
-        if repaired:
-            self.save_to_file(immediate=True)
+            if self.has_claimed_once or self._restore_in_progress:
+                return
+            self._restore_in_progress = True
 
-        snapshot = list(self.persistent_items)
-        if not snapshot:
-            self.has_claimed_once = True
-            return
-
-        print(f"[SaturnNodes PersistentQueue] Restoring {len(snapshot)} saved queue item(s) to client '{active_client_id}'...")
         try:
-            max_retries = int(get_env_setting("PERSISTENT_QUEUE_MAX_RETRIES", "0"))
-        except (TypeError, ValueError, OverflowError):
-            max_retries = 0
-        max_retries = max(0, min(10, max_retries))
-        self.is_restoring = True
-        max_number = 0
-        restored_count = 0
-        state_changed = repaired
-        # Restored jobs all used to receive the exact same create_time, which
-        # left their history order dependent on dict iteration. Keep them
-        # strictly increasing and just before "now" so newly queued prompts
-        # still sort after every restored one.
-        create_time_cursor = int(time.time() * 1000) - len(snapshot)
-        try:
-            try:
-                history = server.prompt_queue.get_history() if hasattr(server.prompt_queue, "get_history") else {}
-            except Exception as e:
-                print(f"[SaturnNodes PersistentQueue] Could not read history before restore: {e}")
-                history = {}
-            if not isinstance(history, dict):
-                history = {}
+            if not is_persistent_queue_enabled():
+                print("[SaturnNodes PersistentQueue] Auto-recovery is disabled in settings.")
+                with self.lock:
+                    self.has_claimed_once = True
+                return
 
-            for entry in snapshot:
-                if not isinstance(entry, dict):
-                    continue
-                item_list = entry.get("item")
-                if not isinstance(item_list, (list, tuple)):
-                    continue
-                item_list = list(item_list)
-                pid = entry.get("prompt_id")
-                if pid is None or pid == "":
-                    pid = item_list[1] if len(item_list) > 1 else None
-                pid_str = str(pid) if pid is not None and pid != "" else ""
+            server = PromptServer.instance
+            if not hasattr(server, "prompt_queue") or not self.persistent_items:
+                with self.lock:
+                    self.has_claimed_once = True
+                return
 
-                try:
-                    # If this prompt is already in history, it finished previously - drop it
-                    if pid_str and pid_str in history:
-                        self.remove_item(pid_str)
-                        state_changed = True
-                        continue
+            restored_state_setting = str(
+                get_env_setting("PERSISTENT_QUEUE_RESTORED_STATE", "Match Default")
+            ).strip().lower()
+            if restored_state_setting == "force paused":
+                pause_manager.set_pause(True)
+            elif restored_state_setting == "force running":
+                pause_manager.set_pause(False)
 
-                    if len(item_list) < 3 or not pid_str or not isinstance(item_list[2], dict):
-                        # Malformed entry, drop from disk
-                        if pid_str:
-                            self.remove_item(pid_str)
-                            state_changed = True
-                        continue
-
-                    # Keep the queued item and the persistence key in lockstep.
-                    if item_list[1] != pid_str:
-                        item_list[1] = pid_str
-                        entry["item"] = item_list
-                        state_changed = True
-
-                    if len(item_list) > 3 and isinstance(item_list[3], dict):
-                        if active_client_id:
-                            item_list[3]["client_id"] = active_client_id
-                        # Update create_time so resumed jobs sort as newest in
-                        # history & assets, while preserving their queue order.
-                        create_time_cursor += 1
-                        item_list[3]["create_time"] = create_time_cursor
-
-                    if isinstance(item_list[0], (int, float)):
-                        max_number = max(max_number, int(item_list[0]))
-
-                    server.prompt_queue.put(tuple(item_list))
-                    if entry.get("retries", 0) != 0:
-                        entry["retries"] = 0
-                        state_changed = True
-                    restored_count += 1
-                except Exception as e:
-                    try:
-                        retries = int(entry.get("retries", 0)) + 1
-                    except (TypeError, ValueError, OverflowError):
-                        retries = 1
-                    if retries > max_retries:
-                        print(f"[SaturnNodes PersistentQueue] Error restoring prompt {pid_str}: {e}. Dropping after {retries} attempt(s).")
-                        if pid_str:
-                            self.remove_item(pid_str)
-                    else:
-                        print(f"[SaturnNodes PersistentQueue] Error restoring prompt {pid_str}: {e}. Retry {retries}/{max_retries} on next launch.")
-                        entry["retries"] = retries
-                        state_changed = True
-                        self.save_to_file(immediate=True)
-        finally:
-            self.is_restoring = False
-            self.has_claimed_once = True
-
-            # Keep server sequence counter above restored items to avoid priority collisions
-            if hasattr(server, "number") and isinstance(server.number, (int, float)):
-                server.number = max(server.number, max_number + 1)
-
-        # Sync the updated client_id to the persistent file
-        if active_client_id:
+            # Repair duplicates/mismatched prompt ids before restoring.
             with self.lock:
-                for entry in self.persistent_items:
-                    item = entry.get("item") if isinstance(entry, dict) else None
-                    if isinstance(item, (list, tuple)) and len(item) > 3:
-                        if isinstance(item[3], dict):
-                            item[3]["client_id"] = active_client_id
-                            state_changed = True
-        if state_changed:
-            self.save_to_file(immediate=True)
+                normalized, repaired = self._normalize_items(list(self.persistent_items))
+                if repaired:
+                    self.persistent_items = normalized
+                    self._save_dirty = True
+                snapshot = list(self.persistent_items)
+            if repaired:
+                self.save_to_file(immediate=True)
 
-        # Broadcast updated queue state to client UI
-        try:
-            if hasattr(server, "queue_updated"):
-                server.queue_updated()
-            if hasattr(server, "get_queue_status"):
-                server.send_sync("status", {"status": server.get_queue_status()})
-        except Exception:
-            pass
+            if not snapshot:
+                with self.lock:
+                    self.has_claimed_once = True
+                return
+
+            print(f"[SaturnNodes PersistentQueue] Restoring {len(snapshot)} saved queue item(s) to client '{active_client_id}'...")
+            try:
+                max_retries = int(get_env_setting("PERSISTENT_QUEUE_MAX_RETRIES", "0"))
+            except (TypeError, ValueError, OverflowError):
+                max_retries = 0
+            max_retries = max(0, min(10, max_retries))
+            self.is_restoring = True
+            max_number = 0
+            state_changed = repaired
+            create_time_cursor = int(time.time() * 1000) - len(snapshot)
+            try:
+                try:
+                    history = server.prompt_queue.get_history() if hasattr(server.prompt_queue, "get_history") else {}
+                except Exception as e:
+                    print(f"[SaturnNodes PersistentQueue] Could not read history before restore: {e}")
+                    history = {}
+                if not isinstance(history, dict):
+                    history = {}
+
+                for entry in snapshot:
+                    if not isinstance(entry, dict):
+                        continue
+                    item_list = entry.get("item")
+                    if not isinstance(item_list, (list, tuple)):
+                        continue
+                    item_list = list(item_list)
+                    pid = entry.get("prompt_id")
+                    if pid is None or pid == "":
+                        pid = item_list[1] if len(item_list) > 1 else None
+                    pid_str = str(pid) if pid is not None and pid != "" else ""
+
+                    try:
+                        if pid_str and pid_str in history:
+                            self.remove_item(pid_str)
+                            state_changed = True
+                            continue
+
+                        if len(item_list) < 3 or not pid_str or not isinstance(item_list[2], dict):
+                            if pid_str:
+                                self.remove_item(pid_str)
+                                state_changed = True
+                            continue
+
+                        if item_list[1] != pid_str:
+                            item_list[1] = pid_str
+                            entry["item"] = item_list
+                            state_changed = True
+
+                        if len(item_list) > 3 and isinstance(item_list[3], dict):
+                            if active_client_id:
+                                item_list[3]["client_id"] = active_client_id
+                                state_changed = True
+                            create_time_cursor += 1
+                            item_list[3]["create_time"] = create_time_cursor
+
+                        if isinstance(item_list[0], (int, float)):
+                            max_number = max(max_number, int(item_list[0]))
+
+                        server.prompt_queue.put(tuple(item_list))
+                        if entry.get("retries", 0) != 0:
+                            entry["retries"] = 0
+                            state_changed = True
+                    except Exception as e:
+                        try:
+                            retries = int(entry.get("retries", 0)) + 1
+                        except (TypeError, ValueError, OverflowError):
+                            retries = 1
+                        if retries > max_retries:
+                            print(f"[SaturnNodes PersistentQueue] Error restoring prompt {pid_str}: {e}. Dropping after {retries} attempt(s).")
+                            if pid_str:
+                                self.remove_item(pid_str)
+                        else:
+                            print(f"[SaturnNodes PersistentQueue] Error restoring prompt {pid_str}: {e}. Retry {retries}/{max_retries} on next launch.")
+                            entry["retries"] = retries
+                            state_changed = True
+                            self.save_to_file(immediate=True)
+            finally:
+                with self.lock:
+                    self.is_restoring = False
+                    self.has_claimed_once = True
+
+                if hasattr(server, "number") and isinstance(server.number, (int, float)):
+                    server.number = max(server.number, max_number + 1)
+
+            if state_changed:
+                self.save_to_file(immediate=True)
+
+            try:
+                if hasattr(server, "queue_updated"):
+                    server.queue_updated()
+            except Exception:
+                pass
+        finally:
+            with self.lock:
+                self._restore_in_progress = False
 
 class PowerControlManager:
     def __init__(self, pause_manager):
@@ -899,6 +873,10 @@ class PowerControlManager:
         if not is_process_management_enabled():
             print("[SaturnNodes Power] Rejected restart: Process Management is disabled in SaturnNodes settings.")
             return False
+        with self.lock:
+            if self._executing:
+                return False
+            self._executing = True
 
         def _run():
             import subprocess, sys, os, time
@@ -919,15 +897,21 @@ class PowerControlManager:
                     proc = subprocess.Popen(cmd, cwd=cwd, env=env, start_new_session=True)
             except Exception as e:
                 print(f"[SaturnNodes Power] Error spawning restart process: {e}")
-                self._executing = False
+                with self.lock:
+                    self._executing = False
                 return
 
             time.sleep(0.5)
             if proc is not None and proc.poll() is not None:
                 print(f"[SaturnNodes Power] Child process exited prematurely with code {proc.returncode}. Aborting restart.")
-                self._executing = False
+                with self.lock:
+                    self._executing = False
                 return
 
+            try:
+                persistent_manager.flush()
+            except Exception:
+                pass
             try:
                 sys.stdout.flush()
                 sys.stderr.flush()
@@ -941,11 +925,19 @@ class PowerControlManager:
         if not is_process_management_enabled():
             print("[SaturnNodes Power] Rejected shutdown: Process Management is disabled in SaturnNodes settings.")
             return False
+        with self.lock:
+            if self._executing:
+                return False
+            self._executing = True
 
         def _run():
             import sys, os, time
             print("[SaturnNodes Power] Shutting down ComfyUI server...")
             time.sleep(0.6)
+            try:
+                persistent_manager.flush()
+            except Exception:
+                pass
             try:
                 sys.stdout.flush()
                 sys.stderr.flush()
@@ -994,14 +986,19 @@ power_manager = PowerControlManager(pause_manager)
 def setup_queue_control_routes(server):
     pause_manager.patch_all()
     persistent_manager.patch_server()
-    patch_generation_times(server)
+    if is_assets_restore_enabled() or is_restored_generation_time_enabled():
+        patch_generation_times(server)
     power_manager.start_watcher()
 
     if is_tray_icon_enabled():
         tray_manager.start()
 
     if is_assets_restore_enabled():
-        assets_restore_manager.restore_on_launch(server)
+        threading.Thread(
+            target=assets_restore_manager.restore_on_launch,
+            args=(server,),
+            daemon=True,
+        ).start()
 
     routes = server.routes
 
@@ -1077,44 +1074,6 @@ def setup_queue_control_routes(server):
             return web.json_response({"status": "shutting_down", "success": True})
         return web.json_response({"error": "Unknown action"}, status=400)
 
-    @routes.post("/saturnnodes/power/restart")
-    async def trigger_restart(request):
-        if not is_authenticated_local_request(request):
-            return web.json_response({"error": "Forbidden: Local authenticated access only"}, status=403)
-        if not is_process_management_enabled():
-            return web.json_response({
-                "error": "Process Management is disabled. Enable 'Allow Process Management' in SaturnNodes settings to use restart.",
-                "enabled": False
-            }, status=403)
-        try:
-            data = await request.json()
-        except Exception:
-            data = {}
-        ticket = data.get("ticket")
-        if not _consume_power_ticket(ticket, "restart"):
-            return web.json_response({"error": "Confirmation ticket required. Use /saturnnodes/power/request_token first."}, status=403)
-        power_manager.execute_restart()
-        return web.json_response({"status": "restarting"})
-
-    @routes.post("/saturnnodes/power/shutdown")
-    async def trigger_shutdown(request):
-        if not is_authenticated_local_request(request):
-            return web.json_response({"error": "Forbidden: Local authenticated access only"}, status=403)
-        if not is_process_management_enabled():
-            return web.json_response({
-                "error": "Process Management is disabled. Enable 'Allow Process Management' in SaturnNodes settings to use shutdown.",
-                "enabled": False
-            }, status=403)
-        try:
-            data = await request.json()
-        except Exception:
-            data = {}
-        ticket = data.get("ticket")
-        if not _consume_power_ticket(ticket, "shutdown"):
-            return web.json_response({"error": "Confirmation ticket required. Use /saturnnodes/power/request_token first."}, status=403)
-        power_manager.execute_shutdown()
-        return web.json_response({"status": "shutting_down"})
-
     @routes.post("/saturnnodes/assets/restore")
     async def restore_assets_endpoint(request):
         if not is_authenticated_local_request(request):
@@ -1129,7 +1088,7 @@ def setup_queue_control_routes(server):
                 limit = max(1, min(1000, int(limit)))
             except (TypeError, ValueError):
                 limit = None
-        force = bool(data.get("force", False))
+        force = parse_env_bool(data.get("force", False), default=False)
         # Scanning the output tree and parsing metadata is blocking disk I/O;
         # keep the aiohttp event loop responsive for the Restore Now button.
         count = await asyncio.to_thread(
@@ -1137,17 +1096,13 @@ def setup_queue_control_routes(server):
         )
         return web.json_response({"success": True, "restored": count, "debug": assets_restore_manager.last_debug_report})
 
-    @routes.get("/saturnnodes/assets/debug")
-    async def get_assets_debug(request):
-        if not is_local_request(request):
-            return web.json_response({"error": "Forbidden: Local access only"}, status=403)
-        return web.json_response(assets_restore_manager.last_debug_report)
-
     @routes.get("/saturnnodes/batch_queue/data")
     async def get_batch_queue_data(request):
         if not is_local_request(request):
             return web.json_response({"error": "Forbidden: Local access only"}, status=403)
-        return web.json_response(persistent_manager.batch_meta)
+        with persistent_manager.lock:
+            snapshot = dict(persistent_manager.batch_meta)
+        return web.json_response(snapshot)
 
     @routes.post("/saturnnodes/batch_queue/sync")
     async def sync_batch_queue_data(request):
@@ -1183,8 +1138,13 @@ def setup_queue_control_routes(server):
             data = await request.json()
         except Exception:
             data = {}
-        paused = data.get("paused", not pause_manager.paused)
+        if "paused" in data:
+            paused = parse_env_bool(data.get("paused"), default=pause_manager.paused)
+        else:
+            paused = not pause_manager.paused
         mode = data.get("mode", pause_manager.mode)
+        if mode not in ("after_finish", "instantly"):
+            return web.json_response({"error": "Invalid mode. Must be 'after_finish' or 'instantly'."}, status=400)
         pause_manager.set_pause(paused, mode)
         return web.json_response({
             "paused": pause_manager.paused,
@@ -1201,6 +1161,8 @@ def setup_queue_control_routes(server):
         except Exception:
             data = {}
         mode = data.get("mode", pause_manager.mode)
+        if mode not in ("after_finish", "instantly"):
+            return web.json_response({"error": "Invalid mode. Must be 'after_finish' or 'instantly'."}, status=400)
         pause_manager.set_mode(mode)
         return web.json_response({
             "paused": pause_manager.paused,

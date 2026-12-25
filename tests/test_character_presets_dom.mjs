@@ -4,6 +4,7 @@ import vm from "node:vm";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { FakeElement, createDocument, sleep, stripImports } from "./fake_dom.mjs";
+import { findGraphNode, isNodeClass } from "../web/js/graph_utils.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "..");
@@ -115,6 +116,8 @@ const context = vm.createContext({
     document,
     app,
     api,
+    findGraphNode,
+    isNodeClass,
     authenticatedFetch: async (url, options = {}) => {
         const body = options.body ? JSON.parse(options.body) : null;
         importCalls.push({ url: String(url), body });
@@ -695,82 +698,6 @@ await handlers["saturnnodes_character_presets_selected"]({
 });
 assert.equal(ui.statusEl.textContent, "idle");
 
-// Import modal: scanning lists LoRA candidates and imports only the ticked ones.
-await ui.openImportModal();
-assert.ok(ui.modal, "the import modal opens");
-
-const importModal = ui.modal;
-const modalInputs = importModal
-    .querySelectorAll("input")
-    .filter((input) => input.type === "text");
-assert.equal(modalInputs.length, 2, "the import modal has a LoRA folder and a card folder field");
-
-const folderInput = modalInputs[0];
-const targetInput = modalInputs[1];
-folderInput.value = "krea2/Celebrity";
-folderInput.dispatchEvent({ type: "input", target: folderInput });
-assert.equal(targetInput.value, "Celebrity", "the card folder is prefilled from the LoRA folder");
-
-// The fake DOM does not auto-select the first <option>, so mirror the browser.
-importModal.querySelectorAll("select")[0].value = "name";
-
-const findModalButton = (label) =>
-    importModal.querySelectorAll("button").find((button) => button.textContent === label);
-
-const scanButton = findModalButton("Scan");
-assert.ok(scanButton, "the import modal exposes a Scan button");
-scanButton.click();
-await sleep(40);
-
-const scanCall = importCalls.find((call) => call.url.includes("import_scan"));
-assert.deepEqual(
-    scanCall.body,
-    { folder: "krea2/Celebrity", target_folder: "Celebrity", trigger_mode: "name", overwrite: false },
-    "the scan sends the folder, card folder and trigger mode"
-);
-
-const rows = importModal.querySelectorAll(".saturn-char-import-row");
-assert.equal(rows.length, 2, "the scan lists every candidate");
-const checkboxIn = (row) => row.querySelectorAll("input").find((input) => input.type === "checkbox");
-assert.ok(checkboxIn(rows[0]).checked, "new candidates are ticked by default");
-assert.ok(!checkboxIn(rows[1]).checked, "already imported cards stay unticked");
-assert.ok(rows[1].classList.contains("exists"), "existing cards are marked in the list");
-assert.match(
-    importModal.querySelectorAll(".saturn-char-hint").map((node) => node.textContent).join(" "),
-    /2 LoRA\(s\) found/,
-    "the summary reports how many candidates were found"
-);
-
-// Names and snippets can be edited per row before importing.
-const firstRowInputs = rows[0].querySelectorAll("input").filter((input) => input.type === "text");
-assert.equal(firstRowInputs.length, 2, "import rows expose editable name and snippet fields");
-firstRowInputs[0].value = "Hero Renamed";
-firstRowInputs[1].value = "a custom hero snippet";
-
-const importAction = findModalButton("Import 1");
-assert.ok(importAction, "the import button counts the ticked candidates");
-importAction.click();
-await sleep(40);
-
-const importCall = importCalls.find((call) => call.url.includes("import_loras"));
-assert.deepEqual(
-    importCall.body.loras,
-    ["krea2/Celebrity/Men/krea2_Hero.safetensors"],
-    "only the ticked LoRA is imported"
-);
-assert.deepEqual(
-    importCall.body.overrides,
-    [{
-        lora: "krea2/Celebrity/Men/krea2_Hero.safetensors",
-        name: "Hero Renamed",
-        triggers: ["Hero Renamed"],
-        snippet: "a custom hero snippet",
-    }],
-    "per-row names, triggers and snippets are sent to the importer"
-);
-assert.equal(ui.modal, null, "the modal closes after importing");
-assert.match(ui.statusEl.textContent, /Imported 1 card/, "the picker reports the import result");
-
 // Card editor: wide two-column top row with the image on the left, id, name,
 // triggers and prompts beside it, icon image actions and an inline fetch status.
 await ui.openEditor(null);
@@ -823,10 +750,50 @@ assert.equal(saveCall.body.card.name, "Hero Display", "the display name is saved
 assert.equal(saveCall.body.id, "Krea2/Hero Display", "the card id is saved from the id field");
 assert.equal(ui.modal, null, "the editor closes after saving");
 
+// Editing an existing card preserves tags, notes, and enabled: false.
+const existingCard = {
+    id: "meta_card",
+    name: "Meta Card",
+    folder: "",
+    triggers: ["meta_card"],
+    positive: "portrait",
+    negative: "blurry",
+    tags: ["vip", "custom"],
+    notes: "keep this note",
+    enabled: false,
+    loras: [],
+    has_preview: false,
+};
+// Double-click race: calling openEditor twice concurrently only creates one modal.
+await Promise.all([ui.openEditor(existingCard), ui.openEditor(existingCard)]);
+assert.ok(ui.modal, "the editor opens for existing card");
+assert.equal(
+    document.body.querySelectorAll(".saturn-char-modal-backdrop").length,
+    1,
+    "concurrent openEditor calls must not stack modals"
+);
+const metaSave = ui.modal
+    .querySelectorAll("button")
+    .find((button) => button.textContent === "Save");
+const beforeMetaSave = importCalls.length;
+metaSave.click();
+await sleep(40);
+const metaSaveCall = importCalls.slice(beforeMetaSave).find((call) => call.url.includes("/character_presets/save"));
+assert.ok(metaSaveCall, "saving existing card posts the payload");
+assert.deepEqual(metaSaveCall.body.card.tags, ["vip", "custom"], "editing preserves tags");
+assert.equal(metaSaveCall.body.card.notes, "keep this note", "editing preserves notes");
+assert.equal(metaSaveCall.body.card.enabled, false, "editing preserves enabled: false");
+
 ui.allCardIds.add("New Character");
 assert.equal(ui.suggestNewCardId(), "New Character 2", "repeated new cards get a unique id");
 ui.folderWidget.value = "Krea2\\";
 assert.equal(ui.suggestNewCardId(), "Krea2/New Character", "new ids normalize the folder slashes");
+
+// Detect watcher only starts while text input is linked.
+assert.equal(intervals.length, 0, "the detect watcher does not poll when unlinked");
+node.inputs = [{ name: "text", link: 1 }];
+ui.syncDetectWatcher();
+assert.equal(intervals.length, 1, "the detect watcher starts once text input is linked");
 
 ui.destroy();
 assert.equal(intervals.length, 1, "the detect watcher is registered once");

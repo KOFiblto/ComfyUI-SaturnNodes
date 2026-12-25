@@ -11,8 +11,18 @@ AGENTS.md
 CLAUDE.md
 GEMINI.md
 CONTRIBUTING.md
-STATUS.md
 LORA_LOADER_AUDIT.md
+
+# Local models, runtime state & stray directories
+models/
+*.onnx
+user/
+input/
+output/
+failed_scrapes.json
+lora_usage.json
+persistent_queue.json
+*.tmp
 
 # Environment variables & local credentials
 .env
