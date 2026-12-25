@@ -3,7 +3,7 @@ import { api } from "/scripts/api.js";
 import { isSaturnColorsEnabled } from "../saturnnodes_colors.js";
 import { authenticatedFetch } from "./auth_helper.js";
 import { resolveLiveWidgetElement } from "./live_dom.js";
-import { isNodeClass } from "./graph_utils.js";
+import { apiUrl, getBoolSetting, getRootGraph, isNodeClass } from "./graph_utils.js";
 
 function safeStorageGet(key) {
     try {
@@ -35,15 +35,8 @@ function getFolderBorderColor(folderName) {
     return `hsl(${h}, 65%, 50%)`;
 }
 
-// Read the thumbnail setting without the deprecated getSettingValue(id, default)
-// second argument, which logs a console warning on every access.
 function getBypassThumbnailDownscaling() {
-    try {
-        const value = app.ui?.settings?.getSettingValue?.("SaturnNodes.🖼️ Visual Loaders.07_BypassThumbnailDownscaling");
-        return value === undefined || value === null ? false : Boolean(value);
-    } catch (_) {
-        return false;
-    }
+    return getBoolSetting(app, "SaturnNodes.🖼️ Visual Loaders.07_BypassThumbnailDownscaling", false);
 }
 
 // Global CSS injection for the visual node styling
@@ -953,10 +946,10 @@ app.registerExtension({
             let loraBadgeSpan = node._loraBadgeSpan;
             if (!loraCountWidget) {
                 const loraBadgeEl = document.createElement("div");
-                loraBadgeEl.className = "not-disabled:bg-component-node-widget-background not-disabled:text-component-node-foreground [[readonly]]:bg-component-node-widget-background-disabled border-none rounded-md flex w-full items-center justify-center gap-2 px-2 h-6 col-span-2";
+                loraBadgeEl.className = "border-none rounded-md flex w-full items-center justify-center gap-2 px-2 h-6 col-span-2";
                 loraBadgeEl.setAttribute("data-widget-name", "lora_count_preview");
                 loraBadgeEl.setAttribute("node-type", "VisualLoraLoader");
-                loraBadgeEl.style.cssText = "display: flex; align-items: center; justify-content: center; gap: 6px; padding: 0 8px; height: 24px !important; min-height: 24px !important; max-height: 24px !important; flex-grow: 0 !important; flex-shrink: 0 !important; align-self: center !important; overflow: hidden !important; border-radius: 6px; background: var(--component-node-widget-background, rgba(255, 255, 255, 0.06)); color: var(--component-node-foreground, #e4e4e7); font-size: 12px; font-weight: 500; width: 100%; box-sizing: border-box; user-select: none;";
+                loraBadgeEl.style.cssText = "display: flex; align-items: center; justify-content: center; gap: 6px; padding: 0 8px; height: 24px !important; min-height: 24px !important; max-height: 24px !important; flex-grow: 0 !important; flex-shrink: 0 !important; align-self: center !important; overflow: hidden !important; border-radius: 6px; background: var(--secondary, rgba(255, 255, 255, 0.06)); color: var(--foreground, #e4e4e7); font-size: 12px; font-weight: 500; width: 100%; box-sizing: border-box; user-select: none;";
 
                 loraBadgeSpan = document.createElement("span");
                 loraBadgeSpan.className = "text-xs";
@@ -1389,7 +1382,10 @@ app.registerExtension({
 
                             const img = document.createElement("img");
                             img.loading = "lazy";
-                            img.dataset.src = `/saturnnodes/folder_lora_loader/get_preview?system_path=${encodeURIComponent(item.systemPath)}` + (bypassThumbs ? "&full=true" : "&size=200");
+                            img.dataset.src = apiUrl(
+                                api,
+                                `/saturnnodes/folder_lora_loader/get_preview?system_path=${encodeURIComponent(item.systemPath)}` + (bypassThumbs ? "&full=true" : "&size=200")
+                            );
                             imageObserver.observe(img);
                             
                             img.onerror = () => {

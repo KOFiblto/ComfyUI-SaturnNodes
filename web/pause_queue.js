@@ -11,17 +11,20 @@ if (!document.querySelector(`link[href="${stylePath}"]`)) {
     document.head.appendChild(link);
 }
 
-const HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
+const HEX6_COLOR_RE = /^#?([0-9a-fA-F]{6})$/;
 
-function getValidHex(value, fallback) {
-    if (typeof value === "string" && HEX_COLOR_RE.test(value.trim())) {
-        return value.trim();
-    }
-    return fallback;
+function normalizeHexColor(value, fallback) {
+    if (typeof value !== "string") return fallback;
+    const match = value.trim().match(HEX6_COLOR_RE);
+    return match ? `#${match[1].toLowerCase()}` : fallback;
 }
 
 function readUiSetting(id, fallback) {
     try {
+        if (typeof app?.extensionManager?.setting?.get === "function") {
+            const val = app.extensionManager.setting.get(id);
+            if (val !== undefined && val !== null) return val;
+        }
         if (typeof app?.ui?.settings?.getSettingValue === "function") {
             const val = app.ui.settings.getSettingValue(id);
             if (val !== undefined && val !== null) return val;
@@ -57,11 +60,11 @@ class PauseQueueUI {
     }
 
     applyThemeSettings() {
-        const unpausedColor = getValidHex(
+        const unpausedColor = normalizeHexColor(
             readUiSetting("SaturnNodes.⏸️ Pause Controls.04_ToolbarButtonUnpausedColor", "#16a34a"),
             "#16a34a"
         );
-        const pausedColor = getValidHex(
+        const pausedColor = normalizeHexColor(
             readUiSetting("SaturnNodes.⏸️ Pause Controls.05_ToolbarButtonPausedColor", "#ea580c"),
             "#ea580c"
         );
@@ -184,18 +187,21 @@ class PauseQueueUI {
 
     injectUI() {
         // Vue V2 UI Detection
-        const queueGroup = document.querySelector(".queue-button-group") || 
-                           document.querySelector('[data-testid="queue-button"]')?.closest(".queue-button-group");
-                           
+        const queueBtn = document.querySelector('[data-testid="queue-button"]');
+        const queueGroup =
+            document.querySelector(".queue-button-group") ||
+            queueBtn?.closest('.queue-button-group, [data-testid="queue-button-group"]') ||
+            queueBtn;
+
         if (queueGroup) {
             const parentDiv = queueGroup.parentElement;
             if (!parentDiv) return;
 
             // If it's already in the correct V2 container, do nothing
             if (this.groupEl && parentDiv.contains(this.groupEl)) return;
-            
+
             if (!this.groupEl) this.buildElement();
-            
+
             this.groupEl.classList.remove("litegraph-mode");
 
             const dragHandle = parentDiv.querySelector(".drag-handle");
@@ -204,6 +210,7 @@ class PauseQueueUI {
             } else {
                 parentDiv.insertBefore(this.groupEl, queueGroup);
             }
+            this.applyThemeSettings();
             this.renderUI();
             return;
         }

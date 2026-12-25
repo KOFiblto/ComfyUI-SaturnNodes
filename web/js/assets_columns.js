@@ -14,6 +14,7 @@ import { getScreenProfileKey } from "./graph_utils.js";
  */
 
 const STORAGE_PREFIX = "Comfy.SaturnNodes.AssetsScale.";
+const SLIDER_SETTING_ID = "SaturnNodes.🎨 UI Tweaks.03a_EnableAssetsSizeSlider";
 const ADAPTIVE_AR_SETTING_ID = "SaturnNodes.🎨 UI Tweaks.03_AdaptiveAssetsAspectRatio";
 const STYLE_ID = "saturnnodes-assets-scale-style";
 const UI_STYLE_ID = "saturnnodes-assets-scale-ui-style";
@@ -27,16 +28,28 @@ const DEFAULT_SCALE = 1.0;
 const MIN_ASPECT_RATIO = 0.45;
 const MAX_ASPECT_RATIO = 3.6;
 
-function isAdaptiveAspectEnabled() {
+function readBoolSetting(id, fallback = false) {
     try {
-        const val = app?.ui?.settings?.getSettingValue?.(ADAPTIVE_AR_SETTING_ID);
+        const val = app?.extensionManager?.setting?.get?.(id);
         if (val !== undefined && val !== null) return Boolean(val);
     } catch (_) {}
     try {
-        const raw = localStorage.getItem(`Comfy.Settings.${ADAPTIVE_AR_SETTING_ID}`);
-        if (raw !== null) return JSON.parse(raw) !== false;
+        const val = app?.ui?.settings?.getSettingValue?.(id);
+        if (val !== undefined && val !== null) return Boolean(val);
     } catch (_) {}
-    return true;
+    try {
+        const val = app?.ui?.settings?.get?.(id);
+        if (val !== undefined && val !== null) return Boolean(val);
+    } catch (_) {}
+    return Boolean(fallback);
+}
+
+function isSizeSliderEnabled() {
+    return readBoolSetting(SLIDER_SETTING_ID, false);
+}
+
+function isAdaptiveAspectEnabled() {
+    return readBoolSetting(ADAPTIVE_AR_SETTING_ID, false);
 }
 
 function clampScale(val) {
@@ -80,13 +93,17 @@ function injectControlStyles() {
             width: 64px;
             height: 4px;
             border-radius: 999px;
-            background: rgba(255, 255, 255, 0.16);
+            background: var(--border, rgba(255, 255, 255, 0.16));
             outline: none;
             cursor: pointer;
             transition: background 0.15s ease;
         }
         #${BAR_ID} .saturn-assets-scale-slider:hover {
-            background: rgba(255, 255, 255, 0.28);
+            background: var(--muted-foreground, rgba(255, 255, 255, 0.28));
+        }
+        #${BAR_ID} .saturn-assets-scale-slider:focus-visible {
+            outline: 2px solid var(--ring, #3b82f6);
+            outline-offset: 2px;
         }
         #${BAR_ID} .saturn-assets-scale-slider::-webkit-slider-thumb {
             -webkit-appearance: none;
@@ -153,7 +170,19 @@ function detectBasePx(gridEl) {
     return detectedBasePx;
 }
 
+function cleanupSizeSlider() {
+    const bar = document.getElementById(BAR_ID);
+    if (bar) bar.remove();
+    const style = document.getElementById(STYLE_ID);
+    if (style) style.remove();
+}
+
 function applyScaleStyle(scale) {
+    if (!isSizeSliderEnabled()) {
+        const existing = document.getElementById(STYLE_ID);
+        if (existing) existing.remove();
+        return;
+    }
     const s = clampScale(scale);
     let style = document.getElementById(STYLE_ID);
     if (Math.abs(s - DEFAULT_SCALE) < 0.001) {
@@ -165,11 +194,14 @@ function applyScaleStyle(scale) {
             (document.head || document.documentElement).appendChild(style);
         }
         const minPx = Math.max(64, Math.round(detectedBasePx * s));
-        style.textContent = `
+        const nextCss = `
             [${GRID_ATTR}="1"] {
                 grid-template-columns: repeat(auto-fill, minmax(min(${minPx}px, 100%), 1fr)) !important;
             }
         `;
+        if (style.textContent !== nextCss) {
+            style.textContent = nextCss;
+        }
     }
 }
 
@@ -206,22 +238,60 @@ function findAssetsSidebarAndGrid() {
 
 function findGeneratedImportedRow(sidebar) {
     if (!sidebar) return null;
-    const buttons = Array.from(sidebar.querySelectorAll("button, [role='tab']"));
+    const scroller = sidebar.querySelector("[data-asset-grid-scroller]");
+    const isOutsideScroller = (el) => !scroller || !scroller.contains(el);
+
+    const resolveRow = (groupEl) => {
+        if (!groupEl || groupEl === sidebar) return null;
+        return groupEl.parentElement && groupEl.parentElement !== sidebar
+            ? groupEl.parentElement
+            : groupEl;
+    };
+
+    // 1. Locale-independent structural lookup: tablist / radiogroup / segmented toggle outside the grid scroller
+    const tablists = Array.from(
+        sidebar.querySelectorAll('[role="tablist"], [role="radiogroup"], .p-selectbutton')
+    ).filter((el) => {
+        if (!isOutsideScroller(el)) return false;
+        const items = el.querySelectorAll('button, [role="tab"], [role="radio"]');
+        return items.length >= 2;
+    });
+    if (tablists.length > 0) {
+        return resolveRow(tablists[0]);
+    }
+
+    // 2. Locale-independent structural lookup: sibling toggle buttons (aria-pressed / aria-selected / active state)
+    const toggleButtons = Array.from(
+        sidebar.querySelectorAll(
+            'button[aria-pressed], button[aria-selected], [role="tab"], button[data-state="active"], button[data-state="inactive"], button[data-state="on"], button[data-state="off"]'
+        )
+    ).filter((el) => isOutsideScroller(el) && !el.closest(`#${BAR_ID}`));
+    if (toggleButtons.length >= 2) {
+        for (let i = 0; i < toggleButtons.length - 1; i++) {
+            const first = toggleButtons[i];
+            const second = toggleButtons[i + 1];
+            let lca = first.parentElement;
+            while (lca && lca !== sidebar && !lca.contains(second)) {
+                lca = lca.parentElement;
+            }
+            if (lca && lca !== sidebar && isOutsideScroller(lca)) {
+                return resolveRow(lca);
+            }
+        }
+    }
+
+    // 3. Final fallback: English tab labels ("Generated" / "Imported")
+    const buttons = Array.from(sidebar.querySelectorAll("button, [role='tab']")).filter(isOutsideScroller);
     const genBtn = buttons.find((b) => /^generated$/i.test((b.textContent || "").trim()));
     const impBtn = buttons.find((b) => /^imported$/i.test((b.textContent || "").trim()));
     if (!genBtn || !impBtn) return null;
 
-    // Find lowest common ancestor of Generated & Imported, then its row wrapper
     let lca = genBtn.parentElement;
     while (lca && lca !== sidebar && !lca.contains(impBtn)) {
         lca = lca.parentElement;
     }
     if (!lca || lca === sidebar) return null;
-
-    // If lca is the tight segmented-pill wrapper (e.g. role="tablist"), place
-    // the slider in its parent row so it sits on the right side of the same line.
-    const row = lca.parentElement && lca.parentElement !== sidebar ? lca.parentElement : lca;
-    return row;
+    return resolveRow(lca);
 }
 
 function updateBarUI(bar, scale) {
@@ -369,58 +439,111 @@ function updateAdaptiveRowAspects(gridEl) {
 }
 
 function syncAssetsPane() {
+    const sliderEnabled = isSizeSliderEnabled();
+    const adaptiveEnabled = isAdaptiveAspectEnabled();
+
+    if (!sliderEnabled) {
+        cleanupSizeSlider();
+    }
+
     const found = findAssetsSidebarAndGrid();
-    if (!found) return;
+    if (!found) {
+        if (!sliderEnabled && !adaptiveEnabled) {
+            document.querySelectorAll(`[${GRID_ATTR}="1"]`).forEach((g) => {
+                clearAdaptiveRowAspects(g);
+                g.removeAttribute(GRID_ATTR);
+            });
+        }
+        return;
+    }
     const { sidebar, gridEl } = found;
+
+    if (!sliderEnabled && !adaptiveEnabled) {
+        clearAdaptiveRowAspects(gridEl);
+        gridEl.removeAttribute(GRID_ATTR);
+        return;
+    }
+
+    injectControlStyles();
 
     const prevBase = detectedBasePx;
     detectBasePx(gridEl);
-    if (gridEl.getAttribute(GRID_ATTR) !== "1" || detectedBasePx !== prevBase) {
+    if (gridEl.getAttribute(GRID_ATTR) !== "1") {
         gridEl.setAttribute(GRID_ATTR, "1");
-        applyScaleStyle(currentScale);
     }
 
-    let bar = document.getElementById(BAR_ID);
-    if (!bar) {
-        bar = createSliderControl();
+    if (sliderEnabled) {
+        if (detectedBasePx !== prevBase || !document.getElementById(STYLE_ID)) {
+            applyScaleStyle(currentScale);
+        }
+
+        let bar = document.getElementById(BAR_ID);
+        if (!bar) {
+            bar = createSliderControl();
+        }
+
+        const tabRow = findGeneratedImportedRow(sidebar);
+        if (tabRow) {
+            if (window.getComputedStyle(tabRow).display !== "flex") {
+                tabRow.style.display = "flex";
+                tabRow.style.alignItems = "center";
+                tabRow.style.gap = "8px";
+            }
+            if (bar.parentElement !== tabRow) {
+                tabRow.appendChild(bar);
+            }
+        }
+        updateBarUI(bar, currentScale);
     }
 
-    const tabRow = findGeneratedImportedRow(sidebar);
-    if (tabRow) {
-        if (window.getComputedStyle(tabRow).display !== "flex") {
-            tabRow.style.display = "flex";
-            tabRow.style.alignItems = "center";
-            tabRow.style.gap = "8px";
-        }
-        if (bar.parentElement !== tabRow) {
-            tabRow.appendChild(bar);
-        }
+    if (adaptiveEnabled) {
+        scheduleAdaptiveSync(gridEl);
+    } else {
+        clearAdaptiveRowAspects(gridEl);
     }
-    updateBarUI(bar, currentScale);
-    scheduleAdaptiveSync(gridEl);
 }
 
 app.registerExtension({
     name: "ComfyUI.SaturnNodes.AssetsColumns",
     setup() {
-        injectControlStyles();
         currentScale = loadSavedScale();
-        applyScaleStyle(currentScale);
+        if (isSizeSliderEnabled()) {
+            injectControlStyles();
+            applyScaleStyle(currentScale);
+        } else {
+            cleanupSizeSlider();
+        }
 
         let lastScreenKey = getScreenProfileKey();
-        window.addEventListener("saturnnodes:assets-ar-change", () => {
-            scheduleAdaptiveSync();
+        window.addEventListener("saturnnodes:assets-slider-change", (e) => {
+            const enabled = typeof e?.detail?.enabled === "boolean" ? e.detail.enabled : isSizeSliderEnabled();
+            if (!enabled) {
+                cleanupSizeSlider();
+            }
+            syncAssetsPane();
+        });
+        window.addEventListener("saturnnodes:assets-ar-change", (e) => {
+            const enabled = typeof e?.detail?.enabled === "boolean" ? e.detail.enabled : isAdaptiveAspectEnabled();
+            if (!enabled) {
+                document.querySelectorAll(`[${GRID_ATTR}="1"]`).forEach((g) => clearAdaptiveRowAspects(g));
+            }
+            syncAssetsPane();
         });
 
         window.addEventListener("resize", () => {
+            if (!isSizeSliderEnabled() && !isAdaptiveAspectEnabled()) return;
             const key = getScreenProfileKey();
             if (key !== lastScreenKey) {
                 lastScreenKey = key;
                 currentScale = loadSavedScale();
-                applyScaleStyle(currentScale);
-                updateBarUI(document.getElementById(BAR_ID), currentScale);
+                if (isSizeSliderEnabled()) {
+                    applyScaleStyle(currentScale);
+                    updateBarUI(document.getElementById(BAR_ID), currentScale);
+                }
             }
-            scheduleAdaptiveSync();
+            if (isAdaptiveAspectEnabled()) {
+                scheduleAdaptiveSync();
+            }
         });
 
         let syncTimer = null;
@@ -449,6 +572,7 @@ app.registerExtension({
         };
 
         const observer = new MutationObserver((mutations) => {
+            if (!isSizeSliderEnabled() && !isAdaptiveAspectEnabled()) return;
             if (mutationTouchesAssets(mutations)) {
                 scheduleSync();
             }

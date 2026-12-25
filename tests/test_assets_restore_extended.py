@@ -19,6 +19,10 @@ from nodes.assets_restore import (
     AssetsRestoreManager,
     _decode_exif_text,
     get_assets_restore_count,
+    is_assets_restore_enabled,
+    is_native_assets_db_enabled,
+    is_recursive_assets_scan_enabled,
+    is_restored_generation_time_enabled,
     parse_a1111_positive_prompt,
 )
 
@@ -110,8 +114,7 @@ class TestAssetsRestoreExtended(unittest.TestCase):
         with patch("nodes.assets_restore.folder_paths.get_output_directory", return_value=self.output_dir), \
              patch("nodes.assets_restore.is_assets_restore_enabled", return_value=True), \
              patch("nodes.assets_restore.is_recursive_assets_scan_enabled", return_value=True), \
-             patch("nodes.assets_restore.get_generation_time", return_value=None), \
-             patch.object(manager, "_ingest_assets", return_value=0):
+             patch("nodes.assets_restore.get_generation_time", return_value=None):
             self.assertEqual(manager.restore_on_launch(self._server(queue), limit=0, force=True), 1)
 
         manager = AssetsRestoreManager()
@@ -120,8 +123,7 @@ class TestAssetsRestoreExtended(unittest.TestCase):
              patch("nodes.assets_restore.is_assets_restore_enabled", return_value=True), \
              patch("nodes.assets_restore.is_recursive_assets_scan_enabled", return_value=True), \
              patch("nodes.assets_restore.get_assets_restore_count", return_value=2), \
-             patch("nodes.assets_restore.get_generation_time", return_value=None), \
-             patch.object(manager, "_ingest_assets", return_value=0):
+             patch("nodes.assets_restore.get_generation_time", return_value=None):
             self.assertEqual(
                 manager.restore_on_launch(self._server(queue), limit="broken", force=True),
                 2,
@@ -135,14 +137,16 @@ class TestAssetsRestoreExtended(unittest.TestCase):
 
         intervals = []
         intervals_lock = threading.Lock()
+        real_scan = manager.scan_output_images
 
-        def slow_ingest(prepared):
+        def slow_scan(*args, **kwargs):
             start = time.monotonic()
             time.sleep(0.08)
+            result = real_scan(*args, **kwargs)
             end = time.monotonic()
             with intervals_lock:
                 intervals.append((start, end))
-            return len(prepared)
+            return result
 
         errors = []
 
@@ -159,7 +163,7 @@ class TestAssetsRestoreExtended(unittest.TestCase):
              patch("nodes.assets_restore.is_assets_restore_enabled", return_value=True), \
              patch("nodes.assets_restore.is_recursive_assets_scan_enabled", return_value=True), \
              patch("nodes.assets_restore.get_generation_time", return_value=None), \
-             patch.object(manager, "_ingest_assets", side_effect=slow_ingest):
+             patch.object(manager, "scan_output_images", side_effect=slow_scan):
             threads = [threading.Thread(target=run_restore) for _ in range(2)]
             for thread in threads:
                 thread.start()
@@ -172,7 +176,7 @@ class TestAssetsRestoreExtended(unittest.TestCase):
         self.assertGreaterEqual(
             intervals[1][0],
             intervals[0][1] - 0.01,
-            "the restore lock must prevent overlapping restore/ingest runs",
+            "the restore lock must prevent overlapping restore runs",
         )
 
     def test_restore_preserves_cross_day_timestamps_and_durations(self):
@@ -198,8 +202,7 @@ class TestAssetsRestoreExtended(unittest.TestCase):
              patch(
                  "nodes.assets_restore.get_generation_time",
                  side_effect=lambda fn, sf="", mt=None: durations.get(fn),
-             ), \
-             patch.object(manager, "_ingest_assets", return_value=0):
+             ):
             restored = manager.restore_on_launch(server, force=True)
 
         self.assertEqual(restored, 3)
@@ -242,8 +245,7 @@ class TestAssetsRestoreExtended(unittest.TestCase):
         with patch("nodes.assets_restore.folder_paths.get_output_directory", return_value=self.output_dir), \
              patch("nodes.assets_restore.is_assets_restore_enabled", return_value=True), \
              patch("nodes.assets_restore.is_recursive_assets_scan_enabled", return_value=True), \
-             patch("nodes.assets_restore.get_generation_time", return_value=None), \
-             patch.object(manager, "_ingest_assets", return_value=0):
+             patch("nodes.assets_restore.get_generation_time", return_value=None):
             restored = manager.restore_on_launch(server, force=True)
 
         self.assertEqual(restored, 1)
@@ -262,30 +264,78 @@ class TestAssetsRestoreExtended(unittest.TestCase):
         with patch("nodes.assets_restore.folder_paths.get_output_directory", return_value=self.output_dir), \
              patch("nodes.assets_restore.is_assets_restore_enabled", return_value=True), \
              patch("nodes.assets_restore.is_recursive_assets_scan_enabled", return_value=True), \
-             patch("nodes.assets_restore.get_generation_time", return_value=None), \
-             patch.object(manager, "_ingest_assets", return_value=0):
+             patch("nodes.assets_restore.get_generation_time", return_value=None):
             restored = manager.restore_on_launch(server, force=True)
 
         self.assertEqual(restored, 1)
         self.assertIsInstance(queue.history, dict)
         self.assertEqual(len(queue.history), 1)
 
-    def test_restore_survives_asset_db_ingest_failure(self):
+    def test_private_asset_db_ingest_removed(self):
+        self.assertFalse(hasattr(AssetsRestoreManager, "_ingest_assets"))
+
+    def test_native_assets_db_enabled_skips_startup_restore_and_allows_force(self):
         self._make_png("image.png", 1_700_000_000)
         manager = AssetsRestoreManager()
-        queue = self._fake_queue()
+        queue = self._fake_queue(history={})
         server = self._server(queue)
 
-        with patch("nodes.assets_restore.folder_paths.get_output_directory", return_value=self.output_dir), \
+        fake_cli_args = SimpleNamespace(args=SimpleNamespace(disable_assets=False))
+        with patch.dict(sys.modules, {"comfy.cli_args": fake_cli_args}), \
+             patch("nodes.assets_restore.folder_paths.get_output_directory", return_value=self.output_dir), \
              patch("nodes.assets_restore.is_assets_restore_enabled", return_value=True), \
              patch("nodes.assets_restore.is_recursive_assets_scan_enabled", return_value=True), \
              patch("nodes.assets_restore.get_generation_time", return_value=None), \
-             patch.object(manager, "_ingest_assets", side_effect=RuntimeError("asset db unavailable")):
-            restored = manager.restore_on_launch(server, force=True)
+             patch("builtins.print") as mock_print:
+            self.assertTrue(is_native_assets_db_enabled())
+            self.assertEqual(manager.restore_on_launch(server, force=False), 0)
+            self.assertEqual(manager.restore_on_launch(server, force=False), 0)
 
-        self.assertEqual(restored, 1)
-        self.assertEqual(manager.last_debug_report["asset_db_registered"], 0)
-        self.assertEqual(manager.last_debug_report["status"], "success")
+            self.assertEqual(len(queue.history), 0)
+            self.assertEqual(manager.last_debug_report["skipped_reason"], "native_assets_enabled")
+            self.assertEqual(manager.last_debug_report["restored_count"], 0)
+            skip_logs = [
+                call.args[0]
+                for call in mock_print.call_args_list
+                if call.args and "Native ComfyUI Assets DB is enabled" in str(call.args[0])
+            ]
+            self.assertEqual(len(skip_logs), 1)
+
+            # Manual Restore Now (force=True) still populates PromptQueue.history.
+            restored = manager.restore_on_launch(server, force=True)
+            self.assertEqual(restored, 1)
+            self.assertEqual(len(queue.history), 1)
+            self.assertEqual(manager.last_debug_report["status"], "success")
+
+    def test_native_assets_db_disabled_restores_on_launch(self):
+        self._make_png("image.png", 1_700_000_000)
+        manager = AssetsRestoreManager()
+        queue = self._fake_queue(history={})
+        server = self._server(queue)
+
+        fake_cli_args = SimpleNamespace(args=SimpleNamespace(disable_assets=True))
+        with patch.dict(sys.modules, {"comfy.cli_args": fake_cli_args}), \
+             patch("nodes.assets_restore.folder_paths.get_output_directory", return_value=self.output_dir), \
+             patch("nodes.assets_restore.is_assets_restore_enabled", return_value=True), \
+             patch("nodes.assets_restore.is_recursive_assets_scan_enabled", return_value=True), \
+             patch("nodes.assets_restore.get_generation_time", return_value=None):
+            self.assertFalse(is_native_assets_db_enabled())
+            self.assertEqual(manager.restore_on_launch(server, force=False), 1)
+            self.assertEqual(len(queue.history), 1)
+
+    def test_assets_bool_helpers_use_parse_env_bool(self):
+        with patch("nodes.assets_restore.get_env_setting", return_value="on"):
+            self.assertTrue(is_assets_restore_enabled())
+            self.assertTrue(is_recursive_assets_scan_enabled())
+            self.assertTrue(is_restored_generation_time_enabled())
+        with patch("nodes.assets_restore.get_env_setting", return_value="off"):
+            self.assertFalse(is_assets_restore_enabled())
+            self.assertFalse(is_recursive_assets_scan_enabled())
+            self.assertFalse(is_restored_generation_time_enabled())
+        with patch("nodes.assets_restore.get_env_setting", return_value="invalid"):
+            self.assertTrue(is_assets_restore_enabled())
+            self.assertTrue(is_recursive_assets_scan_enabled())
+            self.assertTrue(is_restored_generation_time_enabled())
 
     def test_restore_ignores_non_finite_or_negative_durations(self):
         base = 1_700_000_000
@@ -307,8 +357,7 @@ class TestAssetsRestoreExtended(unittest.TestCase):
         with patch("nodes.assets_restore.folder_paths.get_output_directory", return_value=self.output_dir), \
              patch("nodes.assets_restore.is_assets_restore_enabled", return_value=True), \
              patch("nodes.assets_restore.is_recursive_assets_scan_enabled", return_value=True), \
-             patch("nodes.assets_restore.get_generation_time", side_effect=lambda fn, sf="", mt=None: durations[fn]), \
-             patch.object(manager, "_ingest_assets", return_value=0):
+             patch("nodes.assets_restore.get_generation_time", side_effect=lambda fn, sf="", mt=None: durations[fn]):
             restored = manager.restore_on_launch(server, force=True)
 
         self.assertEqual(restored, 4)
@@ -348,9 +397,9 @@ class TestAssetsRestoreExtended(unittest.TestCase):
 
         with patch("nodes.assets_restore.folder_paths.get_output_directory", return_value=self.output_dir), \
              patch("nodes.assets_restore.is_assets_restore_enabled", return_value=True), \
+             patch("nodes.assets_restore.is_native_assets_db_enabled", return_value=False), \
              patch("nodes.assets_restore.is_recursive_assets_scan_enabled", return_value=True), \
              patch("nodes.assets_restore.get_generation_time", return_value=None), \
-             patch.object(manager, "_ingest_assets", return_value=0), \
              patch.object(manager, "scan_output_images", wraps=manager.scan_output_images) as scan:
             self.assertEqual(manager.restore_on_launch(server), 1)
             self.assertEqual(manager.restore_on_launch(server), 0)
@@ -371,8 +420,7 @@ class TestAssetsRestoreExtended(unittest.TestCase):
             with patch("nodes.assets_restore.folder_paths.get_output_directory", return_value=self.output_dir), \
                  patch("nodes.assets_restore.is_assets_restore_enabled", return_value=True), \
                  patch("nodes.assets_restore.is_recursive_assets_scan_enabled", return_value=True), \
-                 patch("nodes.assets_restore.get_generation_time", return_value=None), \
-                 patch.object(manager, "_ingest_assets", return_value=0):
+                 patch("nodes.assets_restore.get_generation_time", return_value=None):
                 manager.restore_on_launch(self._server(queue), force=True)
 
         first_ids = set(first_queue.history)

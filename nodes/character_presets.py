@@ -34,15 +34,17 @@ from .utils import (
     get_saturnnodes_user_dir,
     is_authenticated_local_request,
     is_local_request,
+    is_safe_path,
     is_same_origin_or_direct,
     parse_env_bool,
 )
 
 try:  # Keep the applier independent if the LoRA loader module is unavailable.
-    from .lora_loader import increment_lora_usage
+    from .lora_loader import increment_lora_usage, load_lora_for_models_with_metadata
 except Exception:  # pragma: no cover - test stubs
     def increment_lora_usage(*_args, **_kwargs):
         return None
+    load_lora_for_models_with_metadata = None
 
 try:  # ComfyUI runtime
     import comfy.model_management
@@ -1485,6 +1487,9 @@ class CharacterPresetPicker:
 class ApplyCharacterLoRAs:
     """Apply a character preset LoRA stack to a MODEL/CLIP pair."""
 
+    def __init__(self):
+        self.loaded_lora = None
+
     @classmethod
     def INPUT_TYPES(cls):
         return {
@@ -1546,10 +1551,22 @@ class ApplyCharacterLoRAs:
                 if not lora_path or not os.path.exists(lora_path):
                     print(f"[SaturnNodes] Apply Character LoRAs: file not found for '{resolved}'")
                     continue
-                lora_data = load_torch_file(lora_path, safe_load=True)
-                current_model, current_clip = comfy.sd.load_lora_for_models(
-                    current_model, current_clip, lora_data, strength_model, strength_clip
-                )
+                if load_lora_for_models_with_metadata is not None:
+                    current_model, current_clip = load_lora_for_models_with_metadata(
+                        current_model,
+                        current_clip,
+                        lora_path,
+                        strength_model,
+                        strength_clip,
+                        load_torch_fn=load_torch_file,
+                        apply_lora_fn=comfy.sd.load_lora_for_models,
+                        cache_holder=self,
+                    )
+                else:
+                    lora_data = load_torch_file(lora_path, safe_load=True)
+                    current_model, current_clip = comfy.sd.load_lora_for_models(
+                        current_model, current_clip, lora_data, strength_model, strength_clip
+                    )
                 # A character card counts as LoRA usage too, so the Visual LoRA
                 # Loader badges stay in sync with character-driven renders.
                 increment_lora_usage(resolved)
@@ -1839,14 +1856,17 @@ def _write_thumbnail(card_id, data_url):
         return str(exc)
 
 
-def _resolve_card_preview_and_thumb(card_id, full=False):
+def _resolve_card_preview_and_thumb(card_id, full=False, max_size=256):
     card = load_card(card_id)
     path = card_preview_path(card_id, card)
-    if not path or not os.path.exists(path):
+    if not path or not os.path.isfile(path):
+        return None
+    allowed_bases = [PRESETS_DIR] + lora_roots()
+    if not is_safe_path(path, allowed_bases=allowed_bases):
         return None
     if full:
         return path
-    thumb = _shared_get_or_create_thumbnail(path, max_size=256)
+    thumb = _shared_get_or_create_thumbnail(path, max_size=max_size)
     return thumb if (thumb and os.path.exists(thumb)) else path
 
 
@@ -1916,8 +1936,13 @@ if PromptServer.instance is not None:
         if not _read_allowed(request):
             return web.json_response({"error": "Forbidden: Local access only"}, status=403)
         card_id = request.query.get("id", "")
-        full = request.query.get("full", "false").lower() == "true"
-        serve_path = await asyncio.to_thread(_resolve_card_preview_and_thumb, card_id, full)
+        full = parse_env_bool(request.query.get("full", "false"), default=False)
+        try:
+            thumb_size = int(request.query.get("size", 256))
+            thumb_size = max(64, min(1024, thumb_size))
+        except Exception:
+            thumb_size = 256
+        serve_path = await asyncio.to_thread(_resolve_card_preview_and_thumb, card_id, full, thumb_size)
         if not serve_path or not os.path.isfile(serve_path):
             return web.Response(status=404)
         return web.FileResponse(serve_path)

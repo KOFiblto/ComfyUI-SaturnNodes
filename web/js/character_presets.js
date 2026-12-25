@@ -1,7 +1,7 @@
 import { app } from "/scripts/app.js";
 import { api } from "/scripts/api.js";
 import { authenticatedFetch } from "./auth_helper.js";
-import { findGraphNode, isNodeClass } from "./graph_utils.js";
+import { apiUrl, findGraphNode, getBoolSetting, getRootGraph, isNodeClass } from "./graph_utils.js";
 
 const NODE_TYPE = "CharacterPresetPicker";
 const API_BASE = "/saturnnodes/character_presets";
@@ -26,17 +26,14 @@ const SORT_FOLDERS = [
 const MATCH_MODES = ["Whole Word", "Contains", "Exact"];
 const ALIGN_MODES = ["Left Aligned", "Right Aligned"];
 const RANK_BORDERS_SETTING = "SaturnNodes.🖼️ Visual Loaders.05b_CharacterRankBorders";
+const BYPASS_THUMBNAIL_SETTING = "SaturnNodes.🖼️ Visual Loaders.07_BypassThumbnailDownscaling";
 
 function getRankBordersEnabled() {
-    try {
-        const value = app?.ui?.settings?.getSettingValue?.(RANK_BORDERS_SETTING);
-        if (typeof value === "boolean") return value;
-    } catch (_) {}
-    try {
-        const raw = globalThis.localStorage?.getItem(`Comfy.Settings.${RANK_BORDERS_SETTING}`);
-        if (raw !== null && raw !== undefined) return JSON.parse(raw) !== false;
-    } catch (_) {}
-    return true;
+    return getBoolSetting(app, RANK_BORDERS_SETTING, true);
+}
+
+function getBypassThumbnailDownscaling() {
+    return getBoolSetting(app, BYPASS_THUMBNAIL_SETTING, false);
 }
 
 // The corner usage badge grows with the usage count. A logarithmic curve keeps
@@ -1801,7 +1798,11 @@ class CharacterPickerUI {
             const img = el("img");
             img.loading = "lazy";
             img.alt = card.name;
-            img.src = `${API_BASE}/get_preview?id=${encodeURIComponent(card.id)}&v=${Math.round(card.mtime || 0)}&cb=${this.cacheBust || 0}`;
+            const bypassThumbs = getBypassThumbnailDownscaling();
+            img.src = apiUrl(
+                api,
+                `${API_BASE}/get_preview?id=${encodeURIComponent(card.id)}${bypassThumbs ? "&full=true" : ""}&v=${Math.round(card.mtime || 0)}&cb=${this.cacheBust || 0}`
+            );
             img.addEventListener("error", () => {
                 img.remove();
                 thumb.insertBefore(el("div", "saturn-char-fallback", initials(card.name)), thumb.firstChild);
@@ -2224,7 +2225,7 @@ class CharacterPickerUI {
 
         renderThumbPreview(
             card?.has_preview
-                ? `${API_BASE}/get_preview?id=${encodeURIComponent(card.id)}&full=true&v=${Math.round(card.mtime || 0)}`
+                ? apiUrl(api, `${API_BASE}/get_preview?id=${encodeURIComponent(card.id)}&full=true&v=${Math.round(card.mtime || 0)}`)
                 : null
         );
 
@@ -2391,7 +2392,7 @@ class CharacterPickerUI {
                     return;
                 }
                 renderThumbPreview(
-                    `${API_BASE}/get_preview?id=${encodeURIComponent(card.id)}&full=true&v=${Date.now()}`
+                    apiUrl(api, `${API_BASE}/get_preview?id=${encodeURIComponent(card.id)}&full=true&v=${Date.now()}`)
                 );
                 setFetchStatus("Image applied!", "ok");
             } catch (error) {
@@ -2544,7 +2545,7 @@ api.addEventListener("saturnnodes_character_presets_selected", (event) => {
     const detail = event?.detail || {};
     const nodeId = detail.node_id;
     if (nodeId === undefined || nodeId === null || nodeId === "") return;
-    const node = findGraphNode(nodeId, app.graph);
+    const node = findGraphNode(nodeId, getRootGraph(app));
     if (node && isCharacterPicker(node)) {
         node._saturnCharacterPicker?.flashCards(detail.cards || [], detail.status || "");
     }

@@ -181,13 +181,15 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
         elif action == "stop":
             print(f"[SaturnNodes] Node {unique_id} stopped workflow.")
             stop_dispatched = False
-            try:
-                pq = getattr(server, "prompt_queue", None) if server is not None else None
-                if pq is not None and hasattr(pq, "interrupt_if_running"):
-                    pq.interrupt_if_running()
-                    stop_dispatched = True
-            except Exception as e:
-                print(f"[SaturnNodes] Notice: interrupt_if_running: {e}")
+            active_prompt_id = prompt_id or get_current_prompt_id(server)
+            if active_prompt_id:
+                try:
+                    pq = getattr(server, "prompt_queue", None) if server is not None else None
+                    if pq is not None and hasattr(pq, "interrupt_if_running"):
+                        pq.interrupt_if_running(active_prompt_id)
+                        stop_dispatched = True
+                except Exception as e:
+                    print(f"[SaturnNodes] Notice: interrupt_if_running: {e}")
             try:
                 import nodes
                 if hasattr(nodes, "interrupt_processing"):

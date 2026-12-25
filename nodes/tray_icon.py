@@ -1,16 +1,22 @@
-import os
+import re
 import threading
 from PIL import Image, ImageDraw
 from .utils import (
-    get_saturnnodes_user_dir,
     get_env_setting,
-    atomic_write_text,
-    invalidate_env_settings_cache,
     parse_env_bool,
 )
 
-USER_DIR = get_saturnnodes_user_dir()
-ENV_FILE = os.path.join(USER_DIR, ".env")
+DEFAULT_UNPAUSED_COLOR = "#16a34a"
+DEFAULT_PAUSED_COLOR = "#ea580c"
+_HEX_COLOR_RE = re.compile(r"^#?([0-9a-fA-F]{6})$")
+
+def _sanitize_hex_color(val, default=DEFAULT_UNPAUSED_COLOR):
+    """Validate and normalize a 6-digit hex color string, falling back to default."""
+    if isinstance(val, str):
+        match = _HEX_COLOR_RE.match(val.strip())
+        if match:
+            return f"#{match.group(1).lower()}"
+    return default
 
 def is_tray_icon_enabled():
     if not parse_env_bool(get_env_setting("ENABLE_TRAY_ICON", "false"), default=False):
@@ -29,8 +35,9 @@ class TrayIconManager:
         self._lock = threading.RLock()
         self._is_running = False
 
-    def create_icon_image(self, color_hex="#16a34a", symbol="pause"):
+    def create_icon_image(self, color_hex=DEFAULT_UNPAUSED_COLOR, symbol="pause"):
         size = 64
+        safe_color = _sanitize_hex_color(color_hex, DEFAULT_UNPAUSED_COLOR)
         img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
         draw = ImageDraw.Draw(img)
 
@@ -38,7 +45,7 @@ class TrayIconManager:
         draw.rounded_rectangle(
             [2, 2, size - 3, size - 3],
             radius=16,
-            fill=color_hex,
+            fill=safe_color,
             outline=(0, 0, 0, 60),
             width=1
         )
@@ -54,15 +61,21 @@ class TrayIconManager:
         return img
 
     def get_current_colors(self):
-        unpaused_color = get_env_setting("PAUSE_BUTTON_UNPAUSED_COLOR", "#16a34a")
-        paused_color = get_env_setting("PAUSE_BUTTON_PAUSED_COLOR", "#ea580c")
+        unpaused_color = _sanitize_hex_color(
+            get_env_setting("PAUSE_BUTTON_UNPAUSED_COLOR", DEFAULT_UNPAUSED_COLOR),
+            DEFAULT_UNPAUSED_COLOR,
+        )
+        paused_color = _sanitize_hex_color(
+            get_env_setting("PAUSE_BUTTON_PAUSED_COLOR", DEFAULT_PAUSED_COLOR),
+            DEFAULT_PAUSED_COLOR,
+        )
         return unpaused_color, paused_color
 
     def get_status_info(self):
-        if not self.pause_manager:
-            return "Running", "#16a34a", "pause", "ComfyUI SaturnNodes: Running"
-
         unpaused_color, paused_color = self.get_current_colors()
+        if not self.pause_manager:
+            return "Running", unpaused_color, "pause", "ComfyUI SaturnNodes: Running"
+
         is_paused = self.pause_manager.paused
         is_waiting = self.pause_manager.is_waiting
         mode = self.pause_manager.mode
@@ -216,34 +229,3 @@ class TrayIconManager:
         else:
             if self._is_running:
                 self.stop()
-
-    def disable_and_stop(self):
-        # Update .env setting and stop tray
-        lines = []
-        if os.path.exists(ENV_FILE):
-            try:
-                with open(ENV_FILE, "r", encoding="utf-8") as f:
-                    lines = f.readlines()
-            except Exception:
-                lines = []
-
-        new_lines = []
-        has_tray = False
-        for line in lines:
-            if line.strip().startswith("ENABLE_TRAY_ICON="):
-                new_lines.append("ENABLE_TRAY_ICON=false\n")
-                has_tray = True
-            else:
-                new_lines.append(line)
-
-        if not has_tray:
-            new_lines.append("ENABLE_TRAY_ICON=false\n")
-
-        try:
-            atomic_write_text(ENV_FILE, "".join(new_lines))
-            os.environ["ENABLE_TRAY_ICON"] = "false"
-            invalidate_env_settings_cache()
-        except Exception:
-            pass
-
-        self.stop()

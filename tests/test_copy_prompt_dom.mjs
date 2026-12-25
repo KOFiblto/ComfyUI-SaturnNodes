@@ -9,6 +9,7 @@ import {
     createWindow,
     stripImports,
 } from "./fake_dom.mjs";
+import { apiUrl, getBoolSetting } from "../web/js/graph_utils.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "..");
@@ -36,7 +37,7 @@ source += `
 globalThis.__copyTest = {
     registerAssetInteraction,
     getActiveImageSrc,
-    injectHoverCopyAction,
+    injectCopyPromptNextToDownload,
     setCopyImagePrompt: (fn) => { copyImagePrompt = fn; },
     getLastCard: () => lastInteractedAssetCard,
 };
@@ -50,6 +51,8 @@ const context = vm.createContext({
     navigator: {},
     app,
     api: { addEventListener() {}, fetchApi: async () => null },
+    apiUrl,
+    getBoolSetting,
     MutationObserver: FakeMutationObserver,
     setTimeout: () => 0,
     clearTimeout: () => {},
@@ -84,7 +87,7 @@ assert.equal(typeof extension.beforeRegisterNodeDef, "function", "copy prompt ex
 const {
     registerAssetInteraction,
     getActiveImageSrc,
-    injectHoverCopyAction,
+    injectCopyPromptNextToDownload,
     setCopyImagePrompt,
     getLastCard,
 } = context.__copyTest;
@@ -122,36 +125,34 @@ first.card.remove();
 assert.equal(getActiveImageSrc(), null, "detached card must not resolve an image");
 assert.equal(getLastCard(), null, "detached card must be cleared");
 
-// 4. Legacy hover overlay: the injected button must follow the asset that is
-//    currently displayed instead of keeping a closure over the old <img>.
-const legacy = makeCard("asset-3", "c.png");
-const overlay = document.createElement("div");
-overlay.className = "asset-card-overlay";
-legacy.card.appendChild(overlay);
+// 4. Modern asset card hover bar (locale-independent Lucide download icon):
+//    the injected button must resolve the live image when the virtual grid
+//    recycles the card for another asset.
+const modern = makeCard("asset-3", "c.png");
+const bar = document.createElement("div");
+const downloadBtn = document.createElement("button");
+downloadBtn.setAttribute("aria-label", "Herunterladen"); // non-English locale
+const downloadIcon = document.createElement("i");
+downloadIcon.className = "icon-[lucide--download] size-4";
+downloadBtn.appendChild(downloadIcon);
+bar.appendChild(downloadBtn);
+modern.card.appendChild(bar);
 
-injectHoverCopyAction(overlay);
-const oldButton = overlay.querySelector(".saturnnodes-hover-copy");
-assert.ok(oldButton, "legacy overlay must receive a copy button");
-assert.equal(oldButton.dataset.saturnnodesAssetKey, "asset:asset-3", "button is bound to the current asset");
+injectCopyPromptNextToDownload(downloadBtn);
+const copyBtn = bar.querySelector(".saturnnodes-hover-copy");
+assert.ok(copyBtn, "card with non-English Lucide download button must receive a copy button");
 
-await oldButton.onclick({ preventDefault() {}, stopPropagation() {} });
-assert.deepEqual(copied, ["c.png"], "legacy button must copy the displayed image");
+await copyBtn.onclick({ preventDefault() {}, stopPropagation() {} });
+assert.deepEqual(copied, ["c.png"], "copy button must copy the displayed image");
 
-// Recycle the same overlay for another asset. The old button must be replaced,
-// not left bound to c.png.
-legacy.card.setAttribute("data-asset-id", "asset-4");
-legacy.img.src = "d.png";
-injectHoverCopyAction(overlay);
-const newButton = overlay.querySelector(".saturnnodes-hover-copy");
-assert.ok(newButton, "recycled overlay must still have a copy button");
-assert.notEqual(newButton, oldButton, "recycled overlay must rebind the copy button");
-assert.equal(newButton.dataset.saturnnodesAssetKey, "asset:asset-4", "button is rebound to the new asset");
+// Recycle the same card for another asset; clicking must copy the new image.
+modern.card.setAttribute("data-asset-id", "asset-4");
+modern.img.src = "d.png";
+await copyBtn.onclick({ preventDefault() {}, stopPropagation() {} });
+assert.deepEqual(copied, ["c.png", "d.png"], "recycled card copy button must resolve the live image");
 
-await newButton.onclick({ preventDefault() {}, stopPropagation() {} });
-assert.deepEqual(copied, ["c.png", "d.png"], "rebound button must copy the new image");
-
-// 5. Re-injecting for the same asset must not churn the button.
-injectHoverCopyAction(overlay);
-assert.equal(overlay.querySelector(".saturnnodes-hover-copy"), newButton, "same asset must keep the existing button");
+// 5. Re-injecting for the same card must not duplicate the button.
+injectCopyPromptNextToDownload(downloadBtn);
+assert.equal(bar.querySelectorAll(".saturnnodes-hover-copy").length, 1, "same card must keep exactly one copy button");
 
 console.log("copy prompt DOM regression test passed");

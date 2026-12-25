@@ -14,10 +14,13 @@ import urllib.parse
 import urllib.request
 import comfy.model_management
 import comfy.sd
+import comfy.utils
 import folder_paths
 from aiohttp import web
 from comfy.utils import load_torch_file
 from server import PromptServer
+
+_ORIG_LOAD_TORCH_FILE = load_torch_file
 
 from .utils import (
     atomic_write_json,
@@ -95,21 +98,9 @@ def save_lora_cycle_state(state):
             print(f"[SaturnNodes] Error saving lora loader cycle state: {e}")
 
 def get_api_keys():
-    civitai_key = os.getenv("CIVITAI_API_KEY", "")
-    tmdb_key = os.getenv("TMDB_API_KEY", "")
-    if os.path.exists(ENV_FILE):
-        try:
-            with open(ENV_FILE, "r", encoding="utf-8") as f:
-                for line in f:
-                    line = line.strip()
-                    if line.startswith("CIVITAI_API_KEY=") and not civitai_key:
-                        civitai_key = line.split("=", 1)[1].strip()
-                    elif line.startswith("TMDB_API_KEY=") and not tmdb_key:
-                        tmdb_key = line.split("=", 1)[1].strip()
-        except Exception:
-            pass
-            
-    return civitai_key.strip(), tmdb_key.strip()
+    civitai_key = (get_env_setting("CIVITAI_API_KEY", "") or "").strip()
+    tmdb_key = (get_env_setting("TMDB_API_KEY", "") or "").strip()
+    return civitai_key, tmdb_key
 
 scraping_thread = None
 scraping_lock = threading.Lock()
@@ -173,7 +164,7 @@ atexit.register(flush_lora_usage)
 def increment_lora_usage(lora_path):
     if not lora_path or lora_path == "[ NONE ]":
         return
-    if get_env_setting("ENABLE_LORA_USAGE", "true").lower() not in ["true", "1", "yes"]:
+    if not parse_env_bool(get_env_setting("ENABLE_LORA_USAGE", "true"), default=True):
         return
     global _USAGE_CACHE, _USAGE_DIRTY
     try:
@@ -685,7 +676,7 @@ if PromptServer.instance is not None:
         lora_name = request.query.get("lora", "")
         folder = request.query.get("folder", "")
         pretty = request.query.get("pretty", "true").lower() == "true"
-        full = request.query.get("full", "false").lower() == "true"
+        full = parse_env_bool(request.query.get("full", "false"), default=False)
 
         img_path = await asyncio.to_thread(_resolve_preview_for_request, system_path, lora_name, folder, pretty)
         if img_path:
@@ -767,7 +758,88 @@ if PromptServer.instance is not None:
         except Exception as e:
             return web.json_response({"status": "error", "message": str(e)}, status=500)
 
+def _resolve_load_torch_fn(caller_fn=None):
+    if caller_fn is not None and caller_fn is not _ORIG_LOAD_TORCH_FILE:
+        return caller_fn
+    if load_torch_file is not _ORIG_LOAD_TORCH_FILE:
+        return load_torch_file
+    return comfy.utils.load_torch_file
+
+
+def load_lora_for_models_with_metadata(
+    model,
+    clip,
+    lora_path,
+    strength_model,
+    strength_clip,
+    *,
+    load_torch_fn=None,
+    apply_lora_fn=None,
+    cache_holder=None,
+):
+    """Load a LoRA preserving safetensors metadata and apply it to MODEL/CLIP.
+
+    Supports both modern ComfyUI (``load_torch_file(..., return_metadata=True)``
+    returning ``(state_dict, metadata)`` and ``load_lora_for_models(..., lora_metadata=...)``)
+    and older ComfyUI versions or mocks that return a plain dict or omit those kwargs.
+    """
+    torch_loader = _resolve_load_torch_fn(load_torch_fn)
+    lora_applier = apply_lora_fn if apply_lora_fn is not None else comfy.sd.load_lora_for_models
+
+    file_sig = None
+    try:
+        st = os.stat(lora_path)
+        file_sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        file_sig = None
+
+    lora = None
+    metadata = None
+    if cache_holder is not None:
+        cached = getattr(cache_holder, "loaded_lora", None)
+        if isinstance(cached, tuple):
+            if len(cached) == 4 and cached[0] == lora_path and cached[1] == file_sig:
+                lora, metadata = cached[2], cached[3]
+            elif len(cached) == 3 and cached[0] == lora_path and file_sig is None:
+                lora, metadata = cached[1], cached[2]
+            else:
+                try:
+                    cache_holder.loaded_lora = None
+                except Exception:
+                    pass
+
+    if lora is None:
+        try:
+            loaded = torch_loader(lora_path, safe_load=True, return_metadata=True)
+        except TypeError:
+            loaded = torch_loader(lora_path, safe_load=True)
+
+        if isinstance(loaded, tuple) and len(loaded) == 2:
+            lora, metadata = loaded
+        else:
+            lora, metadata = loaded, None
+
+        if cache_holder is not None:
+            try:
+                cache_holder.loaded_lora = (lora_path, file_sig, lora, metadata)
+            except Exception:
+                pass
+
+    if metadata is not None:
+        try:
+            return lora_applier(
+                model, clip, lora, strength_model, strength_clip, lora_metadata=metadata
+            )
+        except TypeError:
+            return lora_applier(model, clip, lora, strength_model, strength_clip)
+
+    return lora_applier(model, clip, lora, strength_model, strength_clip)
+
+
 class FolderLoraLoader:
+    def __init__(self):
+        self.loaded_lora = None
+
     @classmethod
     def INPUT_TYPES(s):
         return {
@@ -826,9 +898,15 @@ class FolderLoraLoader:
             return (model, clip, out_name)
 
         try:
-            lora = load_torch_file(lora_path, safe_load=True)
-            model_lora, clip_lora = comfy.sd.load_lora_for_models(
-                model, clip, lora, strength_model, strength_clip
+            model_lora, clip_lora = load_lora_for_models_with_metadata(
+                model,
+                clip,
+                lora_path,
+                strength_model,
+                strength_clip,
+                load_torch_fn=load_torch_file,
+                apply_lora_fn=comfy.sd.load_lora_for_models,
+                cache_holder=self,
             )
             return (model_lora, clip_lora, out_name)
         except Exception as e:
@@ -904,9 +982,15 @@ class FolderLoraLoaderPretty(FolderLoraLoader):
             return (model, clip, out_name)
 
         try:
-            lora = load_torch_file(lora_path, safe_load=True)
-            model_lora, clip_lora = comfy.sd.load_lora_for_models(
-                model, clip, lora, strength_model, strength_clip
+            model_lora, clip_lora = load_lora_for_models_with_metadata(
+                model,
+                clip,
+                lora_path,
+                strength_model,
+                strength_clip,
+                load_torch_fn=load_torch_file,
+                apply_lora_fn=comfy.sd.load_lora_for_models,
+                cache_holder=self,
             )
             increment_lora_usage(resolved_path)
             return (model_lora, clip_lora, out_name)
@@ -1142,9 +1226,15 @@ class VisualLoraLoader(FolderLoraLoaderPretty):
                 continue
 
             try:
-                lora = load_torch_file(lora_path, safe_load=True)
-                current_model, current_clip = comfy.sd.load_lora_for_models(
-                    current_model, current_clip, lora, strength_model, strength_clip
+                current_model, current_clip = load_lora_for_models_with_metadata(
+                    current_model,
+                    current_clip,
+                    lora_path,
+                    strength_model,
+                    strength_clip,
+                    load_torch_fn=load_torch_file,
+                    apply_lora_fn=comfy.sd.load_lora_for_models,
+                    cache_holder=self,
                 )
                 increment_lora_usage(resolved_path)
             except Exception as e:

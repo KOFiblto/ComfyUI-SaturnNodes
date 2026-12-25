@@ -115,8 +115,7 @@ class TestAssetsRestore(unittest.TestCase):
              patch("nodes.assets_restore.is_assets_restore_enabled", return_value=True), \
              patch("nodes.assets_restore.is_recursive_assets_scan_enabled", return_value=True), \
              patch("nodes.assets_restore.get_assets_restore_count", return_value=10), \
-             patch("nodes.assets_restore.get_generation_time", side_effect=lambda fn, sf="", mt=None: 12.5 if fn == "first.png" else None), \
-             patch.object(manager, "_ingest_assets", return_value=0):
+             patch("nodes.assets_restore.get_generation_time", side_effect=lambda fn, sf="", mt=None: 12.5 if fn == "first.png" else None):
             restored = manager.restore_on_launch(server, force=True)
 
         self.assertEqual(restored, 2)

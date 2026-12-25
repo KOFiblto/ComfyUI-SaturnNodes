@@ -60,25 +60,76 @@ export function getScreenProfileKey() {
     }
 }
 
-export function getBoolSetting(app, id, fallback = false) {
+export function getRootGraph(app) {
+    if (!app) return null;
+    if ("rootGraphOrUndefined" in app) {
+        return app.rootGraphOrUndefined ?? null;
+    }
+    if (app.isGraphReady === false) {
+        return null;
+    }
+    return app.rootGraph ?? app.graph ?? null;
+}
+
+export function getSettingValue(app, id, fallback = undefined) {
     try {
         const em = app?.extensionManager?.setting;
         if (em && typeof em.get === "function") {
             const val = em.get(id);
-            if (val !== undefined && val !== null) return Boolean(val);
+            if (val !== undefined && val !== null) return val;
         }
     } catch {}
     try {
         if (typeof app?.ui?.settings?.getSettingValue === "function") {
             const val = app.ui.settings.getSettingValue(id);
-            if (val !== undefined && val !== null) return Boolean(val);
+            if (val !== undefined && val !== null) return val;
         }
     } catch {}
     try {
         if (typeof app?.ui?.settings?.get === "function") {
             const val = app.ui.settings.get(id);
-            if (val !== undefined && val !== null) return Boolean(val);
+            if (val !== undefined && val !== null) return val;
         }
     } catch {}
-    return Boolean(fallback);
+    return fallback;
+}
+
+export function setSettingValue(app, id, value) {
+    try {
+        const em = app?.extensionManager?.setting;
+        if (em && typeof em.set === "function") {
+            return em.set(id, value);
+        }
+    } catch {}
+    try {
+        if (typeof app?.ui?.settings?.setSettingValue === "function") {
+            return app.ui.settings.setSettingValue(id, value);
+        }
+    } catch {}
+    return undefined;
+}
+
+export function apiUrl(api, path) {
+    const raw = String(path || "");
+    const normalized = raw.startsWith("/") ? raw : `/${raw}`;
+    if (api && typeof api.apiURL === "function") {
+        return api.apiURL(normalized);
+    }
+    if (normalized === "/api" || normalized.startsWith("/api/")) {
+        return normalized;
+    }
+    return `/api${normalized}`;
+}
+
+export function getBoolSetting(app, id, fallback = false) {
+    const val = getSettingValue(app, id, undefined);
+    if (val === undefined || val === null || val === "") {
+        return Boolean(fallback);
+    }
+    if (typeof val === "string") {
+        const lower = val.trim().toLowerCase();
+        if (lower === "false" || lower === "0") return false;
+        if (lower === "true" || lower === "1") return true;
+    }
+    return Boolean(val);
 }

@@ -7,12 +7,16 @@ from comfy.utils import load_torch_file
 from .lora_loader import (
     get_filtered_loras_mapping,
     increment_lora_usage,
+    load_lora_for_models_with_metadata,
     LORA_CATEGORY,
     LORA_OUTPUT_FORMAT_CHOICES
 )
 from .utils import parse_pretty_name, format_lora_output_name
 
 class TextLoraFinder:
+    def __init__(self):
+        self.loaded_lora = None
+
     @classmethod
     def INPUT_TYPES(cls):
         return {
@@ -172,9 +176,15 @@ class TextLoraFinder:
 
             if strength_model != 0 or strength_clip != 0:
                 try:
-                    lora_weights = load_torch_file(lora_path, safe_load=True)
-                    current_model, current_clip = comfy.sd.load_lora_for_models(
-                        current_model, current_clip, lora_weights, strength_model, strength_clip
+                    current_model, current_clip = load_lora_for_models_with_metadata(
+                        current_model,
+                        current_clip,
+                        lora_path,
+                        strength_model,
+                        strength_clip,
+                        load_torch_fn=load_torch_file,
+                        apply_lora_fn=comfy.sd.load_lora_for_models,
+                        cache_holder=self,
                     )
                     increment_lora_usage(sys_path)
                 except Exception as e:

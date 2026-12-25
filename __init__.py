@@ -1,4 +1,6 @@
+import math
 import os
+import re
 import sys
 import threading
 from aiohttp import web
@@ -16,7 +18,8 @@ from .nodes.queue_control import (
 from .nodes.tray_icon import is_tray_icon_enabled
 from .nodes.assets_restore import (
     assets_restore_manager,
-    is_assets_restore_enabled
+    is_assets_restore_enabled,
+    is_native_assets_db_enabled,
 )
 from .nodes.lora_loader import (
     FolderLoraLoader,
@@ -41,10 +44,12 @@ from .nodes.utils import (
     get_saturnnodes_user_dir,
     get_env_setting,
     is_local_request,
+    is_same_origin_or_direct,
     is_safe_path,
     get_csrf_token,
     is_authenticated_local_request,
     atomic_write_text,
+    atomic_write_json,
     parse_env_bool,
     invalidate_env_settings_cache,
 )
@@ -126,31 +131,31 @@ def get_saturn_nodes_info():
     info_list.sort(key=sort_key)
     return info_list
 
+_DISABLED_NODES_LOCK = threading.RLock()
+
 def load_disabled_nodes():
     """Loads set of user-disabled SaturnNodes from user settings directory."""
-    try:
-        import json
-        user_dir = get_saturnnodes_user_dir()
-        path = os.path.join(user_dir, "disabled_nodes.json")
-        if os.path.isfile(path):
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                if isinstance(data, list):
-                    return set(data)
-    except Exception as e:
-        print(f"[SaturnNodes] Notice: Unable to load disabled_nodes.json: {e}")
-    return set()
+    with _DISABLED_NODES_LOCK:
+        try:
+            import json
+            user_dir = get_saturnnodes_user_dir()
+            path = os.path.join(user_dir, "disabled_nodes.json")
+            if os.path.isfile(path):
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    if isinstance(data, list):
+                        return set(data)
+        except Exception as e:
+            print(f"[SaturnNodes] Notice: Unable to load disabled_nodes.json: {e}")
+        return set()
 
 def save_disabled_nodes(disabled_set):
     """Saves set of user-disabled SaturnNodes atomically."""
-    import json
-    user_dir = get_saturnnodes_user_dir()
-    os.makedirs(user_dir, exist_ok=True)
-    path = os.path.join(user_dir, "disabled_nodes.json")
-    temp_path = path + ".tmp"
-    with open(temp_path, "w", encoding="utf-8") as f:
-        json.dump(sorted(list(disabled_set)), f, indent=2)
-    os.replace(temp_path, path)
+    with _DISABLED_NODES_LOCK:
+        user_dir = get_saturnnodes_user_dir()
+        os.makedirs(user_dir, exist_ok=True)
+        path = os.path.join(user_dir, "disabled_nodes.json")
+        atomic_write_json(path, sorted(list(disabled_set)), indent=2)
 
 # Filter disabled nodes (all enabled by default when disabled_nodes.json is empty)
 _active_disabled_nodes = load_disabled_nodes()
@@ -218,7 +223,9 @@ def print_startup_banner():
         tray_str = "System tray icon disabled in settings."
 
     try:
-        if is_assets_restore_enabled():
+        if is_native_assets_db_enabled():
+            assets_str = "Legacy Assets restore skipped (native ComfyUI Assets DB enabled)."
+        elif is_assets_restore_enabled():
             r_count = getattr(assets_restore_manager, "restored_count", 0)
             assets_str = f"Restored {r_count} recent image(s) into Assets pane."
         else:
@@ -249,7 +256,7 @@ except Exception:
 
 @routes.get("/saturnnodes/auth/token")
 async def get_csrf_token_endpoint(request):
-    if not is_local_request(request):
+    if not (is_local_request(request) and is_same_origin_or_direct(request)):
         return web.json_response({"error": "Forbidden: Local access only"}, status=403)
     return web.json_response({"csrf_token": get_csrf_token()})
 
@@ -297,6 +304,47 @@ async def get_image_prompt_endpoint(request):
 
 _ENV_WRITE_LOCK = threading.Lock()
 
+_DEFAULT_PAUSE_UNPAUSED_COLOR = "#16a34a"
+_DEFAULT_PAUSE_PAUSED_COLOR = "#ea580c"
+_HEX_COLOR_RE = re.compile(r"^#?([0-9a-fA-F]{6})$")
+
+_DEFAULT_PAUSE_STATES = ("Running", "Paused")
+_DEFAULT_PAUSE_MODES = ("after_finish", "instant")
+_PERSISTENT_QUEUE_RESTORED_STATES = ("Match Default", "Force Paused", "Force Running")
+
+_REVEALABLE_API_KEYS = {
+    "civitai_api_key": "CIVITAI_API_KEY",
+    "tmdb_api_key": "TMDB_API_KEY",
+}
+
+_BOOL_SETTING_DEFAULTS = {
+    "enable_persistent_queue": True,
+    "enable_civitai_scraping": False,
+    "enable_tmdb_scraping": False,
+    "enable_lora_usage": True,
+    "enable_character_usage": True,
+    "enable_tray_icon": False,
+    "enable_assets_restore": True,
+    "clear_prompt_iterator_on_launch": False,
+    "enable_process_management": False,
+    "enable_local_file_execution": False,
+    "enable_remote_access_monitor": True,
+    "notify_remote_connections": True,
+    "persist_pause_state": False,
+    "restore_assets_recursive": True,
+    "show_restored_generation_time": True,
+}
+
+_INT_SETTING_BOUNDS = {
+    "restore_assets_count": (1, 1000, 64),
+    "persistent_queue_max_retries": (0, 10, 0),
+}
+
+_HEX_COLOR_DEFAULTS = {
+    "pause_button_unpaused_color": _DEFAULT_PAUSE_UNPAUSED_COLOR,
+    "pause_button_paused_color": _DEFAULT_PAUSE_PAUSED_COLOR,
+}
+
 # Maps incoming JSON key -> env variable name
 _SETTINGS_SCHEMA = {
     "civitai_api_key": "CIVITAI_API_KEY",
@@ -321,52 +369,171 @@ _SETTINGS_SCHEMA = {
     "persist_pause_state": "PERSIST_PAUSE_STATE",
     "restore_assets_recursive": "RESTORE_ASSETS_RECURSIVE",
     "show_restored_generation_time": "SHOW_RESTORED_GENERATION_TIME",
+    "pause_button_unpaused_color": "PAUSE_BUTTON_UNPAUSED_COLOR",
+    "pause_button_paused_color": "PAUSE_BUTTON_PAUSED_COLOR",
 }
+
+def _clean_env_val(v):
+    if v is None:
+        return None
+    return str(v).replace("\n", "").replace("\r", "").strip()
+
+def _normalize_hex_color(value):
+    if not isinstance(value, str):
+        return None
+    match = _HEX_COLOR_RE.match(value.strip())
+    if not match:
+        return None
+    return f"#{match.group(1).lower()}"
+
+def _parse_clamped_int(value, min_val, max_val):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        if isinstance(value, float):
+            if not math.isfinite(value):
+                return None
+            num = int(value)
+        else:
+            raw = str(value).strip()
+            if not raw:
+                return None
+            num = int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return max(min_val, min(max_val, num))
+
+def _normalize_enum(value, allowlist, aliases=None):
+    if not isinstance(value, str):
+        return None
+    cleaned = value.replace("\n", "").replace("\r", "").strip()
+    if not cleaned:
+        return None
+    low = cleaned.lower()
+    if aliases and low in aliases:
+        return aliases[low]
+    for allowed in allowlist:
+        if low == allowed.lower():
+            return allowed
+    return None
+
+def _mask_api_key_hint(raw_key):
+    key = (raw_key or "").strip()
+    if len(key) >= 8:
+        return "\u2022\u2022\u2022\u2022" + key[-4:]
+    return ""
 
 def _env_bool(key, default=False):
     return parse_env_bool(get_env_setting(key, "true" if default else "false"), default=default)
 
-def _env_int(key, default):
-    try:
-        return int(get_env_setting(key, str(default)))
-    except (TypeError, ValueError):
-        return default
+def _env_int(key, default, min_val=None, max_val=None):
+    lo = min_val if min_val is not None else -10**18
+    hi = max_val if max_val is not None else 10**18
+    val = _parse_clamped_int(get_env_setting(key, str(default)), lo, hi)
+    return default if val is None else val
+
+def _env_enum(key, allowlist, default, aliases=None):
+    raw = get_env_setting(key, default)
+    normalized = _normalize_enum(raw, allowlist, aliases=aliases)
+    return normalized if normalized is not None else default
+
+def _env_hex_color(key, default):
+    raw = get_env_setting(key, default)
+    normalized = _normalize_hex_color(raw)
+    return normalized if normalized is not None else default
+
+def _normalize_setting_value(json_key, raw_value):
+    if raw_value is None:
+        return None
+    if json_key in _BOOL_SETTING_DEFAULTS:
+        if isinstance(raw_value, bool):
+            return "true" if raw_value else "false"
+        cleaned = _clean_env_val(raw_value)
+        if cleaned is None:
+            return None
+        if cleaned.lower() not in {"true", "1", "yes", "on", "false", "0", "no", "off"}:
+            return None
+        return "true" if parse_env_bool(cleaned, default=_BOOL_SETTING_DEFAULTS[json_key]) else "false"
+    if json_key in _INT_SETTING_BOUNDS:
+        lo, hi, _default = _INT_SETTING_BOUNDS[json_key]
+        clamped = _parse_clamped_int(raw_value, lo, hi)
+        return str(clamped) if clamped is not None else None
+    if json_key in _HEX_COLOR_DEFAULTS:
+        return _normalize_hex_color(_clean_env_val(raw_value))
+    if json_key == "default_pause_state":
+        return _normalize_enum(_clean_env_val(raw_value), _DEFAULT_PAUSE_STATES)
+    if json_key == "default_pause_mode":
+        return _normalize_enum(
+            _clean_env_val(raw_value),
+            _DEFAULT_PAUSE_MODES,
+            aliases={"instantly": "instant"},
+        )
+    if json_key == "persistent_queue_restored_state":
+        return _normalize_enum(_clean_env_val(raw_value), _PERSISTENT_QUEUE_RESTORED_STATES)
+    return _clean_env_val(raw_value)
 
 @routes.get("/saturnnodes/settings")
 async def get_settings(request):
-    if not is_local_request(request):
-        return web.json_response({"error": "Forbidden: Local access only"}, status=403)
-    # Return the full settings surface (not just API keys) so the settings UI,
-    # debug export and .env never disagree about the effective values.
+    if not is_authenticated_local_request(request):
+        return web.json_response({"error": "Forbidden: Local authenticated access only"}, status=403)
+    civitai_key = (get_env_setting("CIVITAI_API_KEY", "") or "").strip()
+    tmdb_key = (get_env_setting("TMDB_API_KEY", "") or "").strip()
+    # Return the full settings surface without leaking raw API keys.
     return web.json_response({
-        "civitai_api_key": get_env_setting("CIVITAI_API_KEY", ""),
-        "tmdb_api_key": get_env_setting("TMDB_API_KEY", ""),
+        "version": __version__,
+        "native_assets_enabled": is_native_assets_db_enabled(),
+        "civitai_api_key_configured": bool(civitai_key),
+        "civitai_api_key_hint": _mask_api_key_hint(civitai_key),
+        "tmdb_api_key_configured": bool(tmdb_key),
+        "tmdb_api_key_hint": _mask_api_key_hint(tmdb_key),
         "enable_civitai_scraping": _env_bool("ENABLE_CIVITAI_SCRAPING", False),
         "enable_tmdb_scraping": _env_bool("ENABLE_TMDB_SCRAPING", False),
         "enable_lora_usage": _env_bool("ENABLE_LORA_USAGE", True),
         "enable_character_usage": _env_bool("ENABLE_CHARACTER_USAGE", True),
         "enable_persistent_queue": _env_bool("ENABLE_PERSISTENT_QUEUE", True),
-        "persistent_queue_restored_state": get_env_setting("PERSISTENT_QUEUE_RESTORED_STATE", "Match Default"),
-        "persistent_queue_max_retries": _env_int("PERSISTENT_QUEUE_MAX_RETRIES", 0),
+        "persistent_queue_restored_state": _env_enum(
+            "PERSISTENT_QUEUE_RESTORED_STATE",
+            _PERSISTENT_QUEUE_RESTORED_STATES,
+            "Match Default",
+        ),
+        "persistent_queue_max_retries": _env_int("PERSISTENT_QUEUE_MAX_RETRIES", 0, 0, 10),
         "persist_pause_state": _env_bool("PERSIST_PAUSE_STATE", False),
-        "default_pause_state": get_env_setting("DEFAULT_PAUSE_STATE", "Running"),
-        "default_pause_mode": get_env_setting("DEFAULT_PAUSE_MODE", "after_finish"),
+        "default_pause_state": _env_enum("DEFAULT_PAUSE_STATE", _DEFAULT_PAUSE_STATES, "Running"),
+        "default_pause_mode": _env_enum(
+            "DEFAULT_PAUSE_MODE",
+            _DEFAULT_PAUSE_MODES,
+            "after_finish",
+            aliases={"instantly": "instant"},
+        ),
+        "pause_button_unpaused_color": _env_hex_color("PAUSE_BUTTON_UNPAUSED_COLOR", _DEFAULT_PAUSE_UNPAUSED_COLOR),
+        "pause_button_paused_color": _env_hex_color("PAUSE_BUTTON_PAUSED_COLOR", _DEFAULT_PAUSE_PAUSED_COLOR),
         "enable_tray_icon": _env_bool("ENABLE_TRAY_ICON", False),
         "enable_assets_restore": _env_bool("ENABLE_ASSETS_RESTORE", True),
-        "restore_assets_count": _env_int("RESTORE_ASSETS_COUNT", 64),
+        "restore_assets_count": _env_int("RESTORE_ASSETS_COUNT", 64, 1, 1000),
         "restore_assets_recursive": _env_bool("RESTORE_ASSETS_RECURSIVE", True),
         "show_restored_generation_time": _env_bool("SHOW_RESTORED_GENERATION_TIME", True),
         "enable_process_management": _env_bool("ALLOW_PROCESS_MANAGEMENT", False),
         "enable_local_file_execution": _env_bool("ENABLE_LOCAL_FILE_EXECUTION", False),
         "enable_remote_access_monitor": _env_bool("ENABLE_REMOTE_ACCESS_MONITOR", True),
         "notify_remote_connections": _env_bool("NOTIFY_REMOTE_CONNECTIONS", True),
-        "clear_prompt_iterator_on_launch": _env_bool("CLEAR_PROMPT_ITERATOR_ON_LAUNCH", False)
+        "clear_prompt_iterator_on_launch": _env_bool("CLEAR_PROMPT_ITERATOR_ON_LAUNCH", False),
     })
 
-def _clean_env_val(v):
-    if v is None:
-        return None
-    return str(v).replace("\n", "").replace("\r", "").strip()
+@routes.post("/saturnnodes/settings/reveal_key")
+async def reveal_api_key(request):
+    if not is_authenticated_local_request(request):
+        return web.json_response({"error": "Forbidden: Local authenticated access only"}, status=403)
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"error": "Invalid JSON body"}, status=400)
+    if not isinstance(data, dict):
+        return web.json_response({"error": "Invalid JSON body"}, status=400)
+    env_key = _REVEALABLE_API_KEYS.get(data.get("key"))
+    if not env_key:
+        return web.json_response({"error": "Invalid key name"}, status=400)
+    raw_key = (get_env_setting(env_key, "") or "").strip()
+    return web.json_response({"value": raw_key})
 
 @routes.post("/saturnnodes/settings")
 async def save_settings(request):
@@ -374,11 +541,19 @@ async def save_settings(request):
         return web.json_response({"error": "Forbidden: Local authenticated access only"}, status=403)
     try:
         data = await request.json()
+        if not isinstance(data, dict):
+            return web.json_response({"status": "error", "message": "Invalid JSON body"}, status=400)
+
         updates = {}
         for json_key, env_key in _SETTINGS_SCHEMA.items():
-            val = _clean_env_val(data.get(json_key))
+            if json_key not in data:
+                continue
+            val = _normalize_setting_value(json_key, data.get(json_key))
             if val is not None:
                 updates[env_key] = val
+
+        if not updates:
+            return web.json_response({"status": "ok"})
 
         with _ENV_WRITE_LOCK:
             lines = []
@@ -389,19 +564,37 @@ async def save_settings(request):
                 except Exception:
                     lines = []
 
+            # Deduplicate any repeated .env keys, preserving last-occurrence-wins
+            # semantics for untouched keys and writing each updated key once.
+            last_key_index = {}
+            parsed_line_keys = []
+            for idx, line in enumerate(lines):
+                stripped = line.strip()
+                if stripped and not stripped.startswith("#") and "=" in stripped:
+                    k = stripped.split("=", 1)[0].strip()
+                    if k:
+                        last_key_index[k] = idx
+                        parsed_line_keys.append(k)
+                        continue
+                parsed_line_keys.append(None)
+
             new_lines = []
             written = set()
-            for line in lines:
-                stripped = line.strip()
-                matched = False
-                for env_key, val in updates.items():
-                    if stripped.startswith(f"{env_key}="):
-                        new_lines.append(f"{env_key}={val}\n")
-                        written.add(env_key)
-                        matched = True
-                        break
-                if not matched:
+            for idx, line in enumerate(lines):
+                k = parsed_line_keys[idx]
+                if k is None:
                     new_lines.append(line)
+                    continue
+                if last_key_index.get(k) != idx:
+                    continue
+                if k in updates:
+                    new_lines.append(f"{k}={updates[k]}\n")
+                    written.add(k)
+                else:
+                    new_lines.append(line if line.endswith("\n") else line + "\n")
+
+            if new_lines and not new_lines[-1].endswith("\n"):
+                new_lines[-1] = new_lines[-1] + "\n"
 
             for env_key, val in updates.items():
                 if env_key not in written:
@@ -416,6 +609,9 @@ async def save_settings(request):
 
         if "ENABLE_TRAY_ICON" in updates:
             tray_manager.set_enabled(parse_env_bool(updates["ENABLE_TRAY_ICON"], default=False))
+
+        if "PAUSE_BUTTON_UNPAUSED_COLOR" in updates or "PAUSE_BUTTON_PAUSED_COLOR" in updates:
+            tray_manager.update_status()
 
         if "PERSIST_PAUSE_STATE" in updates:
             pause_manager.persist_state = parse_env_bool(updates["PERSIST_PAUSE_STATE"], default=False)
@@ -436,7 +632,7 @@ async def save_settings(request):
 
 @routes.get("/saturnnodes/disabled_nodes")
 async def get_disabled_nodes_endpoint(request):
-    if not is_local_request(request):
+    if not (is_local_request(request) and is_same_origin_or_direct(request)):
         return web.json_response({"error": "Forbidden: Local access only"}, status=403)
     return web.json_response({
         "disabled_nodes": sorted(list(load_disabled_nodes())),
@@ -450,12 +646,38 @@ async def save_disabled_nodes_endpoint(request):
         return web.json_response({"error": "Forbidden: Local authenticated access only"}, status=403)
     try:
         data = await request.json()
-        disabled_list = data.get("disabled_nodes", [])
+        if not isinstance(data, dict):
+            return web.json_response({"error": "Invalid format"}, status=400)
+        valid_keys = set(ALL_SATURN_NODE_KEYS)
+
+        # Atomic single-node patch: {"node": "NodeClassName", "enabled": true|false}
+        if "node" in data and "enabled" in data:
+            node_name = str(data.get("node", "")).strip()
+            if node_name not in valid_keys:
+                return web.json_response({"error": "Unknown node"}, status=400)
+            raw_enabled = data.get("enabled")
+            if isinstance(raw_enabled, bool):
+                is_enabled = raw_enabled
+            elif isinstance(raw_enabled, str) and raw_enabled.strip().lower() in {"true", "1", "yes", "on", "false", "0", "no", "off"}:
+                is_enabled = parse_env_bool(raw_enabled, default=True)
+            else:
+                return web.json_response({"error": "Invalid enabled flag"}, status=400)
+            with _DISABLED_NODES_LOCK:
+                current = load_disabled_nodes() & valid_keys
+                if is_enabled:
+                    current.discard(node_name)
+                else:
+                    current.add(node_name)
+                save_disabled_nodes(current)
+                return web.json_response({"status": "ok", "disabled_nodes": sorted(list(current))})
+
+        # Backward-compatible full-list replacement: {"disabled_nodes": [...]}
+        disabled_list = data.get("disabled_nodes")
         if isinstance(disabled_list, list):
-            valid_keys = set(ALL_SATURN_NODE_KEYS)
-            cleaned = {str(k) for k in disabled_list if str(k) in valid_keys}
-            save_disabled_nodes(cleaned)
-            return web.json_response({"status": "ok", "disabled_nodes": sorted(list(cleaned))})
+            with _DISABLED_NODES_LOCK:
+                cleaned = {str(k) for k in disabled_list if str(k) in valid_keys}
+                save_disabled_nodes(cleaned)
+                return web.json_response({"status": "ok", "disabled_nodes": sorted(list(cleaned))})
         return web.json_response({"error": "Invalid format"}, status=400)
     except Exception as e:
         return web.json_response({"error": str(e)}, status=500)
@@ -478,7 +700,7 @@ async def clear_scrapes_endpoint(request):
 
 @routes.get("/saturnnodes/debug/export")
 async def export_debug_profile(request):
-    if not is_local_request(request):
+    if not (is_local_request(request) and is_same_origin_or_direct(request)):
         return web.json_response({"error": "Forbidden: Local access only"}, status=403)
     try:
         import platform
@@ -490,19 +712,9 @@ async def export_debug_profile(request):
         cuda_avail = torch.cuda.is_available() if hasattr(torch, "cuda") else False
         device_name = torch.cuda.get_device_name(0) if cuda_avail else "CPU"
 
-        # Check API key configuration status without revealing sensitive strings
-        civitai_key = os.getenv("CIVITAI_API_KEY", "")
-        tmdb_key = os.getenv("TMDB_API_KEY", "")
-        if os.path.exists(ENV_FILE):
-            try:
-                with open(ENV_FILE, "r", encoding="utf-8") as f:
-                    for line in f:
-                        if line.strip().startswith("CIVITAI_API_KEY=") and not civitai_key:
-                            civitai_key = line.split("=", 1)[1].strip()
-                        elif line.strip().startswith("TMDB_API_KEY=") and not tmdb_key:
-                            tmdb_key = line.split("=", 1)[1].strip()
-            except Exception:
-                pass
+        # Check API key configuration status via get_env_setting (.env first, os.environ fallback)
+        civitai_key = (get_env_setting("CIVITAI_API_KEY", "") or "").strip()
+        tmdb_key = (get_env_setting("TMDB_API_KEY", "") or "").strip()
 
         # Calculate counts of local storage files safely
         def safe_json_count(filename):
@@ -543,27 +755,39 @@ async def export_debug_profile(request):
             "registered_nodes_count": len(NODE_CLASS_MAPPINGS),
             "settings": {
                 "enable_persistent_queue": get_env_setting("ENABLE_PERSISTENT_QUEUE", "true"),
-                "default_pause_state": get_env_setting("DEFAULT_PAUSE_STATE", "Running"),
-                "default_pause_mode": get_env_setting("DEFAULT_PAUSE_MODE", "after_finish"),
+                "default_pause_state": _env_enum("DEFAULT_PAUSE_STATE", _DEFAULT_PAUSE_STATES, "Running"),
+                "default_pause_mode": _env_enum(
+                    "DEFAULT_PAUSE_MODE",
+                    _DEFAULT_PAUSE_MODES,
+                    "after_finish",
+                    aliases={"instantly": "instant"},
+                ),
+                "pause_button_unpaused_color": _env_hex_color("PAUSE_BUTTON_UNPAUSED_COLOR", _DEFAULT_PAUSE_UNPAUSED_COLOR),
+                "pause_button_paused_color": _env_hex_color("PAUSE_BUTTON_PAUSED_COLOR", _DEFAULT_PAUSE_PAUSED_COLOR),
                 "enable_civitai_scraping": get_env_setting("ENABLE_CIVITAI_SCRAPING", "false"),
                 "enable_tmdb_scraping": get_env_setting("ENABLE_TMDB_SCRAPING", "false"),
                 "enable_lora_usage": get_env_setting("ENABLE_LORA_USAGE", "true"),
                 "enable_character_usage": get_env_setting("ENABLE_CHARACTER_USAGE", "true"),
                 "enable_tray_icon": get_env_setting("ENABLE_TRAY_ICON", "false"),
                 "enable_assets_restore": get_env_setting("ENABLE_ASSETS_RESTORE", "true"),
-                "restore_assets_count": get_env_setting("RESTORE_ASSETS_COUNT", "64"),
+                "native_assets_enabled": is_native_assets_db_enabled(),
+                "restore_assets_count": str(_env_int("RESTORE_ASSETS_COUNT", 64, 1, 1000)),
                 "restore_assets_recursive": get_env_setting("RESTORE_ASSETS_RECURSIVE", "true"),
                 "show_restored_generation_time": get_env_setting("SHOW_RESTORED_GENERATION_TIME", "true"),
                 "clear_prompt_iterator_on_launch": get_env_setting("CLEAR_PROMPT_ITERATOR_ON_LAUNCH", "false"),
-                "persistent_queue_restored_state": get_env_setting("PERSISTENT_QUEUE_RESTORED_STATE", "Match Default"),
-                "persistent_queue_max_retries": get_env_setting("PERSISTENT_QUEUE_MAX_RETRIES", "0"),
+                "persistent_queue_restored_state": _env_enum(
+                    "PERSISTENT_QUEUE_RESTORED_STATE",
+                    _PERSISTENT_QUEUE_RESTORED_STATES,
+                    "Match Default",
+                ),
+                "persistent_queue_max_retries": str(_env_int("PERSISTENT_QUEUE_MAX_RETRIES", 0, 0, 10)),
                 "persist_pause_state": get_env_setting("PERSIST_PAUSE_STATE", "false"),
                 "allow_process_management": get_env_setting("ALLOW_PROCESS_MANAGEMENT", "false"),
                 "enable_local_file_execution": get_env_setting("ENABLE_LOCAL_FILE_EXECUTION", "false"),
                 "enable_remote_access_monitor": get_env_setting("ENABLE_REMOTE_ACCESS_MONITOR", "true"),
                 "notify_remote_connections": get_env_setting("NOTIFY_REMOTE_CONNECTIONS", "true"),
-                "civitai_api_key_configured": bool(civitai_key and civitai_key.strip()),
-                "tmdb_api_key_configured": bool(tmdb_key and tmdb_key.strip()),
+                "civitai_api_key_configured": bool(civitai_key),
+                "tmdb_api_key_configured": bool(tmdb_key),
             },
             "local_storage_stats": {
                 "tracked_loras": safe_json_count("lora_usage.json"),

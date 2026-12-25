@@ -608,7 +608,7 @@ function attachBottomSidebarButton() {
     const existingBtn = document.getElementById("saturnnodes-power-bottom-btn");
     if (existingBtn && existingBtn.isConnected) return;
 
-    const bottomGroup = document.querySelector(".sidebar-item-group.mt-auto, .side-bar .mt-auto, [data-testid='bottom-sidebar']");
+    const bottomGroup = document.querySelector(".sidebar-item-group.mt-auto");
     if (!bottomGroup) return;
 
     const btn = document.createElement("button");
@@ -617,7 +617,6 @@ function attachBottomSidebarButton() {
     btn.className = "relative inline-flex items-center justify-center gap-2 touch-manipulation whitespace-nowrap appearance-none font-medium font-inter transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50 [&_svg]:pointer-events-none [&_svg:not([width]):not([height])]:size-4 [&_svg]:shrink-0 bg-transparent text-muted-foreground hover:bg-secondary-background-hover h-8 rounded-lg p-2 text-xs side-bar-button cursor-pointer border-none comfy-power-btn";
     btn.setAttribute("aria-label", "Power");
     btn.setAttribute("data-testid", "power-button");
-    btn.setAttribute("data-pd-tooltip", "true");
     btn.setAttribute("title", "Power (Restart / Shutdown)");
 
     btn.innerHTML = `

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import vm from "node:vm";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { getBoolSetting, getRootGraph, getSettingValue } from "../web/js/graph_utils.js";
 
 // Regression coverage for the queue-path bleed reported in the LoRA loader
 // audit follow-up:
@@ -99,15 +100,20 @@ async function graphToPrompt() {
     };
 }
 
-async function apiQueuePrompt(number, prompt) {
+let tabSafeEnabled = false;
+let origQueuePromptCalls = 0;
+const apiQueuePromptArgs = [];
+async function apiQueuePrompt(number, prompt, options) {
     // Copy the prompt exactly as it will be sent to the server.
     submissions.push(JSON.parse(JSON.stringify(prompt)));
+    apiQueuePromptArgs.push({ number, options });
     await new Promise(resolve => pendingResponses.push(resolve));
     nextPromptId++;
     return { prompt_id: `pid-${nextPromptId}` };
 }
 
 async function comfyQueuePrompt(number, batchCount = 1) {
+    origQueuePromptCalls++;
     this.queueItems.push({ number, batchCount });
     if (this.processingQueue) return false;
     this.processingQueue = true;
@@ -132,7 +138,19 @@ const app = {
     graph: { getNodeById: () => null },
     queueItems: [],
     processingQueue: false,
-    extensionManager: { setting: { get: (id) => id !== "SaturnNodes.🎨 Batch Queue.03_TabSafeBatchSubmission" } },
+    extensionManager: {
+        setting: {
+            get: (id) => {
+                if (id === "SaturnNodes.🎨 Batch Queue.03_TabSafeBatchSubmission") {
+                    return tabSafeEnabled;
+                }
+                if (id === "SaturnNodes.🎨 Batch Queue.01_ShowBatchLines" || id === "SaturnNodes.🎨 Batch Queue.02_SnapshotGuard") {
+                    return true;
+                }
+                return undefined;
+            },
+        },
+    },
     registerExtension(candidate) {
         extension.setup = candidate.setup;
     },
@@ -155,10 +173,9 @@ const context = vm.createContext({
     app,
     api,
     authenticatedFetch: async () => null,
-    getBoolSetting(targetApp, id, fallback = false) {
-        const val = targetApp?.extensionManager?.setting?.get?.(id);
-        return val !== undefined && val !== null ? Boolean(val) : Boolean(fallback);
-    },
+    getBoolSetting,
+    getRootGraph,
+    getSettingValue,
     document,
     localStorage,
     MutationObserver: FakeMutationObserver,
@@ -309,5 +326,41 @@ await solo;
 
 assert.equal(submissions.length, 1);
 assert.equal(promptText(0), "solo");
+
+// --- Scenario 5: Tab-Safe Batch works with ComfyUI 1.61+ { intent } options -
+
+tabSafeEnabled = true;
+submissions.length = 0;
+apiQueuePromptArgs.length = 0;
+origQueuePromptCalls = 0;
+resetCanvas("tab-safe prompt", '["LoRA_T.safetensors"]', 42);
+
+const tabSafeRun = app.queuePrompt(0, 2, { intent: "run", workflowPath: "workflows/demo.json" });
+await flush();
+
+// Simulate user switching tabs / mutating canvas mid-submission
+canvas.text = "other workflow tab";
+canvas.lora = '["LoRA_OTHER.safetensors"]';
+
+await resolveNext(); // item 0
+await resolveNext(); // item 1
+await tabSafeRun;
+await flush();
+
+assert.equal(origQueuePromptCalls, 0, "tab-safe batch with { intent } must submit directly instead of delegating");
+assert.equal(submissions.length, 2, "tab-safe batch must submit all items from the frozen snapshot");
+assert.equal(promptText(0), "tab-safe prompt");
+assert.equal(promptText(1), "tab-safe prompt");
+assert.equal(apiQueuePromptArgs[0]?.options?.workflowPath, "workflows/demo.json", "workflowPath option must be preserved");
+
+// Partial-node queue ({ queueNodeIds: [...] }) must still delegate to native queuePrompt
+submissions.length = 0;
+origQueuePromptCalls = 0;
+const partialRun = app.queuePrompt(0, 2, { intent: "run", queueNodeIds: ["10"] });
+await flush();
+await resolveNext();
+await resolveNext();
+await partialRun;
+assert.equal(origQueuePromptCalls, 1, "partial queueNodeIds must delegate to native queuePrompt");
 
 console.log("batch queue click-time snapshot DOM test passed");

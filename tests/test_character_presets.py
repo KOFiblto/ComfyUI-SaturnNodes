@@ -450,6 +450,46 @@ class TestApplierNode(CharacterPresetTestCase):
         loader.assert_not_called()
         usage.assert_called_once_with("krea2/Chey.safetensors")
 
+    def test_applier_forwards_lora_metadata(self):
+        lora_file = os.path.join(self.temp_dir, "Chey.safetensors")
+        with open(lora_file, "wb") as handle:
+            handle.write(b"stub")
+        meta = {"ss_output_name": "chey"}
+        loader = MagicMock(return_value=("MODEL_META", "CLIP_META"))
+        torch_loader = MagicMock(return_value=({"w": 1}, meta))
+        with patch("folder_paths.get_full_path", return_value=lora_file), \
+             patch.object(cp, "load_torch_file", torch_loader), \
+             patch.object(cp.comfy.sd, "load_lora_for_models", loader), \
+             patch.object(cp, "increment_lora_usage"):
+            m, c = ApplyCharacterLoRAs().apply(
+                "MODEL",
+                "CLIP",
+                loras=[{"name": "krea2/Chey.safetensors", "strength_model": 0.9, "strength_clip": 0.7}],
+            )
+        self.assertEqual((m, c), ("MODEL_META", "CLIP_META"))
+        loader.assert_called_once()
+        self.assertEqual(loader.call_args.kwargs.get("lora_metadata"), meta)
+
+    def test_preview_full_bypasses_thumbnail_generation(self):
+        from PIL import Image
+        save_card("Chey", {"trigger": "Chey"})
+        sidecar = os.path.splitext(card_json_path("Chey"))[0] + ".png"
+        Image.new("RGB", (400, 400), (120, 80, 40)).save(sidecar)
+        cp.invalidate_card_cache()
+
+        with patch.object(cp, "_shared_get_or_create_thumbnail") as mock_thumb:
+            full_path = cp._resolve_card_preview_and_thumb("Chey", full=True)
+            self.assertEqual(os.path.normcase(full_path), os.path.normcase(sidecar))
+            mock_thumb.assert_not_called()
+
+        thumb_file = os.path.join(self.temp_dir, "thumb.webp")
+        with open(thumb_file, "wb") as handle:
+            handle.write(b"webp")
+        with patch.object(cp, "_shared_get_or_create_thumbnail", return_value=thumb_file) as mock_thumb:
+            thumb_path = cp._resolve_card_preview_and_thumb("Chey", full=False)
+            self.assertEqual(thumb_path, thumb_file)
+            mock_thumb.assert_called_once()
+
 
 class TestReadAuthorization(CharacterPresetTestCase):
     """Read-only card routes are loaded by plain fetch/<img>, which cannot send

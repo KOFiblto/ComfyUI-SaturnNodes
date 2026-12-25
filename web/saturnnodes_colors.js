@@ -32,7 +32,19 @@ export const SATURN_NODE_TYPES = new Set([
 
 let _lastColorsEnabled = null;
 
+const HEX6_COLOR_RE = /^#?([0-9a-fA-F]{6})$/;
+
+export function normalizeHexColor(value, fallback) {
+    if (typeof value !== "string") return fallback;
+    const match = value.trim().match(HEX6_COLOR_RE);
+    return match ? `#${match[1].toLowerCase()}` : fallback;
+}
+
 function readSettingValue(settingId) {
+    if (app.extensionManager?.setting?.get) {
+        const val = app.extensionManager.setting.get(settingId);
+        if (val !== undefined && val !== null) return val;
+    }
     if (app.ui?.settings?.getSettingValue) {
         const val = app.ui.settings.getSettingValue(settingId);
         if (val !== undefined && val !== null) return val;
@@ -40,14 +52,6 @@ function readSettingValue(settingId) {
     if (app.ui?.settings?.get) {
         const val = app.ui.settings.get(settingId);
         if (val !== undefined && val !== null) return val;
-    }
-    if (typeof localStorage !== "undefined") {
-        for (const prefix of ["Comfy.Settings.", ""]) {
-            const raw = localStorage.getItem(`${prefix}${settingId}`);
-            if (raw !== null && raw !== undefined) {
-                try { return JSON.parse(raw); } catch (_) { return raw; }
-            }
-        }
     }
     return null;
 }
@@ -57,9 +61,9 @@ export function getSaturnTheme() {
     let bgColor = DEFAULT_BG_COLOR;
     try {
         const hc = readSettingValue("SaturnNodes.🖼️ Visual Loaders.00_CustomNodeHeaderColor");
-        if (hc) headerColor = hc;
+        headerColor = normalizeHexColor(hc, DEFAULT_HEADER_COLOR);
         const bg = readSettingValue("SaturnNodes.🖼️ Visual Loaders.00_CustomNodeBgColor");
-        if (bg) bgColor = bg;
+        bgColor = normalizeHexColor(bg, DEFAULT_BG_COLOR);
     } catch (_) {}
     return { color: headerColor, bgcolor: bgColor };
 }

@@ -63,10 +63,10 @@ app.registerExtension({
             let badgeSpan = node._promptBadgeSpan;
             if (!countWidget) {
                 const badgeEl = document.createElement("div");
-                badgeEl.className = "not-disabled:bg-component-node-widget-background not-disabled:text-component-node-foreground [[readonly]]:bg-component-node-widget-background-disabled border-none rounded-md flex w-full items-center justify-center gap-2 px-2 h-6 col-span-2";
+                badgeEl.className = "border-none rounded-md flex w-full items-center justify-center gap-2 px-2 h-6 col-span-2";
                 badgeEl.setAttribute("data-widget-name", "prompt_count_preview");
                 badgeEl.setAttribute("node-type", "PromptCounter");
-                badgeEl.style.cssText = "display: flex; align-items: center; justify-content: center; gap: 6px; padding: 0 8px; height: 24px !important; min-height: 24px !important; max-height: 24px !important; flex-grow: 0 !important; flex-shrink: 0 !important; align-self: center !important; overflow: hidden !important; border-radius: 6px; background: var(--component-node-widget-background, rgba(255, 255, 255, 0.06)); color: var(--component-node-foreground, #e4e4e7); font-size: 12px; font-weight: 500; width: 100%; box-sizing: border-box; user-select: none;";
+                badgeEl.style.cssText = "display: flex; align-items: center; justify-content: center; gap: 6px; padding: 0 8px; height: 24px !important; min-height: 24px !important; max-height: 24px !important; flex-grow: 0 !important; flex-shrink: 0 !important; align-self: center !important; overflow: hidden !important; border-radius: 6px; background: var(--secondary, rgba(255, 255, 255, 0.06)); color: var(--foreground, #e4e4e7); font-size: 12px; font-weight: 500; width: 100%; box-sizing: border-box; user-select: none;";
 
                 badgeSpan = document.createElement("span");
                 badgeSpan.className = "text-xs";

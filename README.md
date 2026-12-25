@@ -431,21 +431,30 @@ Applies the LoRA stack produced by **Character Preset Picker** to a `MODEL`/`CLI
 Configure options directly under ComfyUI Settings (⚙ gear icon):
 
 <details>
+<summary><b>🎨 UI Tweaks</b></summary>
+
+- **`Full-Width Workflow Tabs`** (`boolean`, *Default: true*): Removes the `150px` filename cap on top workflow tabs so full workflow filenames remain readable whenever space permits.
+- **`Muted Pastel Workflow Tab Colors`** (`boolean`, *Default: true*): Gives each open workflow tab a distinct, theme-aware muted pastel tint so tabs stay visually separated in both Dark and Light themes.
+- **`Enable Custom SaturnNodes Colors`** (`boolean`, *Default: false*): Applies custom theme colors to SaturnNodes on the canvas. When disabled (default), nodes use standard ComfyUI colors.
+- **`Custom Node Title Color`** (`color`, *Default: `#6a3f20`*): Native ComfyUI color picker for SaturnNodes node headers when custom colors are enabled.
+- **`Custom Node Body Color`** (`color`, *Default: `#472a15`*): Native ComfyUI color picker for SaturnNodes node bodies when custom colors are enabled.
+- **`Visible Queue Items (Height)`** (`slider`, *Default: automatic per-monitor*, 1px steps, 0–1200): Limits the visible height of the queue overlay panel in pixels (`0` = native). The overlay's bottom edge can also be dragged directly on screen; sizes are remembered per monitor.
+- **`Enable Assets Size Slider (Experimental)`** (`boolean`, *Default: false*): Adds a per-screen thumbnail size multiplier slider in the Assets sidebar. Disabled by default because overriding grid columns conflicts with ComfyUI's `VirtualGrid` scroll math on long asset lists.
+- **`Adaptive Assets Row Aspect Ratio (Experimental)`** (`boolean`, *Default: false*): Adapts each row in the Assets sidebar to match its images' aspect ratio instead of `1:1` squares. Disabled by default because variable row heights conflict with ComfyUI's uniform-height `VirtualGrid` scroll math (can cause scroll jumps or gaps on long lists).
+</details>
+
+<details>
 <summary><b>🖼️ Visual Loaders (Civitai & TMDB Duo)</b></summary>
 
-- **`Enable Custom SaturnNodes Colors`** (`boolean`, *Default: false*): Applies custom amber colors to SaturnNodes on the canvas. When disabled (default), nodes use default ComfyUI colors.
-- **`Custom Node Title Color`** (`color`, *Default: `#6a3f20`*): Header / title bar color picker for SaturnNodes when custom colors are enabled.
-- **`Custom Node Body Color`** (`color`, *Default: `#472a15`*): Body background color picker for SaturnNodes when custom colors are enabled.
-- **`Civitai API Key`** (`text`): Optional key for Civitai SHA256 model preview search (`Authorization: Bearer <key>`).
+- **`Civitai API Key`** (`secret`): Optional key for Civitai SHA256 model preview search (`Authorization: Bearer <key>`). Stored locally in `.env`, masked by default, and revealed on demand via CSRF-authenticated request.
 - **`Enable Civitai Auto-Scraping`** (`boolean`, *Default: false*): Automatically download model preview images from Civitai via SHA256 file hashes. (Note: Local SHA256 hash searching always works).
-- **`TMDB Access Token`** (`text`): Optional key or v4 Read Access Token (`eyJ...`) for actor / media preview search.
+- **`TMDB Access Token`** (`secret`): Optional key or v4 Read Access Token (`eyJ...`) for actor / media preview search. Stored locally in `.env`, masked by default, and revealed on demand.
 - **`Enable TMDB Auto-Scraping`** (`boolean`, *Default: false*): Automatically download media preview images from TMDB.
 - **`Enable LoRA Usage Tracking`** (`boolean`, *Default: true*): Toggle LoRA usage counting and visual rank badges (🔥, Gold, Silver, Bronze) in the picker.
 - **`Enable Character Preset Usage Tracking`** (`boolean`, *Default: true*): Track and display Character Preset Picker usage counts, tile badges and the `Usage` sort options. Existing history is preserved when disabled.
-- **`Enable Character Preset Rank Borders`** (`boolean`, *Default: true*): Add gold/silver/bronze borders for the 3 most-used Character Preset Picker cards and an animated RGB border at 1,000+ uses. These rings are 150% of the normal tile border thickness and sit alongside the normal usage badges. Disable to remove the rings; the usage badges always stay visible.
+- **`Enable Character Preset Rank Borders`** (`boolean`, *Default: true*): Add gold/silver/bronze borders for the 3 most-used Character Preset Picker cards and an animated RGB border at 1,000+ uses. These rings are 150% of the normal tile border thickness and sit alongside the always-visible usage badges.
+- **`Disable Thumbnail Downscaling (Serve Raw)`** (`boolean`, *Default: false*): Serves full-resolution original preview images instead of generating downscaled WebP thumbnails in both Visual LoRA Loader and Character Preset Picker (downscaled WebP thumbnails render faster and are recommended).
 - **`Reset Failed Scrapes Cache`** (*Button: `🗑️ Clear Scrapes Cache`*): Clears failed scrape history so Civitai/TMDB can retry downloading missing preview images.
-- **`Disable Thumbnail Downscaling (Serve Raw)`** (`boolean`, *Default: false*): Serves full-resolution original preview images instead of generating downscaled WebP thumbnails (downscaled WebP thumbnails render faster in the picker and are recommended).
-- **`Image Loader Metadata Scan Limit`** (`number`, *Default: 128*, 0–2000): Number of newest images in a folder scanned for embedded prompts by the Visual Image Loader (`0` disables extraction).
 </details>
 
 <details>
@@ -461,7 +470,7 @@ Configure options directly under ComfyUI Settings (⚙ gear icon):
 <summary><b>🔄 Prompt Iterator</b></summary>
 
 - **`Clear State on Launch`** (`boolean`, *Default: false*): Privacy toggle to empty `prompt_iterator_state.json` on ComfyUI startup.
-- **`Reset All Queues`** (*Button: `🔄 Reset All Queues`*): Immediately empties all active prompt queues and resets iterator state.
+- **`Reset Active Queues State`** (*Button: `🔄 Reset Active Queues State`*): Prompts for confirmation before clearing all active prompt queues and resetting iterator state.
 </details>
 
 <details>
@@ -469,21 +478,18 @@ Configure options directly under ComfyUI Settings (⚙ gear icon):
 
 - **`Show "Copy Prompt" Button on Images`** (`boolean`, *Default: true*): Shows the 📋 "Copy Prompt" overlay action button when hovering over generated images in the Assets / History pane and preview nodes.
 - **`Show Right-Click "Copy Prompt" Menu Action`** (`boolean`, *Default: true*): Adds "📋 Copy Prompt" to node right-click context menus.
-- **`Show "Inspect Asset" (Zoom) Button on Images`** (`boolean`, *Default: false*): Restores the 🔍 "Inspect asset" (zoom in) button directly onto image cards in the Assets pane next to Download and Copy Prompt (restoring one-click access moved behind the 3-dots menu in newer ComfyUI versions).
 </details>
 
 <details>
 <summary><b>⏸️ Pause Controls</b></summary>
 
 - **`Default State on Launch`** (`combo`, *Default: `Running`*): Sets whether the queue starts `Paused` or `Running` on boot.
-- **`Default Pause Action`** (`combo`, *Default: `Finish Active Prompt`*): Sets default pause behavior (`Finish Active Prompt` vs `Instant Resume Node`).
+- **`Default Pause Action`** (`combo`, *Default: `Finish Active Prompt`*): Sets default pause behavior (`Pause (Finish)` / `Finish Active Prompt` vs `Pause (Instant)` / `Instant Resume Node`).
 - **`Persist Pause State Across Restarts`** (`boolean`, *Default: false*): Restores the last manual Pause/Continue state and pause mode on the next start, overriding the launch defaults.
 - **`Enable Top Toolbar Button`** (`boolean`, *Default: true*): Toggle top action bar Pause & Continue button group ON/OFF.
-- **`Toolbar Button Unpaused Color`** (`text`, *Default: `#16a34a`*): Hex color for the toolbar unpaused/running state.
-- **`Toolbar Button Paused Color`** (`text`, *Default: `#ea580c`*): Hex color for the toolbar paused state.
+- **`Toolbar Button Unpaused Color`** (`color`, *Default: `#16a34a`*): Native color picker for the unpaused/running toolbar button and System Tray icon.
+- **`Toolbar Button Paused Color`** (`color`, *Default: `#ea580c`*): Native color picker for the paused toolbar button and System Tray icon.
 - **`Enable System Tray Icon`** (`boolean`, *Default: false*): Displays an OS system tray icon with real-time queue status colors and outside-browser controls.
-- **`Allow Process Management (Restart / Shutdown)`** (`boolean`, *Default: false*): Opt-in authorization allowing server restart and shutdown actions from the SaturnNodes power controls. Disabled by default for maximum security.
-- **`Visible Queue Items (Height)`** (`slider`, *Default: automatic per-monitor*, 1px steps, 0–1200): Limits the visible height of the queue overlay panel in pixels (`0` = native). The overlay's bottom edge can also be dragged directly on screen; sizes are remembered per monitor.
 </details>
 
 <details>
@@ -495,23 +501,23 @@ Configure options directly under ComfyUI Settings (⚙ gear icon):
 </details>
 
 <details>
-<summary><b>🖼️ Assets & History Restore</b></summary>
+<summary><b>🗂️ Assets Restore</b></summary>
 
-- **`Restore Assets on Launch`** (`boolean`, *Default: true*): Automatically restores your latest generated images into the Assets / History pane on startup.
-- **`Restored Assets Count`** (`number`, *Default: 64*): The number of newest images from the output folder to populate into the Assets pane.
+- **`Restore Assets on Launch`** (`boolean`, *Default: true*): Automatically restores your latest generated images into `PromptQueue.history` on startup. Automatically skips startup scanning when ComfyUI's native SQLite Assets DB (`--enable-assets` / Windows portable build) is active.
+- **`Restored Assets Count`** (`number`, *Default: 64*, 1–1000): The number of newest images from the output folder to populate into the Assets pane when history restore runs.
 - **`Scan Output Subfolders Recursively`** (`boolean`, *Default: true*): Include images from nested output subfolders, not just the top-level output folder.
 - **`Show Generation Time on Restored Assets`** (`boolean`, *Default: true*): Uses SaturnNodes' recorded generation timings (from `generation_times.json`) for real execution times on restored history entries. Images generated before this version have no recorded time: their file mtime is still used for chronology, but no duration is shown.
 - **`Restore Now`** (*Button: `🖼️ Restore Now`*): Immediately rescan the output folder and add the newest assets without restarting ComfyUI.
 </details>
 
 <details>
-<summary><b>🩺 Diagnostics & Debug</b></summary>
+<summary><b>🩺 Diagnostics</b></summary>
 
 - **`Export Debug Profile`** (*Button: `📥 Export Debug Profile`*): Exports non-sensitive system environment details (OS, Python, PyTorch, SaturnNodes settings, local cache counts) to a JSON file to share when reporting bugs or requesting assistance. Sensitive API keys and tokens are never exported.
 </details>
 
 <details>
-<summary><b>🎨 Batch Queue Visuals</b></summary>
+<summary><b>🧬 Batch Queue</b></summary>
 
 - **`Show Batch Queue 1D Lines`** (`boolean`, *Default: true*): Renders a 1D git-graph style colored line on the left side of queued items in the queue list.
   - **36 Cycling Colors:** Every queued batch is assigned a vibrant, high-contrast color from a 36-color sequence.
@@ -523,27 +529,20 @@ Configure options directly under ComfyUI Settings (⚙ gear icon):
 </details>
 
 <details>
-<summary><b>🎨 UI Tweaks</b></summary>
-
-- **`Full-Width Workflow Tabs`** (`boolean`, *Default: true*): Expands top workflow tabs so the full workflow filename is visible whenever space permits, and shrinks/truncates them smoothly only when too many tabs are open.
-- **`Muted Pastel Workflow Tab Colors`** (`boolean`, *Default: true*): Gives each open workflow tab a distinct muted pastel color so tabs are visually separated without harsh saturation.
-- **`Adaptive Assets Row Aspect Ratio`** (`boolean`, *Default: true*): Adapts each row in the Assets sidebar to the aspect ratio of its images instead of forcing `1:1` letterboxed squares.
-</details>
-
-<details>
-<summary><b>🛡️ Security & Script Execution</b></summary>
+<summary><b>🛡️ Security</b></summary>
 
 - **`Allow Local File Execution`** (`boolean`, *Default: false*): Master toggle controlling whether the *Run Local File* node is permitted to execute local scripts or executables. Disabled by default for operator safety.
 - **Strict Confinement**: Execution is strictly limited to the `ComfyUI/scripts/` directory. Absolute paths and directory traversal (`..`) are permanently blocked.
+- **`Allow Process Management (Restart / Shutdown)`** (`boolean`, *Default: false*): Opt-in authorization allowing server restart and shutdown actions from the SaturnNodes power controls. Disabled by default for maximum security.
 - **`Log Remote (Non-Localhost) Connections`** (`boolean`, *Default: true*): Observes incoming HTTP and WebSocket requests and logs any non-localhost IP to `ComfyUI/user/default/SaturnNodes/remote_connections.jsonl` with async reverse-DNS hostname lookup (observation only; does not block).
 - **`Notify on Remote Connections`** (`boolean`, *Default: true*): Shows a warning toast in local ComfyUI browser tabs and an OS system tray notification (when the tray icon is running) whenever a non-localhost IP connects, rate-limited per IP (60s cooldown).
-- **`Remote Connections Log`** (*Button: `View Remote Connections Log`*): Opens a local-only viewer showing unique remote IPs, hostnames, client/browser summaries, hit counts, and recent activity.
+- **`Remote Connections Log`** (*Button: `📜 View Remote Connections Log`*): Opens a local-only viewer showing unique remote IPs, hostnames, client/browser summaries, hit counts, and recent activity.
 </details>
 
 <details>
 <summary><b>🧩 Node Management</b></summary>
 
-- One enable/disable toggle per SaturnNodes node (e.g. `Loaders / LoRA Loader (Folder)`, `Utils / Prompt Counter`): hides individual nodes from the node search menu. Disabled nodes remain registered, so existing workflows keep loading unchanged — they are only hidden from the Add Node menu (requires a server restart to take effect).
+- One enable/disable toggle per SaturnNodes node (e.g. `Loaders / LoRA Loader (Folder)`, `Utils / Prompt Counter`): unregisters disabled nodes from `NODE_CLASS_MAPPINGS` on the next server restart so they do not appear in ComfyUI. Existing workflows that contain a disabled node will warn on load and cannot execute that node until it is re-enabled and ComfyUI is restarted.
 </details>
 
 ---

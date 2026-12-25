@@ -4,7 +4,7 @@ import vm from "node:vm";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { FakeElement, createDocument, sleep, stripImports } from "./fake_dom.mjs";
-import { findGraphNode, isNodeClass } from "../web/js/graph_utils.js";
+import { apiUrl, findGraphNode, getBoolSetting, getRootGraph, isNodeClass } from "../web/js/graph_utils.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "..");
@@ -116,7 +116,10 @@ const context = vm.createContext({
     document,
     app,
     api,
+    apiUrl,
     findGraphNode,
+    getBoolSetting,
+    getRootGraph,
     isNodeClass,
     authenticatedFetch: async (url, options = {}) => {
         const body = options.body ? JSON.parse(options.body) : null;

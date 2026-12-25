@@ -46,8 +46,9 @@ Every time you queue a prompt, SaturnNodes saves the entire queue state to your 
 The queue file is versioned. Older queue files are upgraded automatically, and if you downgrade to an older SaturnNodes version, a queue file written by a newer version is left read-only instead of being overwritten.
 
 ### Automatic Assets Pane & History Restore
-In standard ComfyUI, restarting your server wipes the in-memory execution history, leaving your sidebar Assets Pane / History tab completely blank on launch.
-- SaturnNodes automatically scans your `output` folder (read-only) on server startup and pre-populates the history with your latest **64 images** (or custom count).
+In ComfyUI installs without the native SQLite Assets DB enabled (e.g. standard git installs without `--enable-assets`), restarting your server wipes the in-memory execution history, leaving your sidebar Assets Pane / History tab blank on launch.
+- When ComfyUI's native SQLite Assets DB (`--enable-assets` / Windows standalone build) is active, SaturnNodes automatically skips startup scanning and lets ComfyUI's native lazy-loaded Assets system handle it cleanly.
+- Otherwise, SaturnNodes scans your `output` folder (read-only) on server startup and pre-populates `PromptQueue.history` with your latest **64 images** (or custom count, 1–1000).
 - Scans run without blocking ComfyUI's queue mutex, include nested output subfolders by default, and understand PNG, JPEG, WebP, ComfyUI graphs, and A1111/Forge `parameters` metadata.
 - All images are loaded in strict chronological order with embedded workflow and prompt graphs intact.
 - Features like **Copy Prompt** and **Copy Workflow** immediately work with restored images as if they were generated in your current session!
@@ -55,11 +56,9 @@ In standard ComfyUI, restarting your server wipes the in-memory execution histor
 - Use **`Restore Now`** in Settings to rescan immediately, or adjust **`Restored Assets Count`**, **`Scan Output Subfolders Recursively`**, and **`Show Generation Time on Restored Assets`** (search for `SaturnNodes`).
 
 ### Image Overlay Actions & Prompt Bookmarks
-Hovering over any image in the ComfyUI Assets / History pane or preview nodes provides powerful quick actions directly on the card:
-- **📋 Copy Prompt**: Instantly copies the positive prompt text/graph to your clipboard.
+Hovering over any image in the ComfyUI Assets / History pane or preview nodes provides quick actions directly on the card:
+- **📋 Copy Prompt**: Instantly copies the positive prompt text/graph to your clipboard (also available in right-click context menus).
 - **🔖 Save to Prompt Bookmarks**: One-click saves prompt text straight into your Prompt Bookmarks list with robust SVG bookmark iconography.
-- **🔍 Inspect Asset (Zoom)**: When enabled via the **Show "Inspect Asset" (Zoom) Button on Images** setting, restores the direct full-size zoom inspect button right on the card hover pill bar alongside Download and Copy Prompt (bringing back quick one-click access that newer ComfyUI frontend versions moved into the 3-dots submenu).
-- **Dynamic Button Pill Styling**: The action button bar dynamically calculates borders and corner rounding (`rounded-l-lg`, `rounded-r-lg`) depending on which actions are enabled in settings, maintaining a seamless native appearance.
 
 ---
 
@@ -138,9 +137,9 @@ Click the standard ComfyUI Settings gear ⚙️ and search for `SaturnNodes` to 
 - Toggle LoRA and Character Preset usage tracking (counts, badges and `Usage` sorting); disabling either keeps the existing history.
 - Toggle **Enable Character Preset Rank Borders** to add gold/silver/bronze + 1,000-use RGB rings on top of the always-visible (and usage-sized) corner badges.
 - Choose the **Dock Mode when Idle** for the floating Live Latent dock: `Auto-Hide`, `Keep Dock Visible`, or `View Image` (shows the decoded final output until the next run's first latent).
-- Change the colors of the Pause Queue buttons via built-in color pickers.
+- Change the colors of the Pause Queue buttons (and System Tray icon) via ComfyUI's native color pickers.
 - Adjust the default boot behavior for the Persistent Queue (e.g., forcing ComfyUI to always boot in a Paused state), retry limits for failed queue restores, and whether the last manual pause state survives a restart.
-- Restore nested output folders into the Assets history, show recorded generation times on restored assets, and trigger **Restore Now** without restarting.
-- Enable the floating Live Latent dock, drag-resize the queue overlay, and hide entire nodes from the Add Node menu under **Node Management**.
+- Restore nested output folders into legacy `PromptQueue.history` (automatically skipped when ComfyUI's native SQLite Assets DB is active), show recorded generation times on restored assets, and trigger **Restore Now** without restarting.
+- Enable the floating Live Latent dock, drag-resize the queue overlay, and disable/unregister individual SaturnNodes on next restart under **Node Management**.
 
 > **Cross-Platform Note**: All of the visual nodes, pause features, and OS notifications are fully compatible with Windows, macOS, and Linux, and seamlessly adapt to both the modern ComfyUI V2 interface and the classic LiteGraph UI!

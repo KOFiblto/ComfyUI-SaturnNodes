@@ -9,12 +9,11 @@ import threading
 from PIL import Image
 
 import folder_paths
-from .utils import get_env_setting
+from .utils import get_env_setting, parse_env_bool
 from .generation_times import get_generation_time, get_generation_time_debug
 
 def is_assets_restore_enabled():
-    val = get_env_setting("ENABLE_ASSETS_RESTORE", "true").lower()
-    return val in ["true", "1", "yes"]
+    return parse_env_bool(get_env_setting("ENABLE_ASSETS_RESTORE", "true"), default=True)
 
 def get_assets_restore_count():
     try:
@@ -24,12 +23,20 @@ def get_assets_restore_count():
         return 64
 
 def is_recursive_assets_scan_enabled():
-    val = get_env_setting("RESTORE_ASSETS_RECURSIVE", "true").lower()
-    return val in ["true", "1", "yes"]
+    return parse_env_bool(get_env_setting("RESTORE_ASSETS_RECURSIVE", "true"), default=True)
 
 def is_restored_generation_time_enabled():
-    val = get_env_setting("SHOW_RESTORED_GENERATION_TIME", "true").lower()
-    return val in ["true", "1", "yes"]
+    return parse_env_bool(get_env_setting("SHOW_RESTORED_GENERATION_TIME", "true"), default=True)
+
+def is_native_assets_db_enabled():
+    try:
+        import comfy.cli_args as cli_args
+        args = getattr(cli_args, "args", None)
+        if args is None:
+            return False
+        return not bool(getattr(args, "disable_assets", True))
+    except Exception:
+        return False
 
 def _strip_exif_text(text):
     """Strip NUL padding, a UTF BOM and surrounding whitespace from EXIF text."""
@@ -92,6 +99,7 @@ def parse_a1111_positive_prompt(parameters):
 class AssetsRestoreManager:
     def __init__(self):
         self._restored_on_launch = False
+        self._logged_native_assets_skip = False
         self._restore_lock = threading.RLock()
         self.last_debug_report = {}
         self.restored_count = 0
@@ -237,58 +245,6 @@ class AssetsRestoreManager:
         top_images.sort(key=sort_key)
         return top_images
 
-    def _ingest_assets(self, prepared):
-        """Register restored output files in ComfyUI's asset DB without duplicates or 'uploaded' tags."""
-        if not prepared:
-            return 0
-        try:
-            import importlib
-            import mimetypes
-            db_mod = importlib.import_module("app.database.db")
-            records_mod = importlib.import_module("app.assets.database.queries.records")
-            create_session = getattr(db_mod, "create_session", None)
-            get_record_by_path_or_none = getattr(records_mod, "get_record_by_path_or_none", None)
-            create_content_reporting_insert = getattr(records_mod, "create_content_reporting_insert", None)
-            create_record = getattr(records_mod, "create_record", None)
-            if not (create_session and get_record_by_path_or_none and create_content_reporting_insert and create_record):
-                return 0
-        except Exception:
-            return 0
-
-        registered_count = 0
-        try:
-            with create_session() as session:
-                for entry in prepared:
-                    try:
-                        abs_path = os.path.abspath(entry["filepath"])
-                        if get_record_by_path_or_none(session, abs_path) is not None:
-                            continue
-                        st = os.stat(abs_path)
-                        content, _ = create_content_reporting_insert(
-                            session,
-                            abs_path,
-                            hash=None,
-                            size_bytes=st.st_size,
-                            mtime_ns=st.st_mtime_ns,
-                        )
-                        mime_type = mimetypes.guess_type(abs_path, strict=False)[0]
-                        create_record(
-                            session,
-                            content.id,
-                            entry["filename"],
-                            mime_type=mime_type,
-                            job_id=entry["prompt_id"],
-                            tags=["output"],
-                        )
-                        registered_count += 1
-                    except Exception:
-                        continue
-                if registered_count > 0:
-                    session.commit()
-        except Exception:
-            return 0
-        return registered_count
-
     def restore_on_launch(self, server, limit=None, force=False):
         """Populate PromptQueue.history with the newest generated images.
 
@@ -322,6 +278,24 @@ class AssetsRestoreManager:
                 "restored_count": 0,
                 "elapsed_ms": int((time.time() - started_at) * 1000),
             }
+            return 0
+
+        if not force and is_native_assets_db_enabled():
+            self._restored_on_launch = True
+            self.restored_count = 0
+            self.last_debug_report = {
+                "timestamp": datetime.datetime.now().isoformat(),
+                "status": "skipped",
+                "skipped_reason": "native_assets_enabled",
+                "enabled": enabled,
+                "native_assets_enabled": True,
+                "configured_limit": limit,
+                "restored_count": 0,
+                "elapsed_ms": int((time.time() - started_at) * 1000),
+            }
+            if not self._logged_native_assets_skip:
+                self._logged_native_assets_skip = True
+                print("[SaturnNodes Assets] Native ComfyUI Assets DB is enabled; skipping legacy history restore.")
             return 0
 
         recursive = is_recursive_assets_scan_enabled()
@@ -456,13 +430,6 @@ class AssetsRestoreManager:
                     history[entry["prompt_id"]] = entry["history_entry"]
                     restored_count += 1
 
-        # Asset DB ingestion is best-effort: a broken/absent app.assets must
-        # never prevent the restored history from being usable.
-        try:
-            registered_count = self._ingest_assets(prepared)
-        except Exception as e:
-            print(f"[SaturnNodes] Asset DB ingestion failed after restore: {e}")
-            registered_count = 0
         self._restored_on_launch = True
         self.restored_count = restored_count
 
@@ -479,7 +446,6 @@ class AssetsRestoreManager:
             "metadata_found": metadata_found,
             "generation_time_matches": generation_time_matches,
             "generation_time_records": get_generation_time_debug().get("recorded_files", 0),
-            "asset_db_registered": registered_count,
             "elapsed_ms": int((time.time() - started_at) * 1000),
         }
 
