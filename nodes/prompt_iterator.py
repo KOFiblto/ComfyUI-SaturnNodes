@@ -10,7 +10,6 @@ import subprocess
 import threading
 from aiohttp import web
 from server import PromptServer
-import folder_paths
 from .utils import get_saturnnodes_user_dir, is_authenticated_local_request, get_env_setting
 
 CURRENT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

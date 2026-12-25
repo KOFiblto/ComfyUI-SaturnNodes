@@ -5,9 +5,31 @@ import { authenticatedFetch } from "./js/auth_helper.js";
 app.registerExtension({
     name: "ComfyUI.SaturnNodes.PersistentQueue",
     async setup() {
+        let rgthreeModule = null;
+        let rgthreeUnavailable = false;
+        const loadRgthree = async () => {
+            if (rgthreeModule) return rgthreeModule;
+            if (rgthreeUnavailable) return null;
+            for (const url of [
+                "/rgthree/common/prompt_service.js",
+                "/extensions/rgthree-comfy/common/prompt_service.js",
+            ]) {
+                try {
+                    const mod = await import(url);
+                    if (mod && mod.SERVICE) {
+                        rgthreeModule = mod;
+                        return rgthreeModule;
+                    }
+                } catch (_) {}
+            }
+            rgthreeUnavailable = true;
+            return null;
+        };
+
         const patchRgthree = async () => {
+            if (rgthreeUnavailable) return;
             try {
-                const rgthree = await import("/extensions/rgthree-comfy/common/prompt_service.js");
+                const rgthree = await loadRgthree();
                 if (rgthree && rgthree.SERVICE) {
                     const queue = await api.getQueue();
                     const running = queue.queue_running || queue.Running || [];
@@ -40,7 +62,8 @@ app.registerExtension({
                     }
                 }
             } catch (e) {
-                // rgthree-comfy not installed or path changed, ignore
+                // rgthree-comfy not installed or path changed, stop retrying to avoid 404 spam
+                rgthreeUnavailable = true;
             }
         };
 

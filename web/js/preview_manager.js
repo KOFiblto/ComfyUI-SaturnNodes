@@ -10,6 +10,8 @@ class PreviewManagerClass {
         this.app = null;
         this.initialized = false;
         this.pollTimer = null;
+        this.isExecuting = false;
+        this.seenDomPreviewSrcs = new Set();
     }
 
     init(appInstance, apiInstance) {
@@ -35,18 +37,42 @@ class PreviewManagerClass {
     setupListener() {
         if (!this.api) return;
 
+        this.api.addEventListener("execution_start", () => {
+            this.isExecuting = true;
+        });
+
         this.api.addEventListener("executing", ({ detail }) => {
             currentExecutingNodeId = detail;
-            this.checkDomPreviewImages();
+            this.isExecuting = detail !== null && detail !== undefined;
+            if (this.isExecuting) {
+                this.checkDomPreviewImages();
+            }
         });
 
         this.api.addEventListener("progress", () => {
+            this.isExecuting = true;
             this.checkDomPreviewImages();
+        });
+
+        this.api.addEventListener("execution_interrupted", () => {
+            this.isExecuting = false;
+        });
+
+        this.api.addEventListener("execution_error", () => {
+            this.isExecuting = false;
+        });
+
+        this.api.addEventListener("status", (e) => {
+            const remaining = e?.detail?.exec_info?.queue_remaining;
+            if (remaining === 0) {
+                this.isExecuting = false;
+            }
         });
 
         this.api.addEventListener("b_preview_with_metadata", (event) => {
             const { blob, nodeId, displayNodeId } = event.detail;
             if (!(blob instanceof Blob)) return;
+            this.isExecuting = true;
             this.processBlob(blob, displayNodeId || nodeId);
         });
 
@@ -55,6 +81,7 @@ class PreviewManagerClass {
             const blob = event.detail;
             if (!(blob instanceof Blob)) return;
 
+            this.isExecuting = true;
             const samplerId = currentExecutingNodeId !== null ? currentExecutingNodeId : (this.app?.runningNodeId || null);
             this.processBlob(blob, samplerId);
         });
@@ -66,18 +93,29 @@ class PreviewManagerClass {
         const images = document.querySelectorAll('img[alt*="Live sampling preview"]');
         images.forEach(imgEl => {
             const src = imgEl.src;
-            if (src && src.startsWith("blob:") && imgEl.dataset.lastSaturnNodesSrc !== src) {
-                imgEl.dataset.lastSaturnNodesSrc = src;
-                
-                const nodeEl = imgEl.closest('[data-node-id], [data-widgets-grid-node-id], .lg-node');
-                const nodeId = nodeEl ? (nodeEl.dataset.nodeId || nodeEl.dataset.widgetsGridNodeId || nodeEl.getAttribute('data-node-id')) : null;
+            if (!src || !src.startsWith("blob:")) return;
 
-                const img = new Image();
-                img.onload = () => {
-                    this.updatePreview(img, nodeId || currentExecutingNodeId);
-                };
-                img.src = src;
+            // Always mark already-mounted blob URLs as seen. When switching
+            // workflows while idle, Vue remounts that workflow's old preview
+            // <img> with a fresh DOM node — ignoring it while not executing
+            // prevents the dock from jumping back to another workflow's last latent.
+            const alreadySeen = imgEl.dataset.lastSaturnNodesSrc === src || this.seenDomPreviewSrcs.has(src);
+            imgEl.dataset.lastSaturnNodesSrc = src;
+            this.seenDomPreviewSrcs.add(src);
+            if (this.seenDomPreviewSrcs.size > 200) {
+                const first = this.seenDomPreviewSrcs.values().next().value;
+                if (first) this.seenDomPreviewSrcs.delete(first);
             }
+            if (alreadySeen || !this.isExecuting) return;
+
+            const nodeEl = imgEl.closest('[data-node-id], [data-widgets-grid-node-id], .lg-node');
+            const nodeId = nodeEl ? (nodeEl.dataset.nodeId || nodeEl.dataset.widgetsGridNodeId || nodeEl.getAttribute('data-node-id')) : null;
+
+            const img = new Image();
+            img.onload = () => {
+                this.updatePreview(img, nodeId || currentExecutingNodeId);
+            };
+            img.src = src;
         });
     }
 

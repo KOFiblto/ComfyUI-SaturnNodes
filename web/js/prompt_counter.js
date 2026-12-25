@@ -128,8 +128,13 @@ app.registerExtension({
             }
             node._updateCounterBadgeColor = updatePromptBadgeColor;
 
+            function getWidgetEl(w) {
+                return w ? (w.element || w.inputEl || null) : null;
+            }
+
             function updateCount() {
-                const text = (textWidget?.inputEl ? textWidget.inputEl.value : textWidget?.value) || "";
+                const textEl = getWidgetEl(textWidget);
+                const text = (textEl ? textEl.value : textWidget?.value) || "";
                 const sep = sepWidget?.value || ">1 Empty Line";
                 const regex = regexWidget?.value || "";
                 const count = countPromptsInText(text, sep, regex);
@@ -155,10 +160,11 @@ app.registerExtension({
                 if (regexWidget) {
                     const isCustom = String(sep || "").toLowerCase().includes("regex");
                     regexWidget.disabled = !isCustom;
-                    if (regexWidget.inputEl) {
-                        regexWidget.inputEl.disabled = !isCustom;
-                        regexWidget.inputEl.style.opacity = isCustom ? "1" : "0.4";
-                        regexWidget.inputEl.style.pointerEvents = isCustom ? "auto" : "none";
+                    const regexEl = getWidgetEl(regexWidget);
+                    if (regexEl) {
+                        regexEl.disabled = !isCustom;
+                        regexEl.style.opacity = isCustom ? "1" : "0.4";
+                        regexEl.style.pointerEvents = isCustom ? "auto" : "none";
                     }
                     if (regexWidget.options) {
                         regexWidget.options.disabled = !isCustom;
@@ -170,15 +176,16 @@ app.registerExtension({
 
             // Hook DOM input listener on text textarea
             function hookInputEl() {
-                if (textWidget?.inputEl && !textWidget.inputEl._promptCounterHooked) {
-                    textWidget.inputEl._promptCounterHooked = true;
-                    textWidget.inputEl.addEventListener("input", () => {
-                        textWidget.value = textWidget.inputEl.value;
+                const textEl = getWidgetEl(textWidget);
+                if (textEl && !textEl._promptCounterHooked) {
+                    textEl._promptCounterHooked = true;
+                    textEl.addEventListener("input", () => {
+                        textWidget.value = textEl.value;
                         updateCount();
                     });
-                    textWidget.inputEl.addEventListener("paste", () => {
+                    textEl.addEventListener("paste", () => {
                         setTimeout(() => {
-                            textWidget.value = textWidget.inputEl.value;
+                            textWidget.value = textEl.value;
                             updateCount();
                         }, 20);
                     });
@@ -233,7 +240,8 @@ app.registerExtension({
                 hookInputEl();
 
                 // If textWidget value changed without callback
-                const currentVal = (textWidget?.inputEl ? textWidget.inputEl.value : textWidget?.value) || "";
+                const textEl = getWidgetEl(textWidget);
+                const currentVal = (textEl ? textEl.value : textWidget?.value) || "";
                 if (currentVal !== node._lastPromptVal) {
                     node._lastPromptVal = currentVal;
                     updateCount();

@@ -123,10 +123,11 @@ app.registerExtension({
                 if (!sepWidget || !regexWidget) return;
                 const isCustom = String(sepWidget.value || "").toLowerCase().includes("regex");
                 regexWidget.disabled = !isCustom;
-                if (regexWidget.inputEl) {
-                    regexWidget.inputEl.disabled = !isCustom;
-                    regexWidget.inputEl.style.opacity = isCustom ? "1" : "0.4";
-                    regexWidget.inputEl.style.pointerEvents = isCustom ? "auto" : "none";
+                const regexEl = regexWidget.element || regexWidget.inputEl;
+                if (regexEl) {
+                    regexEl.disabled = !isCustom;
+                    regexEl.style.opacity = isCustom ? "1" : "0.4";
+                    regexEl.style.pointerEvents = isCustom ? "auto" : "none";
                 }
                 if (regexWidget.options) {
                     regexWidget.options.disabled = !isCustom;

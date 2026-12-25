@@ -3,7 +3,6 @@ import json
 import torch
 import numpy as np
 from PIL import Image, ImageOps
-import io
 import asyncio
 import hashlib
 import threading
@@ -11,9 +10,7 @@ import piexif
 import piexif.helper
 from aiohttp import web
 from server import PromptServer
-import folder_paths
 from .utils import (
-    sanitize_folder_path,
     is_local_request,
     is_safe_path,
     sanitize_image_loader_folder,
