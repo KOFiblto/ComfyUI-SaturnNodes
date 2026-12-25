@@ -1223,11 +1223,47 @@ def setup_queue_control_routes(server):
     async def claim_queue(request):
         if not is_authenticated_local_request(request):
             return web.json_response({"error": "Forbidden: Local authenticated access only"}, status=403)
+        reclaimed = 0
         try:
             data = await request.json()
             client_id = data.get("client_id")
             if client_id and not persistent_manager.has_claimed_once:
                 persistent_manager.restore_queue(client_id)
+
+            # Reclaim running/pending prompts whose original tab disconnected
+            # (e.g. user closed Chrome tab and reopened ComfyUI), so the new tab
+            # stops showing "Running in another tab" and receives live latents.
+            if client_id:
+                server = PromptServer.instance
+                queue = getattr(server, "prompt_queue", None)
+                sockets = getattr(server, "sockets", None)
+                connected = set(sockets.keys()) if isinstance(sockets, dict) else set()
+                if queue is not None and hasattr(queue, "mutex"):
+                    with queue.mutex:
+                        running = getattr(queue, "currently_running", {})
+                        for item in list(running.values()):
+                            if isinstance(item, (list, tuple)) and len(item) > 3 and isinstance(item[3], dict):
+                                old_cid = item[3].get("client_id")
+                                if old_cid and old_cid != client_id and old_cid not in connected:
+                                    item[3]["client_id"] = client_id
+                                    reclaimed += 1
+                        pending = getattr(queue, "queue", [])
+                        for item in list(pending):
+                            if isinstance(item, (list, tuple)) and len(item) > 3 and isinstance(item[3], dict):
+                                old_cid = item[3].get("client_id")
+                                if old_cid and old_cid != client_id and old_cid not in connected:
+                                    item[3]["client_id"] = client_id
+                                    reclaimed += 1
+                    cur_cid = getattr(server, "client_id", None)
+                    if cur_cid and cur_cid != client_id and cur_cid not in connected:
+                        server.client_id = client_id
+                        reclaimed += 1
+                    if reclaimed > 0:
+                        try:
+                            server.queue_updated()
+                        except Exception:
+                            pass
+                        print(f"[SaturnNodes PersistentQueue] Reclaimed {reclaimed} orphaned queue item(s) for active client '{client_id}'.")
         except Exception as e:
             print(f"[SaturnNodes PersistentQueue] Error in claim endpoint: {e}")
-        return web.json_response({"status": "ok"})
+        return web.json_response({"status": "ok", "reclaimed": reclaimed})

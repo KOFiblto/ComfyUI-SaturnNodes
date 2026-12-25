@@ -46,6 +46,7 @@ const STORAGE_KEY = "saturnnodes_batch_queue_meta";
 const BATCH_COUNTER_KEY = "saturnnodes_batch_counter";
 const SETTING_ID = "SaturnNodes.🎨 Batch Queue.01_ShowBatchLines";
 const SETTING_SNAPSHOT_GUARD = "SaturnNodes.🎨 Batch Queue.02_SnapshotGuard";
+const SETTING_TAB_SAFE_BATCH = "SaturnNodes.🎨 Batch Queue.03_TabSafeBatchSubmission";
 
 // In-memory registry mapping prompt_id -> batch metadata
 let batchRegistry = new Map();
@@ -265,6 +266,89 @@ function isSnapshotGuardEnabled() {
         }
     } catch (e) {}
     return true;
+}
+
+function isTabSafeBatchEnabled() {
+    try {
+        if (app.extensionManager?.setting?.get) {
+            const val = app.extensionManager.setting.get(SETTING_TAB_SAFE_BATCH);
+            if (val !== undefined) return Boolean(val);
+        }
+        if (app.ui?.settings?.getSettingValue) {
+            const val = app.ui.settings.getSettingValue(SETTING_TAB_SAFE_BATCH);
+            if (val !== undefined) return Boolean(val);
+        }
+        if (app.ui?.settings?.get) {
+            const val = app.ui.settings.get(SETTING_TAB_SAFE_BATCH);
+            if (val !== undefined) return Boolean(val);
+        }
+    } catch (e) {}
+    return false;
+}
+
+function generateRandomSeed() {
+    if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+        const buf = new Uint32Array(2);
+        crypto.getRandomValues(buf);
+        // 48-bit positive integer (safe JS integer, matches ComfyUI seed range)
+        return (buf[0] & 0xFFFF) * 0x100000000 + buf[1];
+    }
+    return Math.floor(Math.random() * 1125899906842624);
+}
+
+function captureSeedModesAtClick() {
+    const modes = new Map();
+    const walkGraph = (graph, prefix = "") => {
+        const nodes = graph?._nodes || graph?.nodes || [];
+        for (const node of nodes) {
+            if (!node || node.id === undefined) continue;
+            const fullId = prefix ? `${prefix}:${node.id}` : String(node.id);
+            const widgets = node.widgets || [];
+            const ctrlWidget = widgets.find(
+                (w) => w && (w.name === "control_after_generate" || w.name === "control_mode")
+            );
+            if (ctrlWidget && typeof ctrlWidget.value === "string") {
+                modes.set(fullId, ctrlWidget.value.toLowerCase());
+                modes.set(String(node.id), ctrlWidget.value.toLowerCase());
+            }
+            if (node.subgraph) {
+                walkGraph(node.subgraph, fullId);
+            }
+        }
+    };
+    try {
+        walkGraph(app?.graph);
+    } catch (_) {}
+    return modes;
+}
+
+function buildSnapshotBatchItem(basePrompt, seedModes, stepIndex) {
+    const cloned = JSON.parse(JSON.stringify(basePrompt));
+    if (stepIndex === 0 || !cloned || !cloned.output) return cloned;
+
+    for (const [nodeId, nodeObj] of Object.entries(cloned.output)) {
+        if (!nodeObj || !nodeObj.inputs) continue;
+        const mode = seedModes?.get(String(nodeId)) || "randomize";
+        if (mode === "fixed") continue;
+
+        for (const [key, val] of Object.entries(nodeObj.inputs)) {
+            if (!isSeedInput(key, val, nodeObj.inputs)) continue;
+            const isString = typeof val === "string";
+            const baseNum = Number(val);
+            if (!Number.isFinite(baseNum)) continue;
+
+            let nextNum;
+            if (mode === "increment") {
+                nextNum = baseNum + stepIndex;
+            } else if (mode === "decrement") {
+                nextNum = Math.max(0, baseNum - stepIndex);
+            } else {
+                nextNum = generateRandomSeed();
+            }
+            nodeObj.inputs[key] = isString ? String(nextNum) : nextNum;
+        }
+    }
+    return cloned;
 }
 
 function isSeedInput(key, val, nodeInputs) {
@@ -544,12 +628,20 @@ function setupQueueHooks() {
         app.queuePrompt = async function(number, batchCount = 1, queueNodeIds) {
             const count = Math.max(1, parseInt(batchCount, 10) || 1);
 
+            const useTabSafeDirect = isTabSafeBatchEnabled() && count > 1 && !queueNodeIds;
+
             // Only ComfyUI's own processing loop or this submission queue can
             // delay serialization. When idle, ComfyUI snapshots immediately, so
-            // skipping the extra graphToPrompt() keeps single clicks cheap.
-            const shouldCapture = isSnapshotGuardEnabled() &&
-                (pendingSubmissions > 0 || (app && app.processingQueue === true));
+            // skipping the extra graphToPrompt() keeps single clicks cheap —
+            // unless Tab-Safe Click-Time Batch Submission is enabled, in which
+            // case we ALWAYS snapshot once at click time so switching tabs
+            // immediately after clicking Run never aborts the batch.
+            const shouldCapture = useTabSafeDirect || (
+                isSnapshotGuardEnabled() &&
+                (pendingSubmissions > 0 || (app && app.processingQueue === true))
+            );
             const clickPromptPromise = shouldCapture ? capturePromptAtClick() : null;
+            const clickSeedModes = useTabSafeDirect ? captureSeedModesAtClick() : null;
 
             pendingSubmissions++;
 
@@ -562,6 +654,17 @@ function setupQueueHooks() {
                 activeBatchContext = batch;
                 saveStorage();
                 try {
+                    if (useTabSafeDirect && clickPromptPromise) {
+                        const basePrompt = await clickPromptPromise;
+                        if (basePrompt && basePrompt.output) {
+                            batch.tabSafeDirect = true;
+                            for (let i = 0; i < count; i++) {
+                                const itemPrompt = buildSnapshotBatchItem(basePrompt, clickSeedModes, i);
+                                await api.queuePrompt(number, itemPrompt);
+                            }
+                            return true;
+                        }
+                    }
                     return await origQueuePrompt(number, batchCount, queueNodeIds);
                 } finally {
                     activeBatchContext = null;
@@ -604,7 +707,8 @@ function setupQueueHooks() {
             // Freeze the prompt the user clicked instead of the live canvas.
             // Multi-item batches additionally reuse that snapshot for every
             // later item so canvas edits cannot bleed into the rest of the batch.
-            if (isSnapshotGuardEnabled()) {
+            // (Skipped when tabSafeDirect already built the exact snapshot item.)
+            if (isSnapshotGuardEnabled() && !batchContext.tabSafeDirect) {
                 let clickPrompt = null;
                 if (itemIndex === 0 && batchContext.clickPromptPromise) {
                     try {

@@ -559,7 +559,9 @@ function injectCopyPromptNextToDownload(downloadBtn) {
     updateButtonGroupBorders(parent);
 }
 
-// 4. Inject Copy Prompt into PrimeVue Context Menu Next to Download Item
+const CONTEXT_MENU_SELECTOR = '.p-contextmenu, [data-pc-name="contextmenu"], [role="menu"], [data-reka-menu-content]';
+
+// 4. Inject Copy Prompt into Context Menu (Reka UI & PrimeVue) Next to Download Item
 function injectContextMenuCopy(contextMenu) {
     if (!contextMenu) return;
     if (contextMenu.querySelector(".saturnnodes-contextmenu-copy")) return;
@@ -570,13 +572,13 @@ function injectContextMenuCopy(contextMenu) {
         contextMenu.closest?.(".comfy-command-menu, .comfy-menu, .p-menubar, [data-pc-name='menubar'], [data-pc-name='tieredmenu']") ||
         contextMenu.classList?.contains("comfy-command-menu") ||
         contextMenu.classList?.contains("p-tieredmenu") ||
-        contextMenu.querySelector?.(".p-menubar-root-list, .p-tieredmenu-root-list, li[aria-label='File'], li[aria-label='New'], li[aria-label='Edit'], li[aria-label='View']")
+        contextMenu.querySelector?.(".p-menubar-root-list, .p-tieredmenu-root-list, [aria-label='File'], [aria-label='New'], [aria-label='Edit'], [aria-label='View']")
     ) {
         return;
     }
 
     let downloadLi = null;
-    const candidates = contextMenu.querySelectorAll('li[role="menuitem"], [data-pc-section="item"]');
+    const candidates = contextMenu.querySelectorAll('[role="menuitem"], [data-pc-section="item"]');
     for (const item of candidates) {
         const label = (item.getAttribute("aria-label") || "").trim().toLowerCase();
         const text = (item.textContent || "").trim().toLowerCase();
@@ -597,29 +599,30 @@ function injectContextMenuCopy(contextMenu) {
     }
     if (!downloadLi || !downloadLi.parentElement) return;
 
-    const refBtn = downloadLi.querySelector("button");
-    const btnClass = refBtn
-        ? refBtn.className
-        : "relative inline-flex items-center gap-2 cursor-pointer touch-manipulation whitespace-nowrap appearance-none border-none font-medium font-inter transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50 text-secondary-foreground bg-secondary-background hover:bg-secondary-background-hover h-8 rounded-lg p-2 text-xs w-full justify-start p-contextmenu-item-link";
-
+    const isPrimeVueItem = downloadLi.tagName === "LI" || downloadLi.hasAttribute("data-pc-section");
     const hasModernIcons = !!(
         downloadLi.querySelector("[class*='icon-']") ||
         document.querySelector("[class*='icon-[lucide']")
     );
-
-    const copyLi = document.createElement("li");
-    copyLi.className = "p-contextmenu-item saturnnodes-contextmenu-copy";
-    copyLi.setAttribute("role", "menuitem");
-    copyLi.setAttribute("aria-label", "Copy prompt");
-    copyLi.setAttribute("data-pc-section", "item");
-    copyLi.setAttribute("data-p-active", "false");
-    copyLi.setAttribute("data-p-focused", "false");
-
     const copyIconHtml = hasModernIcons
         ? `<i class="icon-[lucide--copy] size-4"></i>`
         : `<svg class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>`;
 
-    copyLi.innerHTML = `
+    let copyItem;
+    if (isPrimeVueItem) {
+        const refBtn = downloadLi.querySelector("button");
+        const btnClass = refBtn
+            ? refBtn.className
+            : "relative inline-flex items-center gap-2 cursor-pointer touch-manipulation whitespace-nowrap appearance-none border-none font-medium font-inter transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50 text-secondary-foreground bg-secondary-background hover:bg-secondary-background-hover h-8 rounded-lg p-2 text-xs w-full justify-start p-contextmenu-item-link";
+
+        copyItem = document.createElement("li");
+        copyItem.className = "p-contextmenu-item saturnnodes-contextmenu-copy";
+        copyItem.setAttribute("role", "menuitem");
+        copyItem.setAttribute("aria-label", "Copy prompt");
+        copyItem.setAttribute("data-pc-section", "item");
+        copyItem.setAttribute("data-p-active", "false");
+        copyItem.setAttribute("data-p-focused", "false");
+        copyItem.innerHTML = `
 <div class="p-contextmenu-item-content" data-pc-section="itemcontent">
   <button class="${btnClass}" tabindex="-1" data-pc-section="itemlink">
     ${copyIconHtml}
@@ -627,11 +630,20 @@ function injectContextMenuCopy(contextMenu) {
   </button>
 </div>
 `;
+    } else {
+        // Reka UI (ComfyUI frontend 1.61+): mirror the sibling menuitem's tag & classes
+        copyItem = document.createElement(downloadLi.tagName.toLowerCase());
+        copyItem.className = `${downloadLi.className || ""} saturnnodes-contextmenu-copy`.trim();
+        copyItem.setAttribute("role", "menuitem");
+        copyItem.setAttribute("aria-label", "Copy prompt");
+        copyItem.setAttribute("tabindex", "-1");
+        copyItem.innerHTML = `${copyIconHtml}<span>Copy prompt</span>`;
+    }
 
-    copyLi.addEventListener("click", async (e) => {
+    copyItem.addEventListener("click", async (e) => {
         e.preventDefault();
         e.stopPropagation();
-        const span = copyLi.querySelector("span");
+        const span = copyItem.querySelector("span");
         const src = getActiveImageSrc();
         if (src) {
             const success = await copyImagePrompt(src);
@@ -640,12 +652,11 @@ function injectContextMenuCopy(contextMenu) {
             if (span) span.textContent = "No image found ❌";
         }
         setTimeout(() => {
-            contextMenu.style.display = "none";
             document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
         }, 500);
     });
 
-    downloadLi.parentElement.insertBefore(copyLi, downloadLi.nextSibling);
+    downloadLi.parentElement.insertBefore(copyItem, downloadLi.nextSibling);
 }
 
 // 5. Fallback Hook for Older Frontend Action Bars
@@ -728,7 +739,7 @@ function scanAndInject() {
     );
     downloadBtns.forEach(injectCopyPromptNextToDownload);
 
-    const menus = document.querySelectorAll('.p-contextmenu, [data-pc-name="contextmenu"]');
+    const menus = document.querySelectorAll(CONTEXT_MENU_SELECTOR);
     menus.forEach(injectContextMenuCopy);
 
     const olderOverlays = document.querySelectorAll(
@@ -750,7 +761,7 @@ document.addEventListener("pointerover", (e) => {
         const cardDl = card.querySelector('button[aria-label="Download"], button[aria-label*="ownload" i]');
         if (cardDl) injectCopyPromptNextToDownload(cardDl);
     }
-    const menu = e.target.closest?.('.p-contextmenu, [data-pc-name="contextmenu"]');
+    const menu = e.target.closest?.(CONTEXT_MENU_SELECTOR);
     if (menu) {
         injectContextMenuCopy(menu);
     }
@@ -766,7 +777,7 @@ const observer = new MutationObserver((mutations) => {
 
                     if (node.matches?.('button[aria-label="Download"], button[aria-label*="ownload" i]')) {
                         injectCopyPromptNextToDownload(node);
-                    } else if (node.matches?.('.p-contextmenu, [data-pc-name="contextmenu"]')) {
+                    } else if (node.matches?.(CONTEXT_MENU_SELECTOR)) {
                         injectContextMenuCopy(node);
                     } else if (node.matches?.('[data-testid="asset-card-actions"], .asset-card-overlay, .asset-item-overlay')) {
                         injectHoverCopyAction(node);
@@ -774,7 +785,7 @@ const observer = new MutationObserver((mutations) => {
                         const dlBtns = node.querySelectorAll('button[aria-label="Download"], button[aria-label*="ownload" i]');
                         dlBtns.forEach(injectCopyPromptNextToDownload);
 
-                        const ctxMenus = node.querySelectorAll('.p-contextmenu, [data-pc-name="contextmenu"]');
+                        const ctxMenus = node.querySelectorAll(CONTEXT_MENU_SELECTOR);
                         ctxMenus.forEach(injectContextMenuCopy);
 
                         const overlays = node.querySelectorAll('[data-testid="asset-card-actions"], .asset-card-overlay, .asset-item-overlay');
@@ -787,12 +798,12 @@ const observer = new MutationObserver((mutations) => {
 });
 observer.observe(document.body, { childList: true, subtree: true });
 
-// Run scanner immediately, on DOM ready, and periodic sweep
+// Run initial scanner once on DOM ready; MutationObserver + pointerover handle
+// all subsequent dynamic cards and context menus without a 500ms global poll.
 if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", scanAndInject);
 } else {
     scanAndInject();
 }
-setInterval(scanAndInject, 500);
 
 

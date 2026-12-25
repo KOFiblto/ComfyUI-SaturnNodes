@@ -704,6 +704,41 @@ class TestMaintenanceHelpers(CharacterPresetTestCase):
             with self.assertRaises(PermissionError):
                 cp.clear_thumbnail_cache()
 
+    def test_match_index_selects_nth_distinct_character_even_with_alias_triggers(self):
+        cards = [
+            {"id": "Young Emma Watson", "name": "Emma Watson", "triggers": ["Young Emma Watson", "hermione"]},
+            {"id": "Helena Bonham Carter", "name": "Helena Bonham Carter", "triggers": ["Helena Bonham Carter"]},
+        ]
+        prompt = "HERMIONE GRANGER and HELENA BONHAM CARTER as Bellatrix Lestrange"
+
+        first = cp.match_cards(prompt, cards, match_mode="Whole Word", case_sensitive=False, match_all=False, match_index=0)
+        second = cp.match_cards(prompt, cards, match_mode="Whole Word", case_sensitive=False, match_all=False, match_index=1)
+        third = cp.match_cards(prompt, cards, match_mode="Whole Word", case_sensitive=False, match_all=False, match_index=2)
+        both = cp.match_cards(prompt, cards, match_mode="Whole Word", case_sensitive=False, match_all=True, match_index=1)
+
+        self.assertEqual([c["id"] for c in first], ["Young Emma Watson"])
+        self.assertEqual([c["id"] for c in second], ["Helena Bonham Carter"])
+        self.assertEqual(third, [])
+        self.assertEqual([c["id"] for c in both], ["Young Emma Watson", "Helena Bonham Carter"])
+
+    def test_overlapping_longer_trigger_wins_and_suppresses_shorter_submatch(self):
+        cards = [
+            {"id": "Emma Watson", "name": "Emma Watson", "triggers": ["Emma Watson"]},
+            {"id": "Emma Watson Young", "name": "Emma Watson Young", "triggers": ["Emma Watson Young", "Young Emma Watson"]},
+            {"id": "PersonB", "name": "PersonB", "triggers": ["PersonB"]},
+        ]
+        # Prefix overlap: "Emma Watson Young" vs "Emma Watson"
+        p1 = "Emma Watson Young and PersonB"
+        self.assertEqual([c["id"] for c in cp.match_cards(p1, cards, match_index=0)], ["Emma Watson Young"])
+        self.assertEqual([c["id"] for c in cp.match_cards(p1, cards, match_index=1)], ["PersonB"])
+        self.assertEqual([c["id"] for c in cp.match_cards(p1, cards, match_all=True)], ["Emma Watson Young", "PersonB"])
+
+        # Suffix overlap: "Young Emma Watson" vs "Emma Watson"
+        p2 = "Young Emma Watson and PersonB"
+        self.assertEqual([c["id"] for c in cp.match_cards(p2, cards, match_index=0)], ["Emma Watson Young"])
+        self.assertEqual([c["id"] for c in cp.match_cards(p2, cards, match_index=1)], ["PersonB"])
+        self.assertEqual([c["id"] for c in cp.match_cards(p2, cards, match_all=True)], ["Emma Watson Young", "PersonB"])
+
 
 
 if __name__ == "__main__":

@@ -808,21 +808,41 @@ function cardTriggers(card) {
     return legacy ? [legacy] : [];
 }
 
-function computeMatches(cards, text, mode, caseSensitive, matchAll) {
+function computeMatches(cards, text, mode, caseSensitive, matchAll, matchIndex = 0) {
     if (!text) return [];
     const hits = [];
     for (const card of cards) {
-        let best = -1;
+        let bestStart = -1;
+        let bestLen = 0;
         for (const trigger of cardTriggers(card)) {
-            const index = triggerIndex(text, trigger, mode, caseSensitive);
-            if (index >= 0 && (best < 0 || index < best)) best = index;
+            const clean = String(trigger || "").trim();
+            if (!clean) continue;
+            const index = triggerIndex(text, clean, mode, caseSensitive);
+            const tlen = clean.length;
+            if (
+                index >= 0 &&
+                (bestStart < 0 || index < bestStart || (index === bestStart && tlen > bestLen))
+            ) {
+                bestStart = index;
+                bestLen = tlen;
+            }
         }
-        if (best >= 0) hits.push({ index: best, id: card.id, card });
+        if (bestStart >= 0) {
+            hits.push({ start: bestStart, end: bestStart + bestLen, len: bestLen, id: card.id, card });
+        }
     }
-    hits.sort((a, b) => (a.index - b.index) || a.id.localeCompare(b.id));
-    const ordered = hits.map((hit) => hit.card);
+    hits.sort((a, b) => (a.start - b.start) || (b.len - a.len) || a.id.localeCompare(b.id));
+    const ordered = [];
+    const acceptedSpans = [];
+    for (const hit of hits) {
+        if (acceptedSpans.some((s) => hit.start < s.end && hit.end > s.start)) continue;
+        acceptedSpans.push({ start: hit.start, end: hit.end });
+        ordered.push(hit.card);
+    }
     if (!ordered.length) return [];
-    return matchAll ? ordered : [ordered[0]];
+    if (matchAll) return ordered;
+    const idx = Math.max(0, parseInt(matchIndex, 10) || 0);
+    return idx < ordered.length ? [ordered[idx]] : [];
 }
 
 function sortCards(cards, sortBy, folderPosition) {
@@ -885,13 +905,20 @@ function initials(name) {
 
 function getLinkedText(node) {
     try {
-        const input = (node.inputs || []).find((slot) => slot.name === "text");
-        if (!input || input.link === null || input.link === undefined) return "";
+        const inputs = node.inputs || [];
+        const slotIndex = inputs.findIndex((slot) => slot && slot.name === "text");
+        if (slotIndex < 0) return "";
         const graph = node.graph || app.graph;
-        const links = graph?.links;
         let link = null;
-        if (links) {
-            link = Array.isArray(links) ? links.find((item) => item && item.id === input.link) : links[input.link];
+        if (typeof node.getInputLink === "function") {
+            link = node.getInputLink(slotIndex);
+        } else {
+            const input = inputs[slotIndex];
+            if (!input || input.link === null || input.link === undefined) return "";
+            const links = graph?.links;
+            if (links) {
+                link = Array.isArray(links) ? links.find((item) => item && item.id === input.link) : links[input.link];
+            }
         }
         if (!link) return "";
         const origin = graph.getNodeById?.(link.origin_id);
@@ -968,6 +995,7 @@ class CharacterPickerUI {
         this.displayWidget = getWidget(node, "display_mode");
         this.matchModeWidget = getWidget(node, "match_mode");
         this.matchAllWidget = getWidget(node, "match_all");
+        this.matchIndexWidget = getWidget(node, "match_index");
         this.caseWidget = getWidget(node, "case_sensitive");
         this.includeDisabledWidget = getWidget(node, "include_disabled");
         this.hiddenWidget = this.ensureHiddenWidget();
@@ -1334,7 +1362,7 @@ class CharacterPickerUI {
         if (this.displayWidget) {
             this.displayWidget.callback = () => this.applyDisplayMode();
         }
-        [this.matchModeWidget, this.matchAllWidget, this.caseWidget].forEach((widget) => {
+        [this.matchModeWidget, this.matchAllWidget, this.matchIndexWidget, this.caseWidget].forEach((widget) => {
             if (widget) {
                 widget.callback = () => {
                     this.lastDetectSignature = null;
@@ -1879,10 +1907,15 @@ class CharacterPickerUI {
         if (!this.grid) return;
         const text = getLinkedText(this.node);
         const detect = text.trim().length > 0;
+        const wasDetect = Boolean(this.detectActive);
         this.detectActive = detect;
-        this.grid.classList.toggle("detect-mode", detect);
 
         if (!detect) {
+            // Fast path: already idle with no matches — avoid touching DOM every 700ms
+            if (!wasDetect && this.matchedIds.size === 0 && !this.grid.classList.contains("detect-mode")) {
+                return;
+            }
+            this.grid.classList.remove("detect-mode");
             this.matchedIds = new Set();
             this.lastDetectSignature = null;
             this.grid.querySelectorAll(".saturn-char-tile.matched").forEach((tile) => tile.classList.remove("matched"));
@@ -1890,15 +1923,18 @@ class CharacterPickerUI {
             return;
         }
 
+        this.grid.classList.add("detect-mode");
+
         const matchMode = this.matchModeWidget?.value || "Whole Word";
         const caseSensitive = this.caseWidget?.value === true;
         const matchAll = this.matchAllWidget?.value === true;
-        const signature = JSON.stringify([text, matchMode, caseSensitive, matchAll]);
+        const matchIndex = Math.max(0, parseInt(this.matchIndexWidget?.value, 10) || 0);
+        const signature = JSON.stringify([text, matchMode, caseSensitive, matchAll, matchIndex]);
         if (signature === this.lastDetectSignature) return;
         this.lastDetectSignature = signature;
 
         const cards = this.renderedCards || this.visibleCards();
-        const matched = computeMatches(cards, text, matchMode, caseSensitive, matchAll);
+        const matched = computeMatches(cards, text, matchMode, caseSensitive, matchAll, matchIndex);
         this.matchedIds = new Set(matched.map((card) => card.id));
 
         this.grid.querySelectorAll(".saturn-char-tile").forEach((tile) => {

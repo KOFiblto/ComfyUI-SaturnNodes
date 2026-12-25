@@ -37,7 +37,9 @@ const BACKEND_SETTING_MAP = {
     "SaturnNodes.🖼️ Assets Restore.02_RestoredAssetsCount": "restore_assets_count",
     "SaturnNodes.🖼️ Assets Restore.03_RestoreAssetsRecursive": "restore_assets_recursive",
     "SaturnNodes.🖼️ Assets Restore.04_ShowRestoredGenerationTime": "show_restored_generation_time",
-    "SaturnNodes.🛡️ Security.01_AllowLocalFileExecution": "enable_local_file_execution"
+    "SaturnNodes.🛡️ Security.01_AllowLocalFileExecution": "enable_local_file_execution",
+    "SaturnNodes.🛡️ Security.02_MonitorRemoteConnections": "enable_remote_access_monitor",
+    "SaturnNodes.🛡️ Security.03_NotifyRemoteConnections": "notify_remote_connections"
 };
 
 async function fetchBackendSettings() {
@@ -93,8 +95,10 @@ async function updateNodeDisabledState(nodeKey, isEnabled) {
             _disabledNodesCache = new Set();
         }
         if (isEnabled) {
+            if (!_disabledNodesCache.has(nodeKey)) return;
             _disabledNodesCache.delete(nodeKey);
         } else {
+            if (_disabledNodesCache.has(nodeKey)) return;
             _disabledNodesCache.add(nodeKey);
         }
         await authenticatedFetch("/saturnnodes/disabled_nodes", {
@@ -102,14 +106,6 @@ async function updateNodeDisabledState(nodeKey, isEnabled) {
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ disabled_nodes: Array.from(_disabledNodesCache) })
         });
-        if (app.extensionManager?.toast?.add) {
-            app.extensionManager.toast.add({
-                severity: "info",
-                summary: "🪐 SaturnNodes",
-                detail: `Node availability updated. Reload server or refresh to apply.`,
-                life: 4000
-            });
-        }
     } catch (e) {
         console.warn(`[SaturnNodes Settings] Failed to update disabled state for ${nodeKey}:`, e);
     }
@@ -206,39 +202,17 @@ if (typeof document !== "undefined") {
                 padding: 0 !important;
             }
 
-            /* ComfyUI Settings Dropdowns & Combos (PrimeVue Select protection) */
-            [data-setting-id*="SaturnNodes"] select,
-            [data-setting-id*="SaturnNodes"] .p-select,
-            [data-setting-id*="SaturnNodes"] .p-dropdown,
-            [data-setting-id*="saturnnodes"] select,
-            [data-setting-id*="saturnnodes"] .p-select,
-            [data-setting-id*="saturnnodes"] .p-dropdown,
-            div[id*="SaturnNodes"][role="combobox"],
-            div[id*="saturnnodes"][role="combobox"],
-            div[id*="SaturnNodes"].p-select,
-            div[id*="saturnnodes"].p-select {
-                background: var(--p-select-background, #18181b) !important;
-                border: 1px solid var(--p-select-border-color, rgba(255, 255, 255, 0.2)) !important;
-                border-radius: 6px !important;
-                color: var(--p-select-color, #e4e4e7) !important;
-                min-height: 32px !important;
-                padding: 4px 10px !important;
-                display: inline-flex !important;
-                align-items: center !important;
-            }
-
-            /* ComfyUI Settings Action Buttons (Buttons only: 1.5x height, font-size 13px) */
-            button.saturnnodes-settings-btn,
-            [data-setting-id*="SaturnNodes"] button:not([role="switch"]):not([data-pc-name="toggleswitch"]),
-            [data-setting-id*="saturnnodes"] button:not([role="switch"]):not([data-pc-name="toggleswitch"]) {
-                background: #8b7355 !important;
-                border: 1px solid #a68a67 !important;
-                color: #ffffff !important;
+            /* SaturnNodes Settings Action Buttons ONLY (never hijack ComfyUI native dropdowns/steppers/switches).
+               Uses ComfyUI's native dark palette variables. */
+            button.saturnnodes-settings-btn {
+                background: var(--secondary-background, #27272a) !important;
+                border: 1px solid var(--border-color, rgba(255, 255, 255, 0.14)) !important;
+                color: var(--foreground, #f4f4f5) !important;
                 font-weight: 500 !important;
                 font-size: 13px !important;
-                padding: 6px 16px !important;
+                padding: 6px 14px !important;
                 min-height: 32px !important;
-                border-radius: 4px !important;
+                border-radius: 6px !important;
                 width: auto !important;
                 min-width: max-content !important;
                 max-width: none !important;
@@ -247,8 +221,8 @@ if (typeof document !== "undefined") {
                 text-overflow: clip !important;
                 cursor: pointer !important;
                 text-align: center !important;
-                box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25) !important;
-                transition: all 0.15s ease !important;
+                box-shadow: none !important;
+                transition: background-color 0.15s ease, border-color 0.15s ease !important;
                 display: inline-flex !important;
                 align-items: center !important;
                 justify-content: center !important;
@@ -257,20 +231,61 @@ if (typeof document !== "undefined") {
                 line-height: 1.4 !important;
             }
 
-            button.saturnnodes-settings-btn:hover,
-            [data-setting-id*="SaturnNodes"] button:not([role="switch"]):not([data-pc-name="toggleswitch"]):hover,
-            [data-setting-id*="saturnnodes"] button:not([role="switch"]):not([data-pc-name="toggleswitch"]):hover {
-                background: #9e8565 !important;
-                border-color: #c4a780 !important;
-                color: #ffffff !important;
-                box-shadow: 0 0 8px rgba(180, 140, 95, 0.35) !important;
-                transform: translateY(-1px) !important;
+            button.saturnnodes-settings-btn:hover {
+                background: var(--secondary-background-hover, #3f3f46) !important;
+                border-color: rgba(255, 255, 255, 0.24) !important;
+                color: var(--foreground, #ffffff) !important;
             }
 
-            button.saturnnodes-settings-btn:active,
-            [data-setting-id*="SaturnNodes"] button:not([role="switch"]):not([data-pc-name="toggleswitch"]):active {
-                background: #7d6549 !important;
-                transform: translateY(0) !important;
+            button.saturnnodes-settings-btn:active {
+                background: var(--comfy-menu-bg, #1f1f23) !important;
+            }
+
+            /* Secret API key / token input with inline show/hide eye toggle */
+            .saturnnodes-secret-input-wrap {
+                position: relative;
+                display: inline-flex;
+                align-items: center;
+                width: 240px;
+                max-width: 100%;
+            }
+            .saturnnodes-secret-input {
+                width: 100%;
+                height: 32px;
+                padding: 4px 32px 4px 10px;
+                font-size: 13px;
+                border-radius: 6px;
+                background: var(--comfy-input-bg, #18181b);
+                border: 1px solid var(--border-color, rgba(255, 255, 255, 0.14));
+                color: var(--input-text, var(--foreground, #f4f4f5));
+                outline: none;
+                box-sizing: border-box;
+                transition: border-color 0.15s ease;
+            }
+            .saturnnodes-secret-input:focus {
+                border-color: rgba(255, 255, 255, 0.32);
+            }
+            .saturnnodes-secret-eye-btn {
+                position: absolute;
+                right: 4px;
+                top: 50%;
+                transform: translateY(-50%);
+                width: 24px;
+                height: 24px;
+                padding: 0;
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+                background: transparent;
+                border: none;
+                border-radius: 4px;
+                color: var(--muted-foreground, #a1a1aa);
+                cursor: pointer;
+                transition: color 0.15s ease, background-color 0.15s ease;
+            }
+            .saturnnodes-secret-eye-btn:hover {
+                color: var(--foreground, #ffffff);
+                background: rgba(255, 255, 255, 0.08);
             }
 
             /* Fixed 24px height badge styling for PromptCounter and VisualLoraLoader */
@@ -628,6 +643,55 @@ class SketchColorPicker {
 /**
  * Custom renderer for Kikotools-style Sketch Color Picker
  */
+function renderSecretInputSetting(settingId, placeholder) {
+    const EYE_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>`;
+    const EYE_OFF_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" x2="22" y1="2" y2="22"/></svg>`;
+
+    return (name, setter, value) => {
+        const wrap = document.createElement("div");
+        wrap.className = "saturnnodes-secret-input-wrap";
+        wrap.id = settingId;
+
+        const input = document.createElement("input");
+        input.type = "password";
+        input.className = "saturnnodes-secret-input";
+        input.autocomplete = "off";
+        input.spellcheck = false;
+        input.placeholder = placeholder || "Enter token...";
+        input.value = typeof value === "string" ? value : "";
+
+        const commit = () => {
+            const clean = (input.value || "").trim();
+            if (clean !== input.value) input.value = clean;
+            setter(clean);
+        };
+        input.addEventListener("change", commit);
+        input.addEventListener("blur", commit);
+
+        const eyeBtn = document.createElement("button");
+        eyeBtn.type = "button";
+        eyeBtn.className = "saturnnodes-secret-eye-btn";
+        eyeBtn.title = "Show token";
+        eyeBtn.setAttribute("aria-label", "Show token");
+        eyeBtn.innerHTML = EYE_SVG;
+
+        let revealed = false;
+        eyeBtn.addEventListener("click", (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            revealed = !revealed;
+            input.type = revealed ? "text" : "password";
+            eyeBtn.innerHTML = revealed ? EYE_OFF_SVG : EYE_SVG;
+            eyeBtn.title = revealed ? "Hide token" : "Show token";
+            eyeBtn.setAttribute("aria-label", revealed ? "Hide token" : "Show token");
+        });
+
+        wrap.appendChild(input);
+        wrap.appendChild(eyeBtn);
+        return wrap;
+    };
+}
+
 function renderSketchColorSetting(settingId, defaultColor) {
     return (name, setter, value) => {
         let currentColor = value;
@@ -869,6 +933,176 @@ app.registerExtension({
         // GROUP: 🖼️ Visual Loaders
         // =========================================================================
 
+        // 0.1 Full-Width Workflow Tabs & Chrome-Style Muted Pastel Tabs (Default: true)
+        const WORKFLOW_TABS_STYLE_ID = "saturnnodes-full-width-workflow-tabs";
+        const WORKFLOW_TABS_COLOR_STYLE_ID = "saturnnodes-colored-workflow-tabs";
+
+        function applyFullWidthWorkflowTabs(enabled) {
+            if (typeof document === "undefined") return;
+            const existing = document.getElementById(WORKFLOW_TABS_STYLE_ID);
+            if (!enabled) {
+                if (existing) existing.remove();
+                return;
+            }
+            const style = existing || document.createElement("style");
+            style.id = WORKFLOW_TABS_STYLE_ID;
+            style.textContent = `
+                .workflow-tabs-container .workflow-tabs {
+                    min-width: 0;
+                    max-width: 100%;
+                    gap: 3px !important;
+                    align-items: flex-end !important;
+                    padding-top: 3px;
+                }
+                .workflow-tabs-container [role="tab"],
+                .workflow-tabs-container .p-togglebutton {
+                    flex: 0 1 auto !important;
+                    min-width: 90px;
+                    max-width: none !important;
+                    overflow: hidden;
+                    border-radius: 8px 8px 0 0 !important;
+                    border: 1px solid rgba(255, 255, 255, 0.09) !important;
+                    border-bottom: none !important;
+                    background: rgba(255, 255, 255, 0.035) !important;
+                    transition: background-color 0.15s ease, border-color 0.15s ease;
+                }
+                .workflow-tabs-container [role="tab"]:hover,
+                .workflow-tabs-container .p-togglebutton:hover {
+                    background: rgba(255, 255, 255, 0.075) !important;
+                    border-color: rgba(255, 255, 255, 0.16) !important;
+                }
+                .workflow-tabs-container [role="tab"][data-state="active"],
+                .workflow-tabs-container [role="tab"][aria-selected="true"],
+                .workflow-tabs-container .p-togglebutton.p-togglebutton-checked,
+                .workflow-tabs-container .p-togglebutton[data-p-checked="true"],
+                .workflow-tabs-container .p-togglebutton[aria-pressed="true"] {
+                    background: rgba(255, 255, 255, 0.11) !important;
+                    border-color: rgba(255, 255, 255, 0.24) !important;
+                }
+                .workflow-tabs-container .p-togglebutton > .p-togglebutton-content,
+                .workflow-tabs-container .workflow-tab {
+                    max-width: 100% !important;
+                    min-width: 0;
+                    background: transparent !important;
+                }
+                .workflow-tabs-container .workflow-label {
+                    max-width: none !important;
+                    min-width: 0;
+                    flex: 0 1 auto;
+                }
+            `;
+            if (!existing) (document.head || document.documentElement).appendChild(style);
+        }
+
+        function applyColoredWorkflowTabs(enabled) {
+            if (typeof document === "undefined") return;
+            const existing = document.getElementById(WORKFLOW_TABS_COLOR_STYLE_ID);
+            if (!enabled) {
+                if (existing) existing.remove();
+                return;
+            }
+            const style = existing || document.createElement("style");
+            style.id = WORKFLOW_TABS_COLOR_STYLE_ID;
+            // 10 well-separated muted pastel-gray hues across the full color wheel
+            // (Blue, Sage Green, Warm Amber, Lavender, Dusty Rose, Teal, Olive, Terracotta, Indigo, Plum)
+            const hues = [215, 145, 38, 270, 350, 180, 88, 16, 242, 312];
+            const rules = hues.map((h, i) => {
+                const n = i + 1;
+                const count = hues.length;
+                // In Reka UI (1.61+), each tab is wrapped inside its own child of [data-testid="workflow-tabs-list"]
+                // or .workflow-tabs; match both wrapped children and direct children + legacy PrimeVue buttons.
+                const baseSels = [
+                    `[data-testid="workflow-tabs-list"] > :nth-child(${count}n+${n}) [role="tab"]`,
+                    `[data-testid="workflow-tabs-list"] > [role="tab"]:nth-child(${count}n+${n})`,
+                    `.workflow-tabs-container .workflow-tabs > :nth-child(${count}n+${n}) [role="tab"]`,
+                    `.workflow-tabs-container .p-togglebutton:nth-child(${count}n+${n})`
+                ];
+                const hoverSels = baseSels.map((s) => `${s}:hover`).join(",\n                    ");
+                const activeSels = baseSels.flatMap((s) => [
+                    `${s}[data-state="active"]`,
+                    `${s}[aria-selected="true"]`,
+                    `${s}.p-togglebutton-checked`,
+                    `${s}[data-p-checked="true"]`,
+                    `${s}[aria-pressed="true"]`
+                ]).join(",\n                    ");
+                return `
+                    ${baseSels.join(",\n                    ")} {
+                        background: hsl(${h}, 22%, 18%) !important;
+                        border-color: hsl(${h}, 24%, 29%) !important;
+                    }
+                    ${hoverSels} {
+                        background: hsl(${h}, 25%, 22%) !important;
+                        border-color: hsl(${h}, 28%, 37%) !important;
+                    }
+                    ${activeSels} {
+                        background: hsl(${h}, 28%, 25%) !important;
+                        border-color: hsl(${h}, 34%, 44%) !important;
+                        box-shadow: inset 0 2px 0 hsl(${h}, 42%, 58%);
+                    }
+                `;
+            }).join("\n");
+            style.textContent = rules;
+            if (!existing) (document.head || document.documentElement).appendChild(style);
+        }
+
+        const initialFullWidthTabs = getInitialSetting("SaturnNodes.🎨 UI Tweaks.01_FullWidthWorkflowTabs", true);
+        applyFullWidthWorkflowTabs(Boolean(initialFullWidthTabs));
+
+        app.ui.settings.addSetting({
+            id: "SaturnNodes.🎨 UI Tweaks.01_FullWidthWorkflowTabs",
+            name: "Full-Width Workflow Tabs",
+            type: "boolean",
+            defaultValue: initialFullWidthTabs,
+            tooltip: "Styles top workflow tabs like browser tabs and expands them to show the full workflow name when space permits, shrinking smoothly when many tabs are open.",
+            onChange(value) {
+                const enabled = Boolean(value);
+                if (typeof localStorage !== "undefined") {
+                    try {
+                        localStorage.setItem("Comfy.Settings.SaturnNodes.🎨 UI Tweaks.01_FullWidthWorkflowTabs", JSON.stringify(enabled));
+                    } catch (_) {}
+                }
+                applyFullWidthWorkflowTabs(enabled);
+            }
+        });
+
+        const initialColoredTabs = getInitialSetting("SaturnNodes.🎨 UI Tweaks.02_ColoredWorkflowTabs", true);
+        applyColoredWorkflowTabs(Boolean(initialColoredTabs));
+
+        app.ui.settings.addSetting({
+            id: "SaturnNodes.🎨 UI Tweaks.02_ColoredWorkflowTabs",
+            name: "Muted Pastel Workflow Tab Colors",
+            type: "boolean",
+            defaultValue: initialColoredTabs,
+            tooltip: "Gives each open workflow tab its own subtle, desaturated pastel-gray tint so tabs are easy to tell apart without being distracting.",
+            onChange(value) {
+                const enabled = Boolean(value);
+                if (typeof localStorage !== "undefined") {
+                    try {
+                        localStorage.setItem("Comfy.Settings.SaturnNodes.🎨 UI Tweaks.02_ColoredWorkflowTabs", JSON.stringify(enabled));
+                    } catch (_) {}
+                }
+                applyColoredWorkflowTabs(enabled);
+            }
+        });
+
+        const initialAdaptiveAssetsAr = getInitialSetting("SaturnNodes.🎨 UI Tweaks.03_AdaptiveAssetsAspectRatio", true);
+        app.ui.settings.addSetting({
+            id: "SaturnNodes.🎨 UI Tweaks.03_AdaptiveAssetsAspectRatio",
+            name: "Adaptive Assets Row Aspect Ratio",
+            type: "boolean",
+            defaultValue: initialAdaptiveAssetsAr,
+            tooltip: "Adapts each Assets grid row's thumbnail aspect ratio to match the images in that row (e.g. 9:16 or 16:9) instead of forcing 1:1 squares with empty letterbox bars.",
+            onChange(value) {
+                const enabled = Boolean(value);
+                if (typeof localStorage !== "undefined") {
+                    try {
+                        localStorage.setItem("Comfy.Settings.SaturnNodes.🎨 UI Tweaks.03_AdaptiveAssetsAspectRatio", JSON.stringify(enabled));
+                    } catch (_) {}
+                }
+                window.dispatchEvent(new CustomEvent("saturnnodes:assets-ar-change", { detail: { enabled } }));
+            }
+        });
+
         // 1.0 Custom Node Colors Toggle (Default: false)
         app.ui.settings.addSetting({
             id: "SaturnNodes.🖼️ Visual Loaders.00_EnableCustomColors",
@@ -924,11 +1158,13 @@ app.registerExtension({
             }
         });
 
-        // 1.1 Civitai API Key
+        // 1.1 Civitai API Key (masked by default with eye toggle)
+        const renderCivitaiKey = renderSecretInputSetting("SaturnNodes.🖼️ Visual Loaders.01_CivitaiApiKey", "Civitai API Key");
         app.ui.settings.addSetting({
             id: "SaturnNodes.🖼️ Visual Loaders.01_CivitaiApiKey",
             name: "Civitai API Key",
-            type: "text",
+            type: renderCivitaiKey,
+            render: renderCivitaiKey,
             defaultValue: getInitialSetting("SaturnNodes.🖼️ Visual Loaders.01_CivitaiApiKey", ""),
             tooltip: "Optional. Civitai SHA256 search works publicly without a key for normal models. Only needed for NSFW/private models or higher rate limits. Whitespace is automatically stripped.",
             onChange(value) {
@@ -949,11 +1185,13 @@ app.registerExtension({
             }
         });
 
-        // 1.3 TMDB Access Token
+        // 1.3 TMDB Access Token (masked by default with eye toggle)
+        const renderTmdbKey = renderSecretInputSetting("SaturnNodes.🖼️ Visual Loaders.03_TMDBApiKey", "TMDB Access Token");
         app.ui.settings.addSetting({
             id: "SaturnNodes.🖼️ Visual Loaders.03_TMDBApiKey",
             name: "TMDB Access Token",
-            type: "text",
+            type: renderTmdbKey,
+            render: renderTmdbKey,
             defaultValue: getInitialSetting("SaturnNodes.🖼️ Visual Loaders.03_TMDBApiKey", ""),
             tooltip: "Optional. Accepts TMDB v3 API keys or TMDB v4 Read Access Tokens (eyJ...). Used for actor and media preview image lookup. Whitespace is automatically stripped.",
             onChange(value) {
@@ -1868,6 +2106,15 @@ app.registerExtension({
             tooltip: "Snapshots prompt text, LoRA selections and node inputs when you click Queue (or when a batch is queued behind an in-flight submission), so edits made while ComfyUI is still loading cannot corrupt already queued prompts. Random seeds continue to randomize."
         });
 
+        // 8.3 Tab-Safe Click-Time Batch Submission (Default: false)
+        app.ui.settings.addSetting({
+            id: "SaturnNodes.🎨 Batch Queue.03_TabSafeBatchSubmission",
+            name: "Tab-Safe Click-Time Batch Submission",
+            type: "boolean",
+            defaultValue: getInitialSetting("SaturnNodes.🎨 Batch Queue.03_TabSafeBatchSubmission", false),
+            tooltip: "Snapshots the workflow once the instant you click Run for multi-item batches (x10, x100) and submits all items directly from that frozen snapshot (stepping randomize/increment/decrement seeds per item). Lets you switch workflow tabs or edit the canvas immediately without ComfyUI aborting the remaining items."
+        });
+
         // =========================================================================
         // GROUP: 🛡️ Security
         // =========================================================================
@@ -1882,6 +2129,53 @@ app.registerExtension({
             onChange(value) {
                 postSaturnNodesSettings({ enable_local_file_execution: value ? "true" : "false" });
             }
+        });
+
+        // 9.2 Monitor Remote (Non-Localhost) Connections (Default Enabled)
+        app.ui.settings.addSetting({
+            id: "SaturnNodes.🛡️ Security.02_MonitorRemoteConnections",
+            name: "Log Remote (Non-Localhost) Connections",
+            type: "boolean",
+            defaultValue: getInitialSetting("SaturnNodes.🛡️ Security.02_MonitorRemoteConnections", true),
+            tooltip: "Logs any HTTP or WebSocket connection originating from a non-localhost IP address to ComfyUI/user/default/SaturnNodes/remote_connections.jsonl (observation only; does not block).",
+            onChange(value) {
+                postSaturnNodesSettings({ enable_remote_access_monitor: value ? "true" : "false" });
+            }
+        });
+
+        // 9.3 Notify on Remote Connections (Default Enabled)
+        app.ui.settings.addSetting({
+            id: "SaturnNodes.🛡️ Security.03_NotifyRemoteConnections",
+            name: "Notify on Remote Connections",
+            type: "boolean",
+            defaultValue: getInitialSetting("SaturnNodes.🛡️ Security.03_NotifyRemoteConnections", true),
+            tooltip: "Shows a warning toast in local ComfyUI tabs and an OS system tray notification (when tray icon is active) whenever a non-localhost IP connects (rate-limited per IP).",
+            onChange(value) {
+                postSaturnNodesSettings({ notify_remote_connections: value ? "true" : "false" });
+            }
+        });
+
+        // 9.4 View Remote Connections Log Button
+        const renderViewRemoteLogBtn = () => {
+            const wrap = document.createElement("div");
+            wrap.className = "saturnnodes-settings-btn-wrap";
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "saturnnodes-settings-btn";
+            btn.textContent = "View Remote Connections Log";
+            btn.onclick = () => {
+                window.dispatchEvent(new CustomEvent("saturnnodes:open-remote-connections"));
+            };
+            wrap.appendChild(btn);
+            return wrap;
+        };
+        app.ui.settings.addSetting({
+            id: "SaturnNodes.🛡️ Security.04_ViewRemoteConnections",
+            name: "Remote Connections Log",
+            type: renderViewRemoteLogBtn,
+            render: renderViewRemoteLogBtn,
+            defaultValue: "",
+            tooltip: "Opens a local-only viewer listing every non-localhost IP, hostname, browser/device, and recent request recorded."
         });
 
         // =========================================================================
@@ -1994,7 +2288,7 @@ function setupSettingsFooterObserver() {
             <div style="display: flex; align-items: center; gap: 8px;">
                 <span style="font-size: 16px;">🪐</span>
                 <span style="font-weight: 600; color: #e4e4e7;">ComfyUI-SaturnNodes</span>
-                <span style="font-size: 11px; padding: 2px 7px; border-radius: 4px; background: rgba(180, 140, 95, 0.18); color: #decbb2; border: 1px solid rgba(180, 140, 95, 0.35);">v2.7.0 (dev)</span>
+                <span style="font-size: 11px; padding: 2px 7px; border-radius: 4px; background: rgba(180, 140, 95, 0.18); color: #decbb2; border: 1px solid rgba(180, 140, 95, 0.35);">v2.6.4-beta.1</span>
             </div>
             <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
                 <a href="https://github.com/KOFiblto/ComfyUI-SaturnNodes" target="_blank" rel="noopener noreferrer" style="color: #decbb2; text-decoration: underline; text-decoration-color: rgba(222, 203, 178, 0.4); text-underline-offset: 3px; font-weight: 500; font-size: 12px; display: inline-flex; align-items: center; gap: 4px; padding: 4px 10px; border-radius: 6px; background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.12); transition: all 0.2s ease;" onmouseover="this.style.color='#ffffff'; this.style.background='rgba(255,255,255,0.12)'; this.style.borderColor='rgba(255,255,255,0.25)';" onmouseout="this.style.color='#decbb2'; this.style.background='rgba(255,255,255,0.05)'; this.style.borderColor='rgba(255,255,255,0.12)';">
@@ -2012,8 +2306,10 @@ function setupSettingsFooterObserver() {
     }
 
     function updateFooter() {
-        const dialog = document.querySelector('.p-dialog[role="dialog"]') ||
-                       document.querySelector('.comfy-settings-dialog');
+        const dialog = document.querySelector('[data-testid="settings-dialog"]') ||
+                       document.querySelector('.p-dialog[role="dialog"]') ||
+                       document.querySelector('.comfy-settings-dialog') ||
+                       document.querySelector('[role="dialog"]');
         const existingFooter = document.querySelector(".saturnnodes-settings-footer");
 
         if (!dialog) {
@@ -2063,13 +2359,17 @@ function setupSettingsFooterObserver() {
 
     try {
         // Shallow body observer (settings dialog mounts/unmounts as a direct child);
-        // deep subtree observation fired this callback for every DOM mutation in the
-        // whole app. The 500ms interval below remains as the catch-all.
+        // only run updateFooter when a dialog is open or was just closed — no 500ms poll!
         const observer = new MutationObserver(() => {
             updateFooter();
         });
         observer.observe(document.body, { childList: true, subtree: false });
     } catch (_) {}
 
-    setInterval(updateFooter, 500);
+    // Lightweight 2s fallback only while a settings dialog is actually mounted
+    setInterval(() => {
+        if (document.querySelector('[data-testid="settings-dialog"], [role="dialog"]')) {
+            updateFooter();
+        }
+    }, 2000);
 }

@@ -394,6 +394,7 @@ Cards are plain JSON files with an optional sidecar image, stored in `ComfyUI/us
 - **`folder_position`** (`COMBO`, *Advanced*): `Folders First` or `Root Presets First`.
 - **`display_mode`** (`COMBO`, *Advanced*): `Scrollable` (fixed height grid) or `Show All` (taller node). Hidden in the UI and driven by the **Scroll / Show All** buttons.
 - **`text`** (`STRING`, optional input socket): The prompt text scanned for trigger words. While it carries text, detection is active and the clicked selection is ignored; when it is empty or unconnected, the clicked cards are used instead.
+- **`match_index`** (`INT`, optional, *Advanced*, default `0`): When detecting from `text` with `match_all` disabled, selects which distinct matched character to return by appearance order (`0` = 1st character in prompt, `1` = 2nd, `2` = 3rd, etc.). Emits empty outputs if fewer characters match — ideal for multi-character workflows without needing `MultiTextReplacer` stripping nodes.
 
 #### Outputs
 - **`loras`** (`SATURN_LORA_STACK`): The resolved LoRA stack, with per-entry model/clip strength.
@@ -531,6 +532,13 @@ Configure options directly under ComfyUI Settings (⚙ gear icon):
   - **In-between Infiltration Detection:** If a different prompt is queued in-between items of a batch, the interrupted batch maintains its open line ends without false curves, while the inserted item is highlighted with its own bracket.
   - **Works Standalone or with PersistentQueue:** Operates client-side via `localStorage` when standalone, and syncs with `PersistentQueue` to retain batch relationships after server restarts.
 - **`Batch Graph Snapshot Guard`** (`boolean`, *Default: true*): Snapshots prompt text, LoRA selections and node inputs when you click Queue (including batches queued behind an in-flight submission), ensuring later canvas edits do not mutate queued prompts. Random seeds continue to randomize.
+- **`Tab-Safe Click-Time Batch Submission`** (`boolean`, *Default: false*): Snapshots the workflow once the instant you click Run for multi-item batches (`×10`, `×100`) and submits every item directly from that frozen snapshot (stepping `randomize`/`increment`/`decrement` seeds per item), so you can switch workflow tabs or edit the canvas immediately without ComfyUI aborting the remaining items.
+</details>
+
+<details>
+<summary><b>🎨 UI Tweaks</b></summary>
+
+- **`Full-Width Workflow Tabs`** (`boolean`, *Default: true*): Expands top workflow tabs so the full workflow filename is visible whenever space permits, and shrinks/truncates them smoothly only when too many tabs are open.
 </details>
 
 <details>
@@ -538,6 +546,9 @@ Configure options directly under ComfyUI Settings (⚙ gear icon):
 
 - **`Allow Local File Execution`** (`boolean`, *Default: false*): Master toggle controlling whether the *Run Local File* node is permitted to execute local scripts or executables. Disabled by default for operator safety.
 - **Strict Confinement**: Execution is strictly limited to the `ComfyUI/scripts/` directory. Absolute paths and directory traversal (`..`) are permanently blocked.
+- **`Log Remote (Non-Localhost) Connections`** (`boolean`, *Default: true*): Observes incoming HTTP and WebSocket requests and logs any non-localhost IP to `ComfyUI/user/default/SaturnNodes/remote_connections.jsonl` with async reverse-DNS hostname lookup (observation only; does not block).
+- **`Notify on Remote Connections`** (`boolean`, *Default: true*): Shows a warning toast in local ComfyUI browser tabs and an OS system tray notification (when the tray icon is running) whenever a non-localhost IP connects, rate-limited per IP (60s cooldown).
+- **`Remote Connections Log`** (*Button: `View Remote Connections Log`*): Opens a local-only viewer showing unique remote IPs, hostnames, client/browser summaries, hit counts, and recent activity.
 </details>
 
 <details>

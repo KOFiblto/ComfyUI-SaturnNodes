@@ -85,9 +85,18 @@ class FloatingLatentDock {
             } catch (_) {}
         }
         // Manually toggling the dock on always reveals it, even when the
-        // current idle mode would normally keep it hidden.
-        if (val) this.idleHidden = false;
+        // current idle mode would normally keep it hidden, and immediately
+        // repaints the latest available preview/final image so it is never stale.
+        if (val) {
+            this.idleHidden = false;
+            const latest = this.currentImg || PreviewManager.latestImage;
+            if (latest) {
+                this.currentImg = latest;
+                this.renderImageToDock(latest);
+            }
+        }
         this.updateVisibility();
+        if (val) this.requestPositionUpdate();
     }
 
     getSetting(id, defaultVal) {
@@ -345,12 +354,15 @@ class FloatingLatentDock {
 
             .saturn-dock-body {
                 position: relative;
+                flex: 1 1 0%;
                 width: 100%;
                 height: 100%;
+                min-width: 0;
+                min-height: 0;
                 box-sizing: border-box;
                 display: flex;
-                align-items: center;
-                justify-content: center;
+                align-items: flex-end;
+                justify-content: flex-end;
                 background: #09090b;
                 overflow: hidden;
             }
@@ -371,6 +383,11 @@ class FloatingLatentDock {
             }
 
             .saturn-dock-placeholder {
+                position: absolute;
+                inset: 0;
+                width: 100%;
+                height: 100%;
+                box-sizing: border-box;
                 display: flex;
                 flex-direction: column;
                 align-items: center;
@@ -489,6 +506,7 @@ class FloatingLatentDock {
 
         this.canvasEl = document.createElement("canvas");
         this.canvasEl.className = "saturn-dock-canvas";
+        this.canvasEl.style.display = "none";
         this.canvasEl.style.display = "none";
         this.canvasEl.title = "Click to inspect in Lightbox";
         this.canvasEl.onclick = (e) => {

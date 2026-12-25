@@ -3,7 +3,7 @@ import sys
 from aiohttp import web
 from server import PromptServer
 
-__version__ = "2.7.0"
+__version__ = "2.6.4-beta.1"
 
 from .nodes.queue_control import (
     setup_queue_control_routes,
@@ -36,6 +36,7 @@ from .nodes.text_split import SaturnTextSplit
 from .nodes.local_runner import RunLocalFileNode, setup_local_runner_routes
 from .nodes.stereogram import SaturnStereo3D
 from .nodes.character_presets import CharacterPresetPicker, ApplyCharacterLoRAs
+from .nodes.network_monitor import install_network_monitor
 from .nodes.utils import (
     get_saturnnodes_user_dir,
     get_env_setting,
@@ -330,6 +331,8 @@ async def get_settings(request):
         "image_loader_metadata_limit": _env_int("IMAGE_LOADER_METADATA_LIMIT", 128),
         "enable_process_management": _env_bool("ALLOW_PROCESS_MANAGEMENT", False),
         "enable_local_file_execution": _env_bool("ENABLE_LOCAL_FILE_EXECUTION", False),
+        "enable_remote_access_monitor": _env_bool("ENABLE_REMOTE_ACCESS_MONITOR", True),
+        "notify_remote_connections": _env_bool("NOTIFY_REMOTE_CONNECTIONS", True),
         "clear_prompt_iterator_on_launch": _env_bool("CLEAR_PROMPT_ITERATOR_ON_LAUNCH", False)
     })
 
@@ -360,6 +363,8 @@ async def save_settings(request):
         restored_state = _clean_env_val(data.get("persistent_queue_restored_state"))
         enable_process_management = _clean_env_val(data.get("enable_process_management"))
         enable_local_file_execution = _clean_env_val(data.get("enable_local_file_execution"))
+        enable_remote_access_monitor = _clean_env_val(data.get("enable_remote_access_monitor"))
+        notify_remote_connections = _clean_env_val(data.get("notify_remote_connections"))
         persistent_queue_max_retries = _clean_env_val(data.get("persistent_queue_max_retries"))
         persist_pause_state = _clean_env_val(data.get("persist_pause_state"))
         restore_assets_recursive = _clean_env_val(data.get("restore_assets_recursive"))
@@ -391,6 +396,8 @@ async def save_settings(request):
         has_restored_state = False
         has_process_mgmt = False
         has_local_file_exec = False
+        has_remote_monitor = False
+        has_remote_notify = False
         has_pq_retries = False
         has_persist_pause = False
         has_restore_recursive = False
@@ -446,6 +453,12 @@ async def save_settings(request):
             elif line.strip().startswith("ENABLE_LOCAL_FILE_EXECUTION=") and enable_local_file_execution is not None:
                 new_lines.append(f"ENABLE_LOCAL_FILE_EXECUTION={enable_local_file_execution}\n")
                 has_local_file_exec = True
+            elif line.strip().startswith("ENABLE_REMOTE_ACCESS_MONITOR=") and enable_remote_access_monitor is not None:
+                new_lines.append(f"ENABLE_REMOTE_ACCESS_MONITOR={enable_remote_access_monitor}\n")
+                has_remote_monitor = True
+            elif line.strip().startswith("NOTIFY_REMOTE_CONNECTIONS=") and notify_remote_connections is not None:
+                new_lines.append(f"NOTIFY_REMOTE_CONNECTIONS={notify_remote_connections}\n")
+                has_remote_notify = True
             elif line.strip().startswith("PERSISTENT_QUEUE_MAX_RETRIES=") and persistent_queue_max_retries is not None:
                 new_lines.append(f"PERSISTENT_QUEUE_MAX_RETRIES={persistent_queue_max_retries}\n")
                 has_pq_retries = True
@@ -499,6 +512,10 @@ async def save_settings(request):
             new_lines.append(f"ALLOW_PROCESS_MANAGEMENT={enable_process_management}\n")
         if not has_local_file_exec and enable_local_file_execution is not None:
             new_lines.append(f"ENABLE_LOCAL_FILE_EXECUTION={enable_local_file_execution}\n")
+        if not has_remote_monitor and enable_remote_access_monitor is not None:
+            new_lines.append(f"ENABLE_REMOTE_ACCESS_MONITOR={enable_remote_access_monitor}\n")
+        if not has_remote_notify and notify_remote_connections is not None:
+            new_lines.append(f"NOTIFY_REMOTE_CONNECTIONS={notify_remote_connections}\n")
         if not has_pq_retries and persistent_queue_max_retries is not None:
             new_lines.append(f"PERSISTENT_QUEUE_MAX_RETRIES={persistent_queue_max_retries}\n")
         if not has_persist_pause and persist_pause_state is not None:
@@ -548,6 +565,10 @@ async def save_settings(request):
             os.environ["ALLOW_PROCESS_MANAGEMENT"] = str(enable_process_management)
         if enable_local_file_execution is not None:
             os.environ["ENABLE_LOCAL_FILE_EXECUTION"] = str(enable_local_file_execution)
+        if enable_remote_access_monitor is not None:
+            os.environ["ENABLE_REMOTE_ACCESS_MONITOR"] = str(enable_remote_access_monitor)
+        if notify_remote_connections is not None:
+            os.environ["NOTIFY_REMOTE_CONNECTIONS"] = str(notify_remote_connections)
         if restore_assets_count is not None:
             os.environ["RESTORE_ASSETS_COUNT"] = str(restore_assets_count)
         if clear_prompt_iterator_on_launch is not None:
@@ -714,5 +735,12 @@ async def export_debug_profile(request):
         return web.json_response(debug_profile)
     except Exception as e:
         return web.json_response({"error": str(e)}, status=500)
+
+
+# Install remote (non-localhost) connection monitor middleware & local-only log routes
+try:
+    install_network_monitor(prompt_server=PromptServer.instance, tray_manager=tray_manager)
+except Exception as _netmon_err:
+    print(f"[SaturnNodes Network] Could not initialize remote connection monitor: {_netmon_err}")
 
 

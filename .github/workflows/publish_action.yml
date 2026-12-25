@@ -14,7 +14,20 @@ jobs:
     steps:
     - name: Checkout repository
       uses: actions/checkout@v4
+    - name: Check if version is pre-release
+      id: ver
+      run: |
+        python - <<'PY'
+        import os, tomllib
+        with open("pyproject.toml", "rb") as handle:
+            version = tomllib.load(handle)["project"]["version"]
+        is_pre = "true" if "-" in version else "false"
+        print(f"Version: {version} (is_prerelease={is_pre})")
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+            out.write(f"is_prerelease={is_pre}\n")
+        PY
     - name: Verify registry token
+      if: steps.ver.outputs.is_prerelease != 'true'
       env:
         REGISTRY_ACCESS_TOKEN: ${{ secrets.REGISTRY_ACCESS_TOKEN }}
       run: |
@@ -23,10 +36,12 @@ jobs:
           exit 1
         fi
     - name: Publish Custom Node
+      if: steps.ver.outputs.is_prerelease != 'true'
       uses: Comfy-Org/publish-node-action@main
       with:
         personal_access_token: ${{ secrets.REGISTRY_ACCESS_TOKEN }}
     - name: Attach CHANGELOG section to the published version
+      if: steps.ver.outputs.is_prerelease != 'true'
       env:
         REGISTRY_ACCESS_TOKEN: ${{ secrets.REGISTRY_ACCESS_TOKEN }}
       run: |

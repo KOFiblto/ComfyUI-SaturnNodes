@@ -132,7 +132,7 @@ const app = {
     graph: { getNodeById: () => null },
     queueItems: [],
     processingQueue: false,
-    extensionManager: { setting: { get: () => true } },
+    extensionManager: { setting: { get: (id) => id !== "SaturnNodes.🎨 Batch Queue.03_TabSafeBatchSubmission" } },
     registerExtension(candidate) {
         extension.setup = candidate.setup;
     },

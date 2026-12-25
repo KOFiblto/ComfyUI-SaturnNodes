@@ -1001,12 +1001,17 @@ def _trigger_match(text_lowered, trigger_lowered, match_mode):
     return text_lowered.find(trigger_lowered)
 
 
-def match_cards(text, cards, match_mode="Whole Word", case_sensitive=False, match_all=False):
+def match_cards(text, cards, match_mode="Whole Word", case_sensitive=False, match_all=False, match_index=0):
     """Find cards whose triggers appear in ``text``.
 
-    Every trigger of a card is checked, and the earliest hit is used. Matches
-    are ordered by their position in the text, so the first trigger written
-    wins when ``match_all`` is disabled.
+    Every trigger of a card is checked, preferring the earliest hit and
+    breaking ties by the longest trigger span. Matches are ordered by position
+    in the text (longest trigger first at the same start), and overlapping
+    spans are suppressed so a shorter sub-trigger (e.g. ``Emma Watson``)
+    cannot shadow or double-match a longer trigger (e.g. ``Emma Watson Young``
+    or ``Young Emma Watson``). When ``match_all`` is disabled, ``match_index``
+    selects which matched character to return (or ``[]`` if fewer distinct
+    characters matched).
     """
     if not text:
         return []
@@ -1016,22 +1021,42 @@ def match_cards(text, cards, match_mode="Whole Word", case_sensitive=False, matc
         triggers = card.get("triggers")
         if not triggers:
             triggers = [card.get("trigger") or ""]
-        best = -1
+        best_start = -1
+        best_len = 0
         for trigger in triggers:
             trigger = str(trigger or "").strip()
             if not trigger:
                 continue
             needle = trigger if case_sensitive else trigger.lower()
             index = _trigger_match(haystack, needle, match_mode)
-            if index >= 0 and (best < 0 or index < best):
-                best = index
-        if best >= 0:
-            hits.append((best, card["id"], card))
-    hits.sort(key=lambda item: (item[0], item[1]))
-    matched = [card for _, _, card in hits]
+            tlen = len(needle)
+            if index >= 0 and (
+                best_start < 0
+                or index < best_start
+                or (index == best_start and tlen > best_len)
+            ):
+                best_start = index
+                best_len = tlen
+        if best_start >= 0:
+            hits.append((best_start, best_start + best_len, best_len, card["id"], card))
+    # Earliest start first; at the same start, longest trigger wins.
+    hits.sort(key=lambda item: (item[0], -item[2], item[3]))
+    matched = []
+    accepted_spans = []
+    for start, end, _tlen, _cid, card in hits:
+        if any(start < a_end and end > a_start for a_start, a_end in accepted_spans):
+            continue
+        accepted_spans.append((start, end))
+        matched.append(card)
     if not matched:
         return []
-    return matched if match_all else [matched[0]]
+    if match_all:
+        return matched
+    try:
+        idx = max(0, int(match_index or 0))
+    except (TypeError, ValueError):
+        idx = 0
+    return [matched[idx]] if idx < len(matched) else []
 
 
 def _load_cycle_state():
@@ -1299,6 +1324,17 @@ class CharacterPresetPicker:
             },
             "optional": {
                 "text": ("STRING", {"forceInput": True}),
+                "match_index": (
+                    "INT",
+                    {
+                        "default": 0,
+                        "min": 0,
+                        "max": 64,
+                        "step": 1,
+                        "advanced": True,
+                        "tooltip": "0-based index of the matched character when detecting from text with match_all disabled (0 = 1st character in prompt, 1 = 2nd, 2 = 3rd, etc.). Emits empty outputs if fewer characters match.",
+                    },
+                ),
             },
             "hidden": {
                 "_selected_presets": ("STRING", {"default": "[]"}),
@@ -1342,6 +1378,7 @@ class CharacterPresetPicker:
         display_mode="Scrollable",
         content_alignment="Left Aligned",
         text="",
+        match_index=0,
         _selected_presets="[]",
         _scrape_on_new="true",
         unique_id="default",
@@ -1354,7 +1391,7 @@ class CharacterPresetPicker:
         has_text = bool((text or "").strip())
 
         if has_text:
-            chosen = match_cards(text, cards, match_mode, case_sensitive, match_all)
+            chosen = match_cards(text, cards, match_mode, case_sensitive, match_all, match_index=match_index)
             if not chosen:
                 status = "no-match"
         else:

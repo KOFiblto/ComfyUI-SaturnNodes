@@ -217,6 +217,18 @@ class TrayIconManager:
             except Exception as e:
                 print(f"[SaturnNodes] Error updating system tray status: {e}")
 
+    def notify(self, title, message):
+        with self._lock:
+            if not self._is_running or self._icon is None:
+                return False
+            try:
+                if hasattr(self._icon, "notify"):
+                    self._icon.notify(str(message), str(title))
+                    return True
+            except Exception as e:
+                print(f"[SaturnNodes] System tray notification error: {e}")
+            return False
+
     def set_enabled(self, enabled):
         if enabled:
             if not self._is_running:
