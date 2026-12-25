@@ -5,6 +5,11 @@ All notable changes to `ComfyUI-SaturnNodes` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.7.0] - Unreleased
+
+### Removed
+- **Visual Image Loader**: Removed `VisualImageLoader` node, its frontend browser, and `IMAGE_LOADER_METADATA_LIMIT` (prompt extraction for Copy Prompt moved to lightweight `nodes/prompt_metadata.py`).
+
 ## [2.6.4-beta.1] - 2026-12-25
 
 > **Interim Pre-Release Snapshot:** This beta captures features implemented since `v2.6.3` as a last-known checkpoint before the upcoming `v2.7.0` cleanup, bugfix, and security overhaul. It is **not** marked as the latest stable release — stick with `v2.6.3` or wait for `v2.7.0`.

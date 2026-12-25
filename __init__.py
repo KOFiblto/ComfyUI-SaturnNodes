@@ -3,7 +3,7 @@ import sys
 from aiohttp import web
 from server import PromptServer
 
-__version__ = "2.6.4-beta.1"
+__version__ = "2.7.0"
 
 from .nodes.queue_control import (
     setup_queue_control_routes,
