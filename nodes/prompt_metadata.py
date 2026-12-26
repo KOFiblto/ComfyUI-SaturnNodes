@@ -62,6 +62,10 @@ def trace_positive_prompt_from_graph(prompt_data):
     visited = set()
     found_texts = []
 
+    def _is_batch_source(ctype):
+        low = str(ctype or "").lower()
+        return "iterator" in low or "promptqueue" in low or "promptcounter" in low
+
     def walk(nid):
         if not nid or nid in visited:
             return
@@ -74,17 +78,20 @@ def trace_positive_prompt_from_graph(prompt_data):
         if not isinstance(inputs, dict):
             return
 
-        # Avoid swallowing massive multiline prompt-batch lists from iterator nodes.
-        is_iterator = "iterator" in ctype.lower() or "promptqueue" in ctype.lower()
-        if not is_iterator:
-            for tkey in ("text", "prompt", "text_g", "text_l", "text_positive", "positive_prompt", "value", "string"):
-                val = inputs.get(tkey)
-                if isinstance(val, str) and val.strip():
-                    s = val.strip()
-                    if s not in found_texts:
-                        found_texts.append(s)
-                elif isinstance(val, list) and len(val) > 0:
-                    walk(str(val[0]))
+        # Never read or traverse upstream through multiline batch-prompt nodes
+        # (PromptQueueIterator / PromptCounter): they hold the whole queue list,
+        # not the single prompt popped for this image.
+        if _is_batch_source(ctype):
+            return
+
+        for tkey in ("text", "prompt", "text_g", "text_l", "text_positive", "positive_prompt", "value", "string"):
+            val = inputs.get(tkey)
+            if isinstance(val, str) and val.strip():
+                s = val.strip()
+                if s not in found_texts:
+                    found_texts.append(s)
+            elif isinstance(val, list) and len(val) > 0:
+                walk(str(val[0]))
 
         for in_name, in_val in inputs.items():
             if isinstance(in_val, list) and len(in_val) > 0:
@@ -100,19 +107,17 @@ def trace_positive_prompt_from_graph(prompt_data):
     if found_texts:
         return "\n".join(found_texts)[:MAX_EXTRACTED_PROMPT_CHARS]
 
-    # Fallback: scan text/CLIPTextEncode nodes while skipping negative nodes.
+    # Fallback: scan text/CLIPTextEncode nodes while skipping negative and batch-source nodes.
     for ndata in prompt_data.values():
         if not isinstance(ndata, dict):
             continue
         ctype = str(ndata.get("class_type", ""))
-        if "negative" in ctype.lower():
+        if "negative" in ctype.lower() or _is_batch_source(ctype):
             continue
         inputs = ndata.get("inputs", {})
         if not isinstance(inputs, dict):
             continue
         if any(k in ctype for k in ("CLIPTextEncode", "Text", "Prompt")):
-            if "iterator" in ctype.lower():
-                continue
             for tkey in ("text", "prompt", "text_g", "text_l"):
                 val = inputs.get(tkey)
                 if isinstance(val, str) and len(val.strip()) > 1:
@@ -141,19 +146,15 @@ def extract_metadata_from_image(filepath):
             except Exception:
                 pass
 
-            prompt_str = info.get("prompt")
-            if prompt_str:
-                try:
-                    prompt_data = json.loads(prompt_str) if isinstance(prompt_str, str) else prompt_str
-                    positive_prompt = trace_positive_prompt_from_graph(prompt_data)
-                except Exception:
-                    pass
-
-            if not positive_prompt and "parameters" in info:
+            # 1. Prefer runtime-evaluated A1111/Image Saver parameters first:
+            #    they capture the exact single prompt used for this image even
+            #    when the workflow uses PromptQueueIterator, wildcards, or replacers.
+            if "parameters" in info:
                 parameters = info.get("parameters", "")
                 if parameters:
                     positive_prompt = parse_positive_from_parameters(parameters)
 
+            # 2. Check EXIF UserComment (JPEG / WebP A1111 parameters) before static graph.
             if not positive_prompt and "exif" in info:
                 exif_data = info.get("exif")
                 if exif_data:
@@ -165,6 +166,16 @@ def extract_metadata_from_image(filepath):
                             if isinstance(parameters, bytes):
                                 parameters = parameters.decode("utf-8", errors="ignore")
                             positive_prompt = parse_positive_from_parameters(parameters)
+                    except Exception:
+                        pass
+
+            # 3. Fall back to tracing the ComfyUI API prompt graph.
+            if not positive_prompt:
+                prompt_str = info.get("prompt")
+                if prompt_str:
+                    try:
+                        prompt_data = json.loads(prompt_str) if isinstance(prompt_str, str) else prompt_str
+                        positive_prompt = trace_positive_prompt_from_graph(prompt_data)
                     except Exception:
                         pass
     except Exception as exc:

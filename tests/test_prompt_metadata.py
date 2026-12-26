@@ -62,6 +62,28 @@ class TestPromptMetadata(unittest.TestCase):
         # Missing file returns clean empty tuple
         self.assertEqual(extract_metadata_from_image(os.path.join(self.temp_dir, "missing.png")), ("", 0, 0))
 
+    def test_parameters_takes_priority_over_batch_graph_and_iterator_does_not_traverse_prompt_counter(self):
+        graph = {
+            "1": {"class_type": "PromptCounter", "inputs": {"text": "1) First prompt\n\n2) Second prompt\n\n3) Third prompt"}},
+            "2": {"class_type": "PromptQueueIterator", "inputs": {"prompt": ["1", 0]}},
+            "3": {"class_type": "MultiTextReplacer", "inputs": {"text": ["2", 0], "find": "%char%", "replace": "Alice"}},
+            "4": {"class_type": "CLIPTextEncode", "inputs": {"text": ["3", 0]}},
+            "5": {"class_type": "KSampler", "inputs": {"positive": ["4", 0]}},
+        }
+        # Graph tracing alone must stop at PromptQueueIterator and NOT leak PromptCounter's batch list.
+        self.assertEqual(trace_positive_prompt_from_graph(graph), "")
+
+        # When both parameters and prompt graph exist, runtime parameters wins!
+        png_path = os.path.join(self.temp_dir, "batch_output.png")
+        meta = PngInfo()
+        meta.add_text("prompt", json.dumps(graph))
+        meta.add_text("parameters", "2) Second prompt\nNegative prompt: \nSteps: 8, Sampler: Euler")
+        Image.new("RGB", (64, 64), color=(10, 20, 30)).save(png_path, pnginfo=meta)
+
+        prompt, w, h = extract_metadata_from_image(png_path)
+        self.assertEqual(prompt, "2) Second prompt")
+        self.assertEqual((w, h), (64, 64))
+
 
 if __name__ == "__main__":
     unittest.main()

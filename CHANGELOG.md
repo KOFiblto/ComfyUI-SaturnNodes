@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Stealth Queue Counter Tray Icon**: Optional second, independent OS system tray icon (`ENABLE_QUEUE_COUNTER_TRAY=false` by default) rendering only the live count of remaining tasks (`running + queued`) on a transparent background with no menu, click action, or ComfyUI-identifying tooltip.
 
 ### Fixed
+- **Copy Prompt Single-Prompt Extraction (Batch / Iterator Workflows)**: Prioritized runtime-evaluated A1111/`Image Saver` `parameters` (and EXIF `UserComment`) ahead of static ComfyUI `prompt` graph tracing in `nodes/prompt_metadata.py`, and stopped graph traversal at `PromptQueueIterator` / `PromptCounter` nodes in both `prompt_metadata.py` and `web/js/copy_prompt.js` so Copy Prompt returns only the single prompt generated for that image rather than the entire multi-prompt input batch.
 - **Windows 11 Tray Icon Taskbar Pinning**: Added deterministic Win32 `NIF_GUID` (`guidItem`) and fixed `uID` identifiers to `pystray` tray icons on Windows so Windows 11 remembers pinned taskbar positions permanently across ComfyUI restarts instead of resetting icons into the hidden overflow menu.
 
 ## [2.7.0] - 2026-12-26

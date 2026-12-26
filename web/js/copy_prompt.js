@@ -148,11 +148,17 @@ async function extractPromptFromImageUrl(imgSrc) {
                     const visited = new Set();
                     const texts = [];
 
+                    const isBatchSource = (ct) => {
+                        const low = String(ct || "").toLowerCase();
+                        return low.includes("iterator") || low.includes("promptqueue") || low.includes("promptcounter");
+                    };
+
                     function walk(nid) {
                         if (!nid || visited.has(nid)) return;
                         visited.add(nid);
                         const ndata = promptData[nid];
                         if (!ndata || typeof ndata !== "object") return;
+                        if (isBatchSource(ndata.class_type)) return;
                         const inputs = ndata.inputs || {};
 
                         for (const tkey of ["text", "prompt", "text_g", "text_l", "text_positive", "positive_prompt", "value", "string"]) {
@@ -182,9 +188,10 @@ async function extractPromptFromImageUrl(imgSrc) {
 
                     if (texts.length) return texts.join("\n");
 
-                    // Fallback: search all text / prompt nodes
+                    // Fallback: search all text / prompt nodes (skipping negative and batch sources)
                     for (const [nid, ndata] of Object.entries(promptData)) {
                         const ctype = ndata?.class_type || "";
+                        if (ctype.toLowerCase().includes("negative") || isBatchSource(ctype)) continue;
                         const inputs = ndata?.inputs || {};
                         if (ctype.includes("CLIPTextEncode") || ctype.includes("Text") || ctype.includes("Prompt")) {
                             for (const tkey of ["text", "prompt", "text_g", "text_l"]) {
