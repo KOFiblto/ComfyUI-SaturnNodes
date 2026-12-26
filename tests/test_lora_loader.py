@@ -6,22 +6,26 @@ import shutil
 import inspect
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_helper
 
 import nodes.lora_loader as lora_loader
 from nodes.lora_loader import (
-    select_a_lora,
-    save_lora_cycle_state,
-    load_lora_cycle_state,
+    FolderLoraLoader,
+    FolderLoraLoaderPretty,
+    VisualLoraLoader,
+    get_api_keys,
+    get_file_sha256_cached,
     increment_lora_usage,
     flush_lora_usage,
+    load_lora_cycle_state,
+    load_lora_for_models_with_metadata,
     load_usage_data,
     reset_lora_usage_file,
-    get_file_sha256_cached,
-    VisualLoraLoader,
+    save_lora_cycle_state,
+    select_a_lora,
 )
 
 
@@ -196,6 +200,182 @@ class TestLoraSelection(unittest.TestCase):
             os.utime(lora_file, (future, future))
             get_file_sha256_cached(lora_file)
             self.assertEqual(mock_hash.call_count, 2)
+
+    def test_ssrf_blocks_private_dns_and_loopback(self):
+        self.assertFalse(lora_loader.is_safe_external_image_url("http://127.0.0.1/a.jpg"))
+        self.assertFalse(lora_loader.is_safe_external_image_url("http://169.254.169.254/latest/meta-data"))
+        self.assertFalse(lora_loader.is_safe_external_image_url("file:///etc/passwd"))
+        # Hostname resolving to a private IP must be blocked (DNS rebinding/internal host).
+        with patch("nodes.lora_loader.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("10.0.0.5", 443))]):
+            self.assertFalse(lora_loader.is_safe_external_image_url("https://internal.example/img.jpg"))
+        # Hostname resolving to a public IP passes.
+        with patch("nodes.lora_loader.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 443))]):
+            self.assertTrue(lora_loader.is_safe_external_image_url("https://example.com/img.jpg"))
+
+    def test_redirect_handler_blocks_unsafe_redirect_and_strips_auth(self):
+        import urllib.request
+        import urllib.error
+        handler = lora_loader._SafeImageRedirectHandler()
+        req = urllib.request.Request(
+            "https://example.com/img.jpg",
+            headers={"Authorization": "Bearer secret-token", "Cookie": "sid=abc"},
+        )
+        with patch("nodes.lora_loader.is_safe_external_image_url", return_value=False):
+            with self.assertRaises(urllib.error.URLError):
+                handler.redirect_request(req, None, 302, "Found", {}, "http://127.0.0.1/secret")
+
+        with patch("nodes.lora_loader.is_safe_external_image_url", return_value=True):
+            redirected = handler.redirect_request(req, None, 302, "Found", {}, "https://cdn.example.com/img.jpg")
+            self.assertIsNotNone(redirected)
+            self.assertFalse(redirected.has_header("Authorization"))
+            self.assertFalse(redirected.has_header("Cookie"))
+
+    def test_download_image_bytes_sends_no_auth_and_checks_content_type(self):
+        captured = {}
+
+        class _FakeResp:
+            headers = {"Content-Type": "image/jpeg", "Content-Length": "4"}
+            def __init__(self):
+                self._sent = False
+            def read(self, _n=-1):
+                if self._sent:
+                    return b""
+                self._sent = True
+                return b"DATA"
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        class _FakeOpener:
+            def open(self, req, timeout=15):
+                captured["req"] = req
+                return _FakeResp()
+
+        with patch("nodes.lora_loader.is_safe_external_image_url", return_value=True), \
+             patch("nodes.lora_loader.urllib.request.build_opener", return_value=_FakeOpener()):
+            data = lora_loader._download_image_bytes("https://cdn.example.com/preview.jpg")
+        self.assertEqual(data, b"DATA")
+        self.assertFalse(captured["req"].has_header("Authorization"))
+
+    def test_load_lora_with_metadata_passes_metadata_and_caches(self):
+        lora_file = os.path.join(self.temp_dir, "demo.safetensors")
+        with open(lora_file, "wb") as f:
+            f.write(b"fake-weights")
+
+        state_dict = {"layer.weight": 1}
+        metadata = {"ss_network_module": "networks.lora", "modelspec.title": "Demo"}
+        mock_load_torch = MagicMock(return_value=(state_dict, metadata))
+        mock_apply = MagicMock(return_value=("M_OUT", "C_OUT"))
+        holder = FolderLoraLoader()
+
+        m1, c1 = load_lora_for_models_with_metadata(
+            "M", "C", lora_file, 0.8, 0.5,
+            load_torch_fn=mock_load_torch,
+            apply_lora_fn=mock_apply,
+            cache_holder=holder,
+        )
+        m2, c2 = load_lora_for_models_with_metadata(
+            "M", "C", lora_file, 0.4, 0.2,
+            load_torch_fn=mock_load_torch,
+            apply_lora_fn=mock_apply,
+            cache_holder=holder,
+        )
+
+        self.assertEqual((m1, c1), ("M_OUT", "C_OUT"))
+        self.assertEqual((m2, c2), ("M_OUT", "C_OUT"))
+        # Second call reuses cached (lora, metadata) without re-reading disk.
+        self.assertEqual(mock_load_torch.call_count, 1)
+        mock_load_torch.assert_called_once_with(lora_file, safe_load=True, return_metadata=True)
+        self.assertEqual(mock_apply.call_count, 2)
+        for call in mock_apply.call_args_list:
+            self.assertEqual(call.kwargs.get("lora_metadata"), metadata)
+
+    def test_load_lora_with_metadata_fallbacks_for_legacy_mocks(self):
+        lora_file = os.path.join(self.temp_dir, "legacy.safetensors")
+        with open(lora_file, "wb") as f:
+            f.write(b"fake")
+
+        # 1. load_torch_file without return_metadata kwarg + plain dict return
+        def legacy_load_torch(path, safe_load=False):
+            return {"w": 1}
+
+        apply_calls = []
+
+        def legacy_apply(model, clip, lora, sm, sc):
+            apply_calls.append((model, clip, lora, sm, sc))
+            return ("M1", "C1")
+
+        out = load_lora_for_models_with_metadata(
+            "M", "C", lora_file, 1.0, 1.0,
+            load_torch_fn=legacy_load_torch,
+            apply_lora_fn=legacy_apply,
+        )
+        self.assertEqual(out, ("M1", "C1"))
+        self.assertEqual(len(apply_calls), 1)
+
+        # 2. load_torch_file returns (sd, metadata), but apply_lora_fn rejects lora_metadata kwarg
+        out2 = load_lora_for_models_with_metadata(
+            "M", "C", lora_file, 1.0, 1.0,
+            load_torch_fn=lambda path, safe_load=False, return_metadata=False: ({"w": 2}, {"k": "v"}),
+            apply_lora_fn=legacy_apply,
+        )
+        self.assertEqual(out2, ("M1", "C1"))
+        self.assertEqual(len(apply_calls), 2)
+
+    def test_all_lora_loader_nodes_forward_lora_metadata(self):
+        lora_file = os.path.join(self.temp_dir, "char_alice_v1.safetensors")
+        with open(lora_file, "wb") as f:
+            f.write(b"weights")
+        rel_name = "chars/char_alice_v1.safetensors"
+        metadata = {"ss_output_name": "alice"}
+
+        mock_torch = MagicMock(return_value=({"w": 1}, metadata))
+        mock_apply = MagicMock(return_value=("M_LORA", "C_LORA"))
+
+        with patch("nodes.lora_loader.folder_paths.get_filename_list", return_value=[rel_name]), \
+             patch("nodes.lora_loader.folder_paths.get_full_path", return_value=lora_file), \
+             patch("nodes.lora_loader.load_torch_file", mock_torch), \
+             patch("nodes.lora_loader.comfy.sd.load_lora_for_models", mock_apply):
+            m, c, _ = FolderLoraLoader().load_lora("M", "C", "", rel_name, 0.9, 0.8)
+            self.assertEqual((m, c), ("M_LORA", "C_LORA"))
+
+            m, c, _ = FolderLoraLoaderPretty().load_lora("M", "C", "", "chars - Alice V1", 0.9, 0.8)
+            self.assertEqual((m, c), ("M_LORA", "C_LORA"))
+
+            m, c, _ = VisualLoraLoader().load_lora(
+                "M", "C", "", 0.9, 0.8,
+                _selected_lora=json.dumps(["chars - Alice V1"]),
+                _selection_mode="All",
+            )
+            self.assertEqual((m, c), ("M_LORA", "C_LORA"))
+
+        self.assertEqual(mock_apply.call_count, 3)
+        for call in mock_apply.call_args_list:
+            self.assertEqual(call.kwargs.get("lora_metadata"), metadata)
+
+    def test_get_api_keys_prefers_env_file_over_os_environ(self):
+        from nodes.utils import invalidate_env_settings_cache
+        env_path = os.path.join(self.temp_dir, ".env")
+        with open(env_path, "w", encoding="utf-8") as f:
+            f.write("CIVITAI_API_KEY=from_dotenv_civitai\nTMDB_API_KEY=from_dotenv_tmdb\n")
+        with patch("nodes.utils.get_saturnnodes_user_dir", return_value=self.temp_dir), \
+             patch.dict(os.environ, {"CIVITAI_API_KEY": "from_os_civitai", "TMDB_API_KEY": "from_os_tmdb"}):
+            invalidate_env_settings_cache()
+            try:
+                civitai, tmdb = get_api_keys()
+                self.assertEqual(civitai, "from_dotenv_civitai")
+                self.assertEqual(tmdb, "from_dotenv_tmdb")
+            finally:
+                invalidate_env_settings_cache()
+
+    def test_increment_lora_usage_uses_parse_env_bool(self):
+        with patch("nodes.lora_loader.get_env_setting", return_value="off"):
+            increment_lora_usage("folder/alpha_one.safetensors")
+            self.assertEqual(load_usage_data(), {})
+        with patch("nodes.lora_loader.get_env_setting", return_value="on"):
+            increment_lora_usage("folder/alpha_one.safetensors")
+            self.assertEqual(load_usage_data().get("One"), 1)
 
 
 if __name__ == "__main__":

@@ -19,21 +19,26 @@ import socket
 import threading
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 
 from aiohttp import web
 
 from .utils import (
+    atomic_write_text,
     get_env_setting,
     get_saturnnodes_user_dir,
     is_authenticated_local_request,
     is_local_request,
+    parse_env_bool,
 )
 
 USER_DIR = get_saturnnodes_user_dir()
 LOG_FILE = os.path.join(USER_DIR, "remote_connections.jsonl")
 
-# Guard against unbounded log growth on disk
+# Guard against unbounded log growth on disk and in memory
 MAX_LOG_ENTRIES = 2000
+MAX_TRACKED_IPS = 500
+COMPACT_EVERY_APPENDS = 500
 # Default seconds between alert notifications for the same remote IP
 DEFAULT_NOTIFY_COOLDOWN_SEC = 60.0
 # Paths that are noisy static assets; still counted on the IP summary, but
@@ -49,11 +54,11 @@ _NOISY_PREFIXES = (
 
 
 def is_monitor_enabled() -> bool:
-    return get_env_setting("ENABLE_REMOTE_ACCESS_MONITOR", "true").lower() == "true"
+    return parse_env_bool(get_env_setting("ENABLE_REMOTE_ACCESS_MONITOR", "true"), default=True)
 
 
 def is_notify_enabled() -> bool:
-    return get_env_setting("NOTIFY_REMOTE_CONNECTIONS", "true").lower() == "true"
+    return parse_env_bool(get_env_setting("NOTIFY_REMOTE_CONNECTIONS", "true"), default=True)
 
 
 def extract_client_ip(request) -> str:
@@ -89,10 +94,26 @@ class RemoteConnectionMonitor:
         self._ip_summary: dict[str, dict] = {}
         self._last_notify_ts: dict[str, float] = {}
         self._last_asset_log_ts: dict[str, float] = {}
+        self._loopback_sids: set[str] = set()
         self._recent_entries: deque = deque(maxlen=MAX_LOG_ENTRIES)
+        self._appends_since_compact = 0
+        self._compact_in_progress = False
+        self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="saturn_netmon")
         self._loaded = False
         self._prompt_server = None
         self._tray_manager = None
+
+    def register_loopback_sid(self, sid: str):
+        if sid and isinstance(sid, str):
+            with self._lock:
+                self._loopback_sids.add(sid)
+                if len(self._loopback_sids) > MAX_TRACKED_IPS:
+                    self._loopback_sids.pop()
+
+    @staticmethod
+    def _cap_dict(mapping: dict, max_size: int = MAX_TRACKED_IPS):
+        while len(mapping) > max_size:
+            mapping.pop(next(iter(mapping)), None)
 
     def attach_runtime(self, prompt_server=None, tray_manager=None):
         if prompt_server is not None:
@@ -138,6 +159,7 @@ class RemoteConnectionMonitor:
                 "last_method": entry.get("method", ""),
                 "user_agent": entry.get("user_agent", ""),
             }
+            self._cap_dict(self._ip_summary)
         else:
             cur["last_seen"] = ts
             cur["request_count"] = int(cur.get("request_count", 0)) + 1
@@ -166,11 +188,16 @@ class RemoteConnectionMonitor:
                 host = ""
             with self._lock:
                 self._dns_cache[ip] = host
+                self._cap_dict(self._dns_cache)
                 self._dns_pending.discard(ip)
                 if ip in self._ip_summary and host:
                     self._ip_summary[ip]["hostname"] = host
 
-        threading.Thread(target=_resolve, daemon=True).start()
+        try:
+            self._executor.submit(_resolve)
+        except Exception:
+            with self._lock:
+                self._dns_pending.discard(ip)
 
     def _append_log_entry(self, entry: dict):
         try:
@@ -179,27 +206,44 @@ class RemoteConnectionMonitor:
                 os.makedirs(parent, exist_ok=True)
             with open(self.log_file, "a", encoding="utf-8") as f:
                 f.write(json.dumps(entry, ensure_ascii=False) + "\n")
-            # Compact file occasionally if it grows well past MAX_LOG_ENTRIES
-            if len(self._recent_entries) >= MAX_LOG_ENTRIES:
-                self._compact_log_file()
+            self._appends_since_compact += 1
+            if (
+                len(self._recent_entries) >= MAX_LOG_ENTRIES
+                and self._appends_since_compact >= COMPACT_EVERY_APPENDS
+                and not self._compact_in_progress
+            ):
+                self._appends_since_compact = 0
+                self._compact_in_progress = True
+                snapshot = list(self._recent_entries)
+                self._executor.submit(self._compact_log_file, snapshot)
         except Exception as e:
             print(f"[SaturnNodes Network] Failed writing connection log: {e}")
 
-    def _compact_log_file(self):
+    def _compact_log_file(self, snapshot=None):
         try:
-            tmp = f"{self.log_file}.{os.getpid()}.{threading.get_ident()}.tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                for item in list(self._recent_entries):
-                    f.write(json.dumps(item, ensure_ascii=False) + "\n")
-            os.replace(tmp, self.log_file)
+            if snapshot is None:
+                with self._lock:
+                    snapshot = list(self._recent_entries)
+            content = "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in snapshot)
+            atomic_write_text(self.log_file, content)
         except Exception:
             pass
+        finally:
+            with self._lock:
+                self._compact_in_progress = False
 
     def record_request(self, request) -> dict | None:
         """Inspect a request; if remote (non-localhost), log & notify as needed."""
-        if not is_monitor_enabled():
-            return None
         if is_local_request(request):
+            path = str(getattr(request, "path", "") or "")
+            if path in ("/ws", "/api/ws"):
+                query = getattr(request, "query", None)
+                if query:
+                    cid = query.get("clientId")
+                    if cid:
+                        self.register_loopback_sid(str(cid))
+            return None
+        if not is_monitor_enabled():
             return None
 
         ip = extract_client_ip(request)
@@ -242,6 +286,7 @@ class RemoteConnectionMonitor:
                     should_write_row = False
                 else:
                     self._last_asset_log_ts[ip] = now
+                    self._cap_dict(self._last_asset_log_ts)
 
             if should_write_row:
                 self._recent_entries.append(entry)
@@ -250,6 +295,7 @@ class RemoteConnectionMonitor:
             last_notified = self._last_notify_ts.get(ip, 0.0)
             if is_new_ip or (now - last_notified) >= self.cooldown_sec:
                 self._last_notify_ts[ip] = now
+                self._cap_dict(self._last_notify_ts)
                 should_notify = True
 
         if should_notify:
@@ -267,13 +313,22 @@ class RemoteConnectionMonitor:
         method = entry.get("method", "GET")
         path = entry.get("path", "/")
 
-        # 1. Live WebSocket event for local ComfyUI browser tabs
+        # 1. Live WebSocket event strictly to verified loopback ComfyUI browser tabs
         server = self._prompt_server
         if server is not None and hasattr(server, "send_sync"):
-            try:
-                server.send_sync("saturnnodes_remote_connection", entry)
-            except Exception:
-                pass
+            sockets = getattr(server, "sockets", None)
+            with self._lock:
+                if isinstance(sockets, dict):
+                    # Prune disconnected sids and target only verified loopback ones
+                    self._loopback_sids.intersection_update(sockets.keys())
+                    target_sids = list(self._loopback_sids)
+                else:
+                    target_sids = list(self._loopback_sids)
+            for sid in target_sids:
+                try:
+                    server.send_sync("saturnnodes_remote_connection", entry, sid=sid)
+                except Exception:
+                    pass
 
         # 2. OS System Tray notification (when tray icon is running)
         tray = self._tray_manager

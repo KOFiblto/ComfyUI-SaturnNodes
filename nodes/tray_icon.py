@@ -1,15 +1,25 @@
-import os
+import re
 import threading
-import webbrowser
 from PIL import Image, ImageDraw
-from .utils import get_saturnnodes_user_dir, get_env_setting
+from .utils import (
+    get_env_setting,
+    parse_env_bool,
+)
 
-USER_DIR = get_saturnnodes_user_dir()
-ENV_FILE = os.path.join(USER_DIR, ".env")
+DEFAULT_UNPAUSED_COLOR = "#16a34a"
+DEFAULT_PAUSED_COLOR = "#ea580c"
+_HEX_COLOR_RE = re.compile(r"^#?([0-9a-fA-F]{6})$")
+
+def _sanitize_hex_color(val, default=DEFAULT_UNPAUSED_COLOR):
+    """Validate and normalize a 6-digit hex color string, falling back to default."""
+    if isinstance(val, str):
+        match = _HEX_COLOR_RE.match(val.strip())
+        if match:
+            return f"#{match.group(1).lower()}"
+    return default
 
 def is_tray_icon_enabled():
-    val = get_env_setting("ENABLE_TRAY_ICON", "false").lower()
-    if val not in ["true", "1", "yes"]:
+    if not parse_env_bool(get_env_setting("ENABLE_TRAY_ICON", "false"), default=False):
         return False
     try:
         import pystray
@@ -25,8 +35,9 @@ class TrayIconManager:
         self._lock = threading.RLock()
         self._is_running = False
 
-    def create_icon_image(self, color_hex="#059669", symbol="pause"):
+    def create_icon_image(self, color_hex=DEFAULT_UNPAUSED_COLOR, symbol="pause"):
         size = 64
+        safe_color = _sanitize_hex_color(color_hex, DEFAULT_UNPAUSED_COLOR)
         img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
         draw = ImageDraw.Draw(img)
 
@@ -34,7 +45,7 @@ class TrayIconManager:
         draw.rounded_rectangle(
             [2, 2, size - 3, size - 3],
             radius=16,
-            fill=color_hex,
+            fill=safe_color,
             outline=(0, 0, 0, 60),
             width=1
         )
@@ -50,15 +61,21 @@ class TrayIconManager:
         return img
 
     def get_current_colors(self):
-        unpaused_color = get_env_setting("PAUSE_BUTTON_UNPAUSED_COLOR", "#059669")
-        paused_color = get_env_setting("PAUSE_BUTTON_PAUSED_COLOR", "#ea580c")
+        unpaused_color = _sanitize_hex_color(
+            get_env_setting("PAUSE_BUTTON_UNPAUSED_COLOR", DEFAULT_UNPAUSED_COLOR),
+            DEFAULT_UNPAUSED_COLOR,
+        )
+        paused_color = _sanitize_hex_color(
+            get_env_setting("PAUSE_BUTTON_PAUSED_COLOR", DEFAULT_PAUSED_COLOR),
+            DEFAULT_PAUSED_COLOR,
+        )
         return unpaused_color, paused_color
 
     def get_status_info(self):
-        if not self.pause_manager:
-            return "Running", "#059669", "pause", "ComfyUI SaturnNodes: Running"
-
         unpaused_color, paused_color = self.get_current_colors()
+        if not self.pause_manager:
+            return "Running", unpaused_color, "pause", "ComfyUI SaturnNodes: Running"
+
         is_paused = self.pause_manager.paused
         is_waiting = self.pause_manager.is_waiting
         mode = self.pause_manager.mode
@@ -94,14 +111,6 @@ class TrayIconManager:
         is_waiting = bool(self.pause_manager and self.pause_manager.is_waiting)
         current_mode = self.pause_manager.mode if self.pause_manager else "after_finish"
 
-        def on_toggle_click(icon, item):
-            if not self.pause_manager:
-                return
-            if self.pause_manager.paused:
-                self.pause_manager.set_pause(False)
-            else:
-                self.pause_manager.set_pause(True)
-
         def on_pause_finish_click(icon, item):
             if self.pause_manager:
                 self.pause_manager.set_pause(True, mode="after_finish")
@@ -114,35 +123,11 @@ class TrayIconManager:
             if self.pause_manager:
                 self.pause_manager.set_pause(False)
 
-        def on_set_mode_finish(icon, item):
-            if self.pause_manager:
-                self.pause_manager.set_mode("after_finish")
-
-        def on_set_mode_instant(icon, item):
-            if self.pause_manager:
-                self.pause_manager.set_mode("instantly")
-
-        def on_open_browser(icon, item):
-            try:
-                server_url = "http://127.0.0.1:8188"
-                from server import PromptServer
-                if hasattr(PromptServer, "instance") and hasattr(PromptServer.instance, "address"):
-                    addr = PromptServer.instance.address
-                    if addr and len(addr) >= 2:
-                        host = addr[0] or "127.0.0.1"
-                        port = addr[1]
-                        server_url = f"http://{host}:{port}"
-                webbrowser.open(server_url)
-            except Exception as e:
-                print(f"[SaturnNodes] Error opening browser: {e}")
-
-        def on_disable_tray(icon, item):
-            self.disable_and_stop()
-
         if is_paused:
             mode_desc = "Instant" if current_mode == "instantly" else "After Current"
-            status_display = f"Paused ({mode_desc})"
             if is_waiting:
+                status_display = f"Paused ({mode_desc})"
+            else:
                 status_display = f"Pausing ({mode_desc})..."
 
             menu_items = [
@@ -181,14 +166,20 @@ class TrayIconManager:
             )
 
             def _run():
-                try:
+                with self._lock:
+                    icon = self._icon
+                    if icon is None:
+                        return
                     self._is_running = True
-                    self._icon.run()
+                try:
+                    icon.run()
                 except Exception as e:
                     print(f"[SaturnNodes] System tray icon error: {e}")
                 finally:
-                    self._is_running = False
-                    self._icon = None
+                    with self._lock:
+                        self._is_running = False
+                        if self._icon is icon:
+                            self._icon = None
 
             self._thread = threading.Thread(target=_run, daemon=True)
             self._thread.start()
@@ -238,33 +229,3 @@ class TrayIconManager:
         else:
             if self._is_running:
                 self.stop()
-
-    def disable_and_stop(self):
-        # Update .env setting and stop tray
-        lines = []
-        if os.path.exists(ENV_FILE):
-            try:
-                with open(ENV_FILE, "r", encoding="utf-8") as f:
-                    lines = f.readlines()
-            except Exception:
-                lines = []
-
-        new_lines = []
-        has_tray = False
-        for line in lines:
-            if line.strip().startswith("ENABLE_TRAY_ICON="):
-                new_lines.append("ENABLE_TRAY_ICON=false\n")
-                has_tray = True
-            else:
-                new_lines.append(line)
-
-        if not has_tray:
-            new_lines.append("ENABLE_TRAY_ICON=false\n")
-
-        try:
-            with open(ENV_FILE, "w", encoding="utf-8") as f:
-                f.writelines(new_lines)
-        except Exception:
-            pass
-
-        self.stop()

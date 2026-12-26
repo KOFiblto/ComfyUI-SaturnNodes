@@ -1,6 +1,7 @@
 import { app } from "/scripts/app.js";
 import { api } from "/scripts/api.js";
 import { authenticatedFetch } from "./auth_helper.js";
+import { apiUrl, findGraphNode, getBoolSetting, getRootGraph, isNodeClass } from "./graph_utils.js";
 
 const NODE_TYPE = "CharacterPresetPicker";
 const API_BASE = "/saturnnodes/character_presets";
@@ -25,17 +26,14 @@ const SORT_FOLDERS = [
 const MATCH_MODES = ["Whole Word", "Contains", "Exact"];
 const ALIGN_MODES = ["Left Aligned", "Right Aligned"];
 const RANK_BORDERS_SETTING = "SaturnNodes.🖼️ Visual Loaders.05b_CharacterRankBorders";
+const BYPASS_THUMBNAIL_SETTING = "SaturnNodes.🖼️ Visual Loaders.07_BypassThumbnailDownscaling";
 
 function getRankBordersEnabled() {
-    try {
-        const value = app?.ui?.settings?.getSettingValue?.(RANK_BORDERS_SETTING);
-        if (typeof value === "boolean") return value;
-    } catch (_) {}
-    try {
-        const raw = globalThis.localStorage?.getItem(`Comfy.Settings.${RANK_BORDERS_SETTING}`);
-        if (raw !== null && raw !== undefined) return JSON.parse(raw) !== false;
-    } catch (_) {}
-    return true;
+    return getBoolSetting(app, RANK_BORDERS_SETTING, true);
+}
+
+function getBypassThumbnailDownscaling() {
+    return getBoolSetting(app, BYPASS_THUMBNAIL_SETTING, false);
 }
 
 // The corner usage badge grows with the usage count. A logarithmic curve keeps
@@ -984,6 +982,10 @@ class CharacterPickerUI {
         this.lastDetectSignature = null;
         this.destroyed = false;
         this.modal = null;
+        this.closeModal = null;
+        this._openingEditor = false;
+        this._activeRequest = null;
+        this._lastRefreshAt = 0;
         this.cacheBust = 0;
 
         this.folderWidget = getWidget(node, "folder");
@@ -1309,7 +1311,18 @@ class CharacterPickerUI {
             ui.normalizeWidgetValues();
             ui.syncControlBar();
             ui.updateSelectionHint();
-            ui.refresh();
+            ui.syncDetectWatcher();
+            if (Date.now() - (ui._lastRefreshAt || 0) > 200) {
+                ui.refresh();
+            }
+            return result;
+        };
+
+        const originalConnectionsChange = this.node.onConnectionsChange;
+        this.node.onConnectionsChange = function () {
+            const result = originalConnectionsChange ? originalConnectionsChange.apply(this, arguments) : undefined;
+            ui.syncDetectWatcher();
+            ui.updateDetectPreview();
             return result;
         };
 
@@ -1507,16 +1520,16 @@ class CharacterPickerUI {
         });
     }
 
-    getSingleSelectedCard() {
-        const selected = readSelected(this.hiddenWidget);
+    getSingleSelectedCard(selectedIdsArg = null) {
+        const selected = selectedIdsArg || readSelected(this.hiddenWidget);
         if (selected.length !== 1) return null;
         const pool = this.renderedCards || this.cards || [];
         return pool.find((card) => card.id === selected[0]) || null;
     }
 
-    updateSelectionCount() {
-        const selected = readSelected(this.hiddenWidget);
-        const single = selected.length === 1 ? this.getSingleSelectedCard() : null;
+    updateSelectionCount(selectedIdsArg = null) {
+        const selected = selectedIdsArg || readSelected(this.hiddenWidget);
+        const single = selected.length === 1 ? this.getSingleSelectedCard(selected) : null;
         if (this.editCardButton) this.editCardButton.disabled = !single;
         if (this.duplicateCardButton) this.duplicateCardButton.disabled = !single;
         if (this.deleteCardButton) this.deleteCardButton.disabled = !single;
@@ -1540,6 +1553,9 @@ class CharacterPickerUI {
 
     async refresh() {
         if (this.destroyed) return;
+        const currentRequest = Symbol();
+        this._activeRequest = currentRequest;
+        this._lastRefreshAt = Date.now();
         const folder = String(this.folderWidget?.value || "").replace(/\\/g, "/").trim();
         const includeDisabled = this.includeDisabledWidget?.value === true;
         try {
@@ -1548,7 +1564,7 @@ class CharacterPickerUI {
             );
             if (!response.ok) throw new Error(`HTTP ${response.status}`);
             const data = await response.json();
-            if (this.destroyed) return;
+            if (this.destroyed || this._activeRequest !== currentRequest) return;
             this.cards = Array.isArray(data.cards) ? data.cards : [];
             this.folders = Array.isArray(data.folders) ? data.folders : [];
             const ids = Array.isArray(data.ids)
@@ -1564,6 +1580,7 @@ class CharacterPickerUI {
                 );
             }
         } catch (error) {
+            if (this.destroyed || this._activeRequest !== currentRequest) return;
             this.setStatus(`Could not load character presets: ${error.message || error}`, "error");
         }
     }
@@ -1594,24 +1611,24 @@ class CharacterPickerUI {
         });
 
         const folderSortBy = this.sortFoldersWidget?.value || SORT_FOLDERS[0];
-        const folderStats = (folder) => {
-            const items = groups.get(folder) || [];
+        const statsByFolder = new Map();
+        groups.forEach((items, folder) => {
             const totalUsage = items.reduce((sum, card) => sum + (card.usage || 0), 0);
             const loraCount = items.reduce(
                 (sum, card) => sum + (card.loras || []).filter((entry) => entry.enabled !== false).length,
                 0
             );
-            return {
+            statsByFolder.set(folder, {
                 totalUsage,
                 loraCount,
                 averageUsage: items.length ? totalUsage / items.length : 0,
-            };
-        };
+            });
+        });
         const byName = (a, b) =>
             a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
         const keys = [...groups.keys()].sort((a, b) => {
-            const statsA = folderStats(a);
-            const statsB = folderStats(b);
+            const statsA = statsByFolder.get(a);
+            const statsB = statsByFolder.get(b);
             switch (folderSortBy) {
                 case "Name (Z-A)":
                     return byName(b, a);
@@ -1673,19 +1690,20 @@ class CharacterPickerUI {
 
         const selectedIds = readSelected(this.hiddenWidget);
         const selected = new Set(selectedIds);
+        const selectedIndex = new Map(selectedIds.map((id, i) => [id, i]));
         const fragment = document.createDocumentFragment();
         this.groupCards(cards).forEach((group) => {
             this.foldersMap[group.folder] = group.cards;
-            fragment.appendChild(this.renderFolderGroup(group, selected, selectedIds));
+            fragment.appendChild(this.renderFolderGroup(group, selected, selectedIndex));
         });
         this.grid.appendChild(fragment);
         this.refreshRankBorders();
-        this.updateSelectionCount();
-        this.updateFolderCheckboxes();
+        this.updateSelectionCount(selectedIds);
+        this.updateFolderCheckboxes(selected);
         this.updateDetectPreview();
     }
 
-    renderFolderGroup(group, selected, selectedIds) {
+    renderFolderGroup(group, selected, selectedIndex) {
         const folder = group.folder;
         const container = el("div", "saturn-char-folder-container");
         const collapsed = this.isFolderCollapsed(folder);
@@ -1718,7 +1736,7 @@ class CharacterPickerUI {
 
         const folderGrid = el("div", "saturn-char-folder-grid");
         group.cards.forEach((card) => {
-            folderGrid.appendChild(this.renderTile(card, selected, selectedIds));
+            folderGrid.appendChild(this.renderTile(card, selected, selectedIndex));
         });
         container.appendChild(folderGrid);
         return container;
@@ -1744,21 +1762,21 @@ class CharacterPickerUI {
         this.node.triggerSlotEvent?.(0);
     }
 
-    updateFolderCheckboxes() {
+    updateFolderCheckboxes(selectedSet = null) {
         if (!this.grid || !this.foldersMap) return;
-        const selected = readSelected(this.hiddenWidget);
+        const selected = selectedSet || new Set(readSelected(this.hiddenWidget));
         this.grid.querySelectorAll(".saturn-char-folder-header").forEach((header) => {
             const folder = header.getAttribute("data-folder");
             const cards = this.foldersMap[folder] || [];
             const checkbox = header.querySelector(".saturn-char-folder-checkbox");
             if (!checkbox || !cards.length) return;
-            const selectedCount = cards.filter((card) => selected.includes(card.id)).length;
+            const selectedCount = cards.filter((card) => selected.has(card.id)).length;
             checkbox.checked = selectedCount === cards.length;
             checkbox.indeterminate = selectedCount > 0 && selectedCount < cards.length;
         });
     }
 
-    renderTile(card, selected, selectedIds) {
+    renderTile(card, selected, selectedIndex) {
         const tile = el("div", "saturn-char-tile");
         tile.dataset.cardId = card.id;
         tile.setAttribute("data-card-id", card.id);
@@ -1780,7 +1798,11 @@ class CharacterPickerUI {
             const img = el("img");
             img.loading = "lazy";
             img.alt = card.name;
-            img.src = `${API_BASE}/get_preview?id=${encodeURIComponent(card.id)}&v=${Math.round(card.mtime || 0)}&cb=${this.cacheBust || 0}`;
+            const bypassThumbs = getBypassThumbnailDownscaling();
+            img.src = apiUrl(
+                api,
+                `${API_BASE}/get_preview?id=${encodeURIComponent(card.id)}${bypassThumbs ? "&full=true" : ""}&v=${Math.round(card.mtime || 0)}&cb=${this.cacheBust || 0}`
+            );
             img.addEventListener("error", () => {
                 img.remove();
                 thumb.insertBefore(el("div", "saturn-char-fallback", initials(card.name)), thumb.firstChild);
@@ -1790,7 +1812,7 @@ class CharacterPickerUI {
             thumb.appendChild(el("div", "saturn-char-fallback", initials(card.name)));
         }
 
-        const order = selectedIds ? selectedIds.indexOf(card.id) : -1;
+        const order = selectedIndex ? (selectedIndex.has(card.id) ? selectedIndex.get(card.id) : -1) : -1;
         const orderBadge = el("div", "saturn-char-check", order >= 0 ? String(order + 1) : "");
         orderBadge.title = "Selection order (used in this order by Sequential and All)";
         const matchPill = el("div", "saturn-char-match-pill", "MATCH");
@@ -1883,24 +1905,54 @@ class CharacterPickerUI {
         if (!this.grid) return;
         const selectedIds = readSelected(this.hiddenWidget);
         const selected = new Set(selectedIds);
+        const selectedIndex = new Map(selectedIds.map((id, i) => [id, i]));
         this.grid.querySelectorAll(".saturn-char-tile").forEach((tile) => {
             const cardId = tile.getAttribute("data-card-id");
             tile.classList.toggle("selected", selected.has(cardId));
             const badge = tile.querySelector(".saturn-char-check");
             if (badge) {
-                const order = selectedIds.indexOf(cardId);
+                const order = selectedIndex.has(cardId) ? selectedIndex.get(cardId) : -1;
                 badge.textContent = order >= 0 ? String(order + 1) : "";
             }
         });
-        this.updateFolderCheckboxes();
-        this.updateSelectionCount();
+        this.updateFolderCheckboxes(selected);
+        this.updateSelectionCount(selectedIds);
+    }
+
+    hasTextLink() {
+        const inputs = this.node?.inputs || [];
+        const slot = inputs.find((s) => s && s.name === "text");
+        return Boolean(slot && slot.link !== null && slot.link !== undefined);
+    }
+
+    syncDetectWatcher() {
+        if (this.destroyed) {
+            if (this.detectTimer) {
+                clearInterval(this.detectTimer);
+                this.detectTimer = null;
+            }
+            return;
+        }
+        const linked = this.hasTextLink();
+        if (linked && !this.detectTimer) {
+            this.detectTimer = setInterval(() => {
+                if (this.destroyed) return;
+                if (!this.hasTextLink()) {
+                    clearInterval(this.detectTimer);
+                    this.detectTimer = null;
+                    this.updateDetectPreview();
+                    return;
+                }
+                this.updateDetectPreview();
+            }, 700);
+        } else if (!linked && this.detectTimer) {
+            clearInterval(this.detectTimer);
+            this.detectTimer = null;
+        }
     }
 
     startDetectWatcher() {
-        this.detectTimer = setInterval(() => {
-            if (this.destroyed) return;
-            this.updateDetectPreview();
-        }, 700);
+        this.syncDetectWatcher();
     }
 
     updateDetectPreview() {
@@ -1958,6 +2010,7 @@ class CharacterPickerUI {
         // Refresh first so the flash lands on the freshly rendered tiles
         // (usage counters changed during the run).
         await this.refresh();
+        if (this.destroyed || !this.grid) return;
         const names = [];
         cardIds.forEach((cardId) => {
             const tile = this.grid.querySelector(`.saturn-char-tile[data-card-id="${CSS.escape(cardId)}"]`);
@@ -2024,232 +2077,18 @@ class CharacterPickerUI {
         }
     }
 
-    async openImportModal() {
-        if (this.modal) return;
-
-        const backdrop = el("div", "saturn-char-modal-backdrop");
-        const modal = el("div", "saturn-char-modal");
-        const head = el("div", "saturn-char-modal-head");
-        head.appendChild(el("span", null, "Import LoRAs as cards"));
-        const closeButton = el("button", "saturn-char-btn", "Close");
-        head.appendChild(closeButton);
-
-        const body = el("div", "saturn-char-modal-body");
-
-        const folderField = el("div", "saturn-char-field");
-        folderField.appendChild(el("label", null, "LoRA folder (relative to the ComfyUI loras directory, wildcards allowed)"));
-        const folderInput = el("input");
-        folderInput.type = "text";
-        folderInput.placeholder = "e.g. krea2/* or krea2/Celebrity";
-        folderField.appendChild(folderInput);
-        folderField.appendChild(el("div", "saturn-char-hint", "Use krea2/* to include every subfolder of krea2."));
-
-        const targetField = el("div", "saturn-char-field");
-        targetField.appendChild(el("label", null, "Card folder (prefix for the imported cards)"));
-        const targetInput = el("input");
-        targetInput.type = "text";
-        targetInput.placeholder = "e.g. Celebrity";
-        targetField.appendChild(targetInput);
-
-        folderInput.addEventListener("input", () => {
-            if (targetInput.dataset.touched === "true") return;
-            const parts = folderInput.value.replace(/\\/g, "/").split("/").filter(Boolean);
-            targetInput.value = parts.length ? parts[parts.length - 1] : "";
-        });
-        targetInput.addEventListener("input", () => {
-            targetInput.dataset.touched = "true";
-        });
-
-        const options = el("div", "saturn-char-cols");
-        const triggerField = el("div", "saturn-char-field");
-        triggerField.appendChild(el("label", null, "Trigger word"));
-        const triggerSelect = el("select");
-        [
-            ["name", "From the file name"],
-            ["metadata", "From LoRA metadata"],
-            ["none", "None"],
-        ].forEach(([value, text]) => {
-            const option = el("option", null, text);
-            option.value = value;
-            triggerSelect.appendChild(option);
-        });
-        triggerField.appendChild(triggerSelect);
-
-        const overwriteField = el("div", "saturn-char-field");
-        const overwriteLabel = el("label");
-        const overwriteInput = el("input");
-        overwriteInput.type = "checkbox";
-        overwriteLabel.append(overwriteInput, document.createTextNode(" Overwrite existing cards (keeps their prompts)"));
-        overwriteField.appendChild(overwriteLabel);
-        options.append(triggerField, overwriteField);
-
-        const summaryEl = el("div", "saturn-char-hint", "Scan a folder to preview the cards that would be created.");
-        const listEl = el("div", "saturn-char-import-list");
-        listEl.style.display = "none";
-
-        body.append(folderField, targetField, options, summaryEl, listEl);
-
-        const foot = el("div", "saturn-char-modal-foot");
-        const errorEl = el("span", "error");
-        const spacer = el("div", "spacer");
-        const scanButton = el("button", "saturn-char-btn", "Scan");
-        const importButton = el("button", "saturn-char-btn", "Import");
-        importButton.disabled = true;
-        foot.append(errorEl, spacer, scanButton, importButton);
-
-        modal.append(head, body, foot);
-        backdrop.appendChild(modal);
-        document.body.appendChild(backdrop);
-        this.modal = backdrop;
-
-        let candidates = [];
-        let rows = [];
-
-        const close = () => {
-            backdrop.remove();
-            this.modal = null;
-            document.removeEventListener("keydown", onKeyDown, true);
-        };
-        const onKeyDown = (event) => {
-            if (event.key === "Escape") {
-                event.stopPropagation();
-                close();
-            }
-        };
-        document.addEventListener("keydown", onKeyDown, true);
-        backdrop.addEventListener("keydown", (event) => event.stopPropagation());
-        backdrop.addEventListener("mousedown", (event) => {
-            if (event.target === backdrop) close();
-        });
-        closeButton.addEventListener("click", close);
-
-        const updateImportState = () => {
-            const checked = rows.filter((row) => row.checkbox.checked).length;
-            importButton.disabled = checked === 0;
-            importButton.textContent = checked ? `Import ${checked}` : "Import";
-        };
-
-        const renderCandidates = () => {
-            listEl.innerHTML = "";
-            rows = [];
-            listEl.style.display = candidates.length ? "flex" : "none";
-            candidates.forEach((entry) => {
-                const row = el("div", "saturn-char-import-row");
-                if (entry.exists) row.classList.add("exists");
-                row.title = entry.lora;
-                const checkbox = el("input");
-                checkbox.type = "checkbox";
-                checkbox.checked = !entry.exists || overwriteInput.checked;
-                checkbox.addEventListener("change", updateImportState);
-                const nameInput = el("input");
-                nameInput.type = "text";
-                nameInput.value = entry.name || "";
-                nameInput.placeholder = "Card name";
-                nameInput.title = "Card name (edit before importing)";
-                const snippetInput = el("input");
-                snippetInput.type = "text";
-                snippetInput.value = entry.snippet || entry.name || "";
-                snippetInput.placeholder = "Prompt snippet";
-                snippetInput.title = "Prompt snippet emitted by this card";
-                row.append(checkbox, nameInput, snippetInput);
-                if (entry.exists) row.appendChild(el("span", "tag", "exists"));
-                else if (entry.has_preview) row.appendChild(el("span", "tag", "preview"));
-                listEl.appendChild(row);
-                rows.push({ checkbox, entry, nameInput, snippetInput });
-            });
-            updateImportState();
-        };
-
-        scanButton.addEventListener("click", async () => {
-            const folder = folderInput.value.trim();
-            if (!folder) {
-                errorEl.textContent = "Enter the LoRA folder to scan.";
-                return;
-            }
-            errorEl.textContent = "";
-            scanButton.disabled = true;
-            summaryEl.textContent = "Scanning...";
-            try {
-                const data = await postJson("import_scan", {
-                    folder,
-                    target_folder: targetInput.value.trim(),
-                    trigger_mode: triggerSelect.value,
-                    overwrite: overwriteInput.checked,
-                });
-                candidates = Array.isArray(data.candidates) ? data.candidates : [];
-                renderCandidates();
-                const withPreview = candidates.filter((entry) => entry.has_preview).length;
-                const existing = candidates.filter((entry) => entry.exists).length;
-                summaryEl.textContent = candidates.length
-                    ? `${candidates.length} LoRA(s) found under ${data.root || folder} · ${withPreview} with a preview image · ${existing} already imported`
-                    : `No LoRA files found under ${data.root || folder}.`;
-            } catch (error) {
-                candidates = [];
-                rows = [];
-                listEl.innerHTML = "";
-                listEl.style.display = "none";
-                summaryEl.textContent = "";
-                errorEl.textContent = String(error.message || error);
-            } finally {
-                scanButton.disabled = false;
-                updateImportState();
-            }
-        });
-
-        importButton.addEventListener("click", async () => {
-            const chosen = rows.filter((row) => row.checkbox.checked);
-            if (!chosen.length) {
-                errorEl.textContent = "Select at least one LoRA to import.";
-                return;
-            }
-            const triggerMode = triggerSelect.value;
-            const overrides = chosen.map((row) => {
-                const name = row.nameInput.value.trim() || row.entry.name;
-                const triggers = triggerMode === "none"
-                    ? []
-                    : triggerMode === "metadata" && row.entry.trigger
-                        ? [row.entry.trigger]
-                        : [name];
-                return {
-                    lora: row.entry.lora,
-                    name,
-                    triggers,
-                    snippet: row.snippetInput.value,
-                };
-            });
-            errorEl.textContent = "";
-            importButton.disabled = true;
-            try {
-                const data = await postJson("import_loras", {
-                    folder: folderInput.value.trim(),
-                    target_folder: targetInput.value.trim(),
-                    trigger_mode: triggerMode,
-                    overwrite: overwriteInput.checked,
-                    loras: chosen.map((row) => row.entry.lora),
-                    overrides,
-                    scrape_on_new: this.scrapeOnNewWidget?.value !== "false",
-                });
-                const created = Array.isArray(data.created) ? data.created.length : 0;
-                const failed = Array.isArray(data.failed) ? data.failed.length : 0;
-                close();
-                await this.refresh();
-                const parts = [`Imported ${created} card${created === 1 ? "" : "s"}`];
-                if (failed) parts.push(`${failed} failed`);
-                this.setStatus(parts.join(" · "), failed ? "warn" : "ok");
-            } catch (error) {
-                errorEl.textContent = String(error.message || error);
-            } finally {
-                importButton.disabled = false;
-                updateImportState();
-            }
-        });
-    }
-
     async openEditor(card, options = {}) {
-        if (this.modal) return;
+        if (this.modal || this._openingEditor) return;
 
+        this._openingEditor = true;
         const isNew = !card || options.duplicate === true;
-        const loraList = await fetchLoras().catch(() => []);
+        let loraList;
+        try {
+            loraList = await fetchLoras().catch(() => []);
+        } finally {
+            this._openingEditor = false;
+        }
+        if (this.destroyed || this.modal) return;
         const backdrop = el("div", "saturn-char-modal-backdrop");
         const modal = el("div", "saturn-char-modal");
         const head = el("div", "saturn-char-modal-head");
@@ -2386,15 +2225,17 @@ class CharacterPickerUI {
 
         renderThumbPreview(
             card?.has_preview
-                ? `${API_BASE}/get_preview?id=${encodeURIComponent(card.id)}&full=true&v=${Math.round(card.mtime || 0)}`
+                ? apiUrl(api, `${API_BASE}/get_preview?id=${encodeURIComponent(card.id)}&full=true&v=${Math.round(card.mtime || 0)}`)
                 : null
         );
 
         const close = () => {
             backdrop.remove();
             this.modal = null;
+            this.closeModal = null;
             document.removeEventListener("keydown", onKeyDown, true);
         };
+        this.closeModal = close;
         const onKeyDown = (event) => {
             if (event.key === "Escape") {
                 event.stopPropagation();
@@ -2468,7 +2309,11 @@ class CharacterPickerUI {
 
             renderOptions("");
             select.value = entryName;
-            searchInput.addEventListener("input", () => renderOptions(searchInput.value));
+            let searchTimer = null;
+            searchInput.addEventListener("input", () => {
+                clearTimeout(searchTimer);
+                searchTimer = setTimeout(() => renderOptions(searchInput.value), 120);
+            });
             picker.append(searchInput, select);
 
             const modelInput = el("input");
@@ -2517,6 +2362,7 @@ class CharacterPickerUI {
                 removeThumb = false;
                 errorEl.textContent = "";
                 renderThumbPreview(pendingThumb);
+                uploadInput.value = "";
             };
             reader.readAsDataURL(file);
         });
@@ -2529,7 +2375,7 @@ class CharacterPickerUI {
         });
 
         fetchButton.addEventListener("click", async () => {
-            if (!card) {
+            if (isNew) {
                 setFetchStatus("Save the card first, then fetch its LoRA image.", "warn");
                 return;
             }
@@ -2546,7 +2392,7 @@ class CharacterPickerUI {
                     return;
                 }
                 renderThumbPreview(
-                    `${API_BASE}/get_preview?id=${encodeURIComponent(card.id)}&full=true&v=${Date.now()}`
+                    apiUrl(api, `${API_BASE}/get_preview?id=${encodeURIComponent(card.id)}&full=true&v=${Date.now()}`)
                 );
                 setFetchStatus("Image applied!", "ok");
             } catch (error) {
@@ -2591,9 +2437,9 @@ class CharacterPickerUI {
                     triggers,
                     positive: positiveInput.value,
                     negative: negativeInput.value,
-                    tags: [],
-                    notes: "",
-                    enabled: true,
+                    tags: card?.tags ?? [],
+                    notes: card?.notes ?? "",
+                    enabled: card?.enabled ?? true,
                     loras,
                 },
                 thumbnail_data_url: pendingThumb || null,
@@ -2603,14 +2449,18 @@ class CharacterPickerUI {
             saveButton.disabled = true;
             try {
                 const result = await postJson("save", payload);
-                if (result.thumbnail_error) {
-                    errorEl.textContent = `Saved, but the image failed: ${result.thumbnail_error}`;
-                }
                 const selected = readSelected(this.hiddenWidget);
                 if (card && card.id !== cardId) {
                     const index = selected.indexOf(card.id);
                     if (index >= 0) selected[index] = cardId;
                     writeSelected(this.hiddenWidget, selected);
+                }
+                if (result.thumbnail_error) {
+                    errorEl.textContent = `Saved, but the image failed: ${result.thumbnail_error}`;
+                    await this.refresh();
+                    this.flashSaved(cardId);
+                    this.setStatus(`Saved, but the image failed: ${result.thumbnail_error}`, "error");
+                    return;
                 }
                 close();
                 await this.refresh();
@@ -2654,8 +2504,13 @@ class CharacterPickerUI {
 
     destroy() {
         this.destroyed = true;
-        if (this.detectTimer) clearInterval(this.detectTimer);
-        if (this.modal) {
+        if (this.detectTimer) {
+            clearInterval(this.detectTimer);
+            this.detectTimer = null;
+        }
+        if (this.closeModal) {
+            this.closeModal();
+        } else if (this.modal) {
             this.modal.remove();
             this.modal = null;
         }
@@ -2663,7 +2518,7 @@ class CharacterPickerUI {
 }
 
 function isCharacterPicker(node) {
-    return node?.comfyClass === NODE_TYPE || node?.type === NODE_TYPE;
+    return isNodeClass(node, NODE_TYPE);
 }
 
 injectStyles();
@@ -2688,11 +2543,10 @@ app.registerExtension({
 
 api.addEventListener("saturnnodes_character_presets_selected", (event) => {
     const detail = event?.detail || {};
-    const nodeId = String(detail.node_id ?? "");
-    const nodes = app.graph?._nodes || [];
-    for (const node of nodes) {
-        if (!isCharacterPicker(node)) continue;
-        if (String(node.id) !== nodeId) continue;
+    const nodeId = detail.node_id;
+    if (nodeId === undefined || nodeId === null || nodeId === "") return;
+    const node = findGraphNode(nodeId, getRootGraph(app));
+    if (node && isCharacterPicker(node)) {
         node._saturnCharacterPicker?.flashCards(detail.cards || [], detail.status || "");
     }
 });

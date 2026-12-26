@@ -1,61 +1,38 @@
 import os
+import re
 import sys
 import time
 import shlex
+import shutil
+import signal
 import subprocess
 import threading
 from aiohttp import web
 import folder_paths
 import comfy.model_management
-from .utils import get_env_setting, is_local_request, is_authenticated_local_request
+from .utils import get_env_setting, is_authenticated_local_request, parse_env_bool
 
 AUTOMATION_CATEGORY = "🪐 SaturnNodes/Automation"
 
-def _safe_print(msg):
-    try:
-        print(msg)
-    except UnicodeEncodeError:
-        print(msg.encode("ascii", "replace").decode("ascii"))
+_MAX_AUTHORIZED_RUNS = 100
+_CMD_METACHARS_RE = re.compile(r"[&|><^%\r\n]")
 
 def is_local_file_execution_enabled():
     """Checks whether local file execution is explicitly enabled in SaturnNodes settings (default False)."""
-    val = get_env_setting("ENABLE_LOCAL_FILE_EXECUTION", "false").lower()
-    return val in ["true", "1", "yes"]
+    return parse_env_bool(get_env_setting("ENABLE_LOCAL_FILE_EXECUTION", "false"), default=False)
 
-def get_allowed_scripts_directory():
+def get_allowed_scripts_directory(create=False):
     """
     Returns the strict, non-bypassable scripts directory: ComfyUI/scripts/
     """
     base = folder_paths.base_path if hasattr(folder_paths, "base_path") and folder_paths.base_path else os.getcwd()
     scripts_dir = os.path.abspath(os.path.realpath(os.path.join(base, "scripts")))
-    try:
-        os.makedirs(scripts_dir, exist_ok=True)
-    except Exception:
-        pass
+    if create:
+        try:
+            os.makedirs(scripts_dir, exist_ok=True)
+        except Exception:
+            pass
     return scripts_dir
-
-def is_script_path_permitted(target_path):
-    """
-    Confines target scripts strictly to ComfyUI/scripts/ using canonical realpath and commonpath.
-    No setting or configuration can bypass this confinement.
-    """
-    if not target_path:
-        return False, "Target path is empty."
-
-    scripts_dir = os.path.abspath(os.path.realpath(get_allowed_scripts_directory()))
-    try:
-        abs_target = os.path.abspath(os.path.realpath(target_path))
-        norm_scripts = os.path.normcase(scripts_dir)
-        norm_target = os.path.normcase(abs_target)
-        if os.path.commonpath([norm_scripts, norm_target]) == norm_scripts:
-            if not os.path.exists(abs_target):
-                return False, f"Script does not exist: '{os.path.basename(target_path)}'"
-            if not os.path.isfile(abs_target):
-                return False, f"Target is not a regular file: '{os.path.basename(target_path)}'"
-            return True, "Path verified within ComfyUI/scripts/."
-        return False, f"Security Restriction: Script '{os.path.basename(target_path)}' must reside within ComfyUI/scripts/."
-    except Exception as e:
-        return False, f"Path validation error: {e}"
 
 def resolve_target_path(file_path_input):
     """
@@ -115,20 +92,39 @@ def resolve_target_path(file_path_input):
 _AUTHORIZED_RUNS = {}
 _AUTH_LOCK = threading.Lock()
 
-def authorize_node_run(node_id, file_path="", ttl_seconds=300):
+def _canonical_rel_path(path_value):
+    clean = str(path_value or "").strip()
+    if not clean:
+        return ""
+    norm = os.path.normpath(clean).replace("\\", "/")
+    parts = [p for p in norm.split("/") if p and p != "."]
+    if parts and parts[0].lower() == "scripts":
+        parts = parts[1:]
+    if not parts or ".." in parts:
+        return ""
+    return "/".join(parts).lower()
+
+def authorize_node_run(node_id, file_path="", parameters="", working_directory="", ttl_seconds=300):
+    rel_path = _canonical_rel_path(file_path)
+    if not rel_path:
+        return False
     with _AUTH_LOCK:
         now = time.time()
         expired = [k for k, v in _AUTHORIZED_RUNS.items() if v.get("expires_at", 0) < now]
         for k in expired:
             _AUTHORIZED_RUNS.pop(k, None)
+        while len(_AUTHORIZED_RUNS) >= _MAX_AUTHORIZED_RUNS:
+            _AUTHORIZED_RUNS.pop(next(iter(_AUTHORIZED_RUNS)), None)
 
-        filename = os.path.basename(str(file_path).strip()) if file_path else ""
         _AUTHORIZED_RUNS[str(node_id)] = {
             "expires_at": now + ttl_seconds,
-            "filename": filename
+            "rel_path": rel_path,
+            "parameters": str(parameters or "").strip(),
+            "working_directory": str(working_directory or "").strip(),
         }
+    return True
 
-def consume_node_authorization(node_id, resolved_path):
+def consume_node_authorization(node_id, resolved_path, parameters="", working_directory=""):
     if node_id is None:
         return False, "Missing node identifier. Workflow execution cannot be authorized."
     with _AUTH_LOCK:
@@ -138,25 +134,21 @@ def consume_node_authorization(node_id, resolved_path):
             return False, "Node has not been authorized. Operator must click 'Authorize Run' on this node in the canvas before queueing."
         if auth.get("expires_at", 0) < now:
             return False, "Authorization has expired (5-minute timeout). Please click 'Authorize Run' again."
-        target_base = os.path.basename(resolved_path) if resolved_path else ""
-        expected_base = auth.get("filename")
-        if expected_base and target_base and target_base.lower() != expected_base.lower():
-            return False, f"Authorized script '{expected_base}' does not match configured script '{target_base}'. Please re-authorize."
+        expected_rel = auth.get("rel_path", "")
+        if not expected_rel:
+            return False, "Authorized script path is empty. Please re-authorize."
+        try:
+            scripts_base = os.path.abspath(os.path.realpath(get_allowed_scripts_directory(create=False)))
+            target_rel = os.path.relpath(os.path.abspath(os.path.realpath(resolved_path)), scripts_base).replace("\\", "/").lower()
+        except Exception:
+            target_rel = ""
+        if target_rel != expected_rel:
+            return False, f"Authorized script '{expected_rel}' does not match configured script '{target_rel or os.path.basename(resolved_path)}'. Please re-authorize."
+        if auth.get("parameters", "") != str(parameters or "").strip():
+            return False, "Configured script parameters do not match the authorized parameters. Please re-authorize."
+        if auth.get("working_directory", "") != str(working_directory or "").strip():
+            return False, "Configured working directory does not match the authorized working directory. Please re-authorize."
         return True, "Authorized"
-
-def is_node_authorized(node_id):
-    if not node_id:
-        return False, 0
-    with _AUTH_LOCK:
-        now = time.time()
-        auth = _AUTHORIZED_RUNS.get(str(node_id))
-        if auth and auth.get("expires_at", 0) >= now:
-            return True, int(auth.get("expires_at", 0) - now)
-        return False, 0
-
-def clear_all_authorizations():
-    with _AUTH_LOCK:
-        _AUTHORIZED_RUNS.clear()
 
 def setup_local_runner_routes(server):
     routes = server.routes
@@ -176,25 +168,25 @@ def setup_local_runner_routes(server):
             data = {}
         node_id = data.get("node_id")
         file_path = data.get("file_path", "")
+        parameters = data.get("parameters", "")
+        working_directory = data.get("working_directory", "")
         if node_id is None:
             return web.json_response({"error": "Missing node_id"}, status=400)
-        authorize_node_run(node_id, file_path, ttl_seconds=300)
+        resolved, reason = resolve_target_path(file_path)
+        if not resolved:
+            return web.json_response({"error": reason}, status=400)
+        if not authorize_node_run(
+            node_id,
+            file_path,
+            parameters=parameters,
+            working_directory=working_directory,
+            ttl_seconds=300,
+        ):
+            return web.json_response({"error": "Invalid relative script path"}, status=400)
         return web.json_response({
             "success": True,
             "node_id": str(node_id),
             "expires_in": 300
-        })
-
-    @routes.get("/saturnnodes/local_runner/status")
-    async def status_endpoint(request):
-        if not is_local_request(request):
-            return web.json_response({"error": "Forbidden: Local access only"}, status=403)
-        node_id = request.query.get("node_id")
-        is_auth, remaining = is_node_authorized(node_id)
-        return web.json_response({
-            "enabled": is_local_file_execution_enabled(),
-            "authorized": is_auth,
-            "remaining_seconds": remaining
         })
 
 
@@ -289,6 +281,9 @@ class RunLocalFileNode:
 
         if sys.platform.startswith("win"):
             if lower_path.endswith((".bat", ".cmd")):
+                for arg in parsed_args:
+                    if _CMD_METACHARS_RE.search(arg):
+                        raise ValueError("Unsafe cmd.exe metacharacter detected in script arguments.")
                 comspec = os.environ.get("COMSPEC", "cmd.exe")
                 return [comspec, "/c", norm_path, *parsed_args]
             elif lower_path.endswith(".ps1"):
@@ -303,7 +298,8 @@ class RunLocalFileNode:
                 return [norm_path, *parsed_args]
         else:
             if lower_path.endswith(".sh"):
-                return ["/bin/bash", norm_path, *parsed_args]
+                shell_bin = shutil.which("bash") or "/bin/sh"
+                return [shell_bin, norm_path, *parsed_args]
             else:
                 return [norm_path, *parsed_args]
 
@@ -326,26 +322,31 @@ class RunLocalFileNode:
                 "Execution Blocked: Local file execution is disabled by default for security. "
                 "To run local files, enable 'Allow Local File Execution' in ComfyUI Settings -> SaturnNodes -> Security."
             )
-            _safe_print(f"[SaturnNodes LocalRunner] {err}")
+            print(f"[SaturnNodes LocalRunner] {err}")
             return ("", err, -1, False, passthrough_out)
 
         # Check 2: Path Resolution & Strict Confinement to ComfyUI/scripts/
         resolved_path, path_msg = resolve_target_path(file_path)
         if not resolved_path:
             err = f"Execution Error: {path_msg}"
-            _safe_print(f"[SaturnNodes LocalRunner] {err}")
+            print(f"[SaturnNodes LocalRunner] {err}")
             return ("", err, -1, False, passthrough_out)
 
         # Check 3: Mandatory In-Memory Operator Authorization Gate
         node_id = unique_id if unique_id is not None else kwargs.get("node_id")
-        authorized, auth_msg = consume_node_authorization(node_id, resolved_path)
+        authorized, auth_msg = consume_node_authorization(
+            node_id,
+            resolved_path,
+            parameters=parameters,
+            working_directory=working_directory,
+        )
         if not authorized:
             err = f"Execution Blocked: {auth_msg}"
-            _safe_print(f"[SaturnNodes LocalRunner] {err}")
+            print(f"[SaturnNodes LocalRunner] {err}")
             return ("", err, -1, False, passthrough_out)
 
         # Determine working directory (confined to ComfyUI/scripts/ or script directory)
-        scripts_base = get_allowed_scripts_directory()
+        scripts_base = get_allowed_scripts_directory(create=True)
         cwd = os.path.dirname(resolved_path)
         if working_directory and working_directory.strip():
             cand_cwd = os.path.abspath(os.path.realpath(os.path.join(scripts_base, working_directory.strip())))
@@ -353,12 +354,18 @@ class RunLocalFileNode:
                 if os.path.commonpath([scripts_base, cand_cwd]) == scripts_base and os.path.isdir(cand_cwd):
                     cwd = cand_cwd
                 else:
-                    _safe_print(f"[SaturnNodes LocalRunner] Warning: working_directory '{working_directory}' outside scripts folder. Defaulting to script folder.")
+                    print(f"[SaturnNodes LocalRunner] Warning: working_directory '{working_directory}' outside scripts folder. Defaulting to script folder.")
             except Exception:
                 pass
 
-        cmd_list = self.build_command_args(resolved_path, parameters)
-        _safe_print(f"[SaturnNodes LocalRunner] Executing '{os.path.basename(resolved_path)}' (mode: {run_mode}, cwd: '{cwd}')...")
+        try:
+            cmd_list = self.build_command_args(resolved_path, parameters)
+        except ValueError as e:
+            err = f"Execution Blocked: {e}"
+            print(f"[SaturnNodes LocalRunner] {err}")
+            return ("", err, -1, False, passthrough_out)
+
+        print(f"[SaturnNodes LocalRunner] Executing '{os.path.basename(resolved_path)}' (mode: {run_mode}, cwd: '{cwd}')...")
 
         # Mode: Asynchronous (Background Detached)
         if "Asynchronous" in run_mode:
@@ -371,18 +378,21 @@ class RunLocalFileNode:
                     subprocess.Popen(cmd_list, cwd=cwd, start_new_session=True)
 
                 msg = f"Started in background: '{os.path.basename(resolved_path)}' (PID assigned)"
-                _safe_print(f"[SaturnNodes LocalRunner] {msg}")
+                print(f"[SaturnNodes LocalRunner] {msg}")
                 return (msg, "", 0, True, passthrough_out)
             except Exception as e:
                 err_msg = f"Failed to launch background process: {str(e)}"
-                _safe_print(f"[SaturnNodes LocalRunner] Error: {err_msg}")
+                print(f"[SaturnNodes LocalRunner] Error: {err_msg}")
                 return ("", err_msg, -1, False, passthrough_out)
 
         # Mode: Synchronous (Wait for Process with Output & Interrupt Polling)
         try:
             creationflags = 0
+            popen_kwargs = {}
             if sys.platform.startswith("win"):
                 creationflags = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
+            else:
+                popen_kwargs["start_new_session"] = True
 
             proc = subprocess.Popen(
                 cmd_list,
@@ -392,16 +402,23 @@ class RunLocalFileNode:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                creationflags=creationflags
+                creationflags=creationflags,
+                **popen_kwargs,
             )
 
             start_time = time.time()
             def _kill_tree():
                 try:
                     if sys.platform.startswith("win"):
-                        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
+                        flags = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
+                        subprocess.run(
+                            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                            capture_output=True,
+                            timeout=10,
+                            creationflags=flags,
+                        )
                     else:
-                        proc.kill()
+                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
                 except Exception:
                     try:
                         proc.kill()
@@ -422,13 +439,13 @@ class RunLocalFileNode:
                     comfy.model_management.throw_exception_if_processing_interrupted()
                 except Exception:
                     _kill_tree()
-                    _safe_print(f"[SaturnNodes LocalRunner] Execution of '{os.path.basename(resolved_path)}' interrupted by user.")
+                    print(f"[SaturnNodes LocalRunner] Execution of '{os.path.basename(resolved_path)}' interrupted by user.")
                     raise
 
                 if effective_timeout and (time.time() - start_time) > effective_timeout:
                     _kill_tree()
                     err = f"Execution timed out after {timeout} seconds."
-                    _safe_print(f"[SaturnNodes LocalRunner] {err}")
+                    print(f"[SaturnNodes LocalRunner] {err}")
                     return ("", err, -1, False, passthrough_out)
 
                 try:
@@ -440,10 +457,10 @@ class RunLocalFileNode:
             exit_code = proc.returncode
             success = (exit_code == 0)
 
-            _safe_print(f"[SaturnNodes LocalRunner] Completed with exit code {exit_code} (success: {success}).")
+            print(f"[SaturnNodes LocalRunner] Completed with exit code {exit_code} (success: {success}).")
             return (stdout_data or "", stderr_data or "", exit_code, success, passthrough_out)
 
         except Exception as e:
             err_msg = f"Process execution error: {str(e)}"
-            _safe_print(f"[SaturnNodes LocalRunner] {err_msg}")
+            print(f"[SaturnNodes LocalRunner] {err_msg}")
             return ("", err_msg, -1, False, passthrough_out)

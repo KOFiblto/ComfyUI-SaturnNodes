@@ -450,6 +450,46 @@ class TestApplierNode(CharacterPresetTestCase):
         loader.assert_not_called()
         usage.assert_called_once_with("krea2/Chey.safetensors")
 
+    def test_applier_forwards_lora_metadata(self):
+        lora_file = os.path.join(self.temp_dir, "Chey.safetensors")
+        with open(lora_file, "wb") as handle:
+            handle.write(b"stub")
+        meta = {"ss_output_name": "chey"}
+        loader = MagicMock(return_value=("MODEL_META", "CLIP_META"))
+        torch_loader = MagicMock(return_value=({"w": 1}, meta))
+        with patch("folder_paths.get_full_path", return_value=lora_file), \
+             patch.object(cp, "load_torch_file", torch_loader), \
+             patch.object(cp.comfy.sd, "load_lora_for_models", loader), \
+             patch.object(cp, "increment_lora_usage"):
+            m, c = ApplyCharacterLoRAs().apply(
+                "MODEL",
+                "CLIP",
+                loras=[{"name": "krea2/Chey.safetensors", "strength_model": 0.9, "strength_clip": 0.7}],
+            )
+        self.assertEqual((m, c), ("MODEL_META", "CLIP_META"))
+        loader.assert_called_once()
+        self.assertEqual(loader.call_args.kwargs.get("lora_metadata"), meta)
+
+    def test_preview_full_bypasses_thumbnail_generation(self):
+        from PIL import Image
+        save_card("Chey", {"trigger": "Chey"})
+        sidecar = os.path.splitext(card_json_path("Chey"))[0] + ".png"
+        Image.new("RGB", (400, 400), (120, 80, 40)).save(sidecar)
+        cp.invalidate_card_cache()
+
+        with patch.object(cp, "_shared_get_or_create_thumbnail") as mock_thumb:
+            full_path = cp._resolve_card_preview_and_thumb("Chey", full=True)
+            self.assertEqual(os.path.normcase(full_path), os.path.normcase(sidecar))
+            mock_thumb.assert_not_called()
+
+        thumb_file = os.path.join(self.temp_dir, "thumb.webp")
+        with open(thumb_file, "wb") as handle:
+            handle.write(b"webp")
+        with patch.object(cp, "_shared_get_or_create_thumbnail", return_value=thumb_file) as mock_thumb:
+            thumb_path = cp._resolve_card_preview_and_thumb("Chey", full=False)
+            self.assertEqual(thumb_path, thumb_file)
+            mock_thumb.assert_called_once()
+
 
 class TestReadAuthorization(CharacterPresetTestCase):
     """Read-only card routes are loaded by plain fetch/<img>, which cannot send
@@ -739,6 +779,68 @@ class TestMaintenanceHelpers(CharacterPresetTestCase):
         self.assertEqual([c["id"] for c in cp.match_cards(p2, cards, match_index=1)], ["PersonB"])
         self.assertEqual([c["id"] for c in cp.match_cards(p2, cards, match_all=True)], ["Emma Watson Young", "PersonB"])
 
+    def test_case_only_rename_preserves_card_and_thumbnail(self):
+        save_card("chey", {"trigger": "Chey", "positive": "portrait"})
+        thumb_path = os.path.splitext(card_json_path("chey"))[0] + ".png"
+        with open(thumb_path, "wb") as handle:
+            handle.write(b"png-bytes")
+        with open(cp.USAGE_FILE, "w", encoding="utf-8") as handle:
+            json.dump({"chey": 5}, handle)
+
+        status, body = cp._save_card_with_rename(
+            "Chey",
+            "chey",
+            {"trigger": "Chey", "positive": "portrait updated"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body["card"]["id"], "Chey")
+        self.assertTrue(os.path.exists(card_json_path("Chey")))
+        self.assertEqual(load_card("Chey")["positive"], "portrait updated")
+        self.assertTrue(os.path.exists(os.path.splitext(card_json_path("Chey"))[0] + ".png"))
+        self.assertEqual(cp.load_usage().get("Chey"), 5)
+        self.assertNotIn("chey", cp.load_usage())
+
+    def test_rename_onto_distinct_existing_card_returns_409(self):
+        save_card("Alpha", {"trigger": "Alpha"})
+        save_card("Beta", {"trigger": "Beta"})
+        status, body = cp._save_card_with_rename("Beta", "Alpha", {"trigger": "Alpha"})
+        self.assertEqual(status, 409)
+        self.assertIn("exists", body["error"].lower())
+
+    def test_cycle_state_is_lru_capped_at_100(self):
+        state = {f"k_{i}": {"index": i, "last_updated": i} for i in range(120)}
+        cp._save_cycle_state(state)
+        loaded = cp._load_cycle_state()
+        self.assertEqual(len(loaded), 100)
+        self.assertNotIn("k_0", loaded)
+        self.assertIn("k_119", loaded)
+
+    def test_whole_word_unicode_and_uppercase_case_sensitive(self):
+        cards = [
+            {"id": "upper", "name": "Upper", "triggers": ["HERA"]},
+            {"id": "uni", "name": "Uni", "triggers": ["Élodie"]},
+        ]
+        self.assertEqual([c["id"] for c in cp.match_cards("AHERA", cards, "Whole Word", case_sensitive=True)], [])
+        self.assertEqual([c["id"] for c in cp.match_cards("meet HERA here", cards, "Whole Word", case_sensitive=True)], ["upper"])
+        self.assertEqual([c["id"] for c in cp.match_cards("avec Élodie!", cards, "Whole Word", case_sensitive=True)], ["uni"])
+
+    def test_match_cards_keeps_later_non_overlapping_trigger(self):
+        cards = [
+            {"id": "emma", "name": "Emma", "triggers": ["Emma Watson"]},
+            {"id": "young", "name": "Young", "triggers": ["Young Emma Watson"]},
+        ]
+        prompt = "Young Emma Watson meets Emma Watson later"
+        matched = cp.match_cards(prompt, cards, "Whole Word", match_all=True)
+        self.assertEqual([c["id"] for c in matched], ["young", "emma"])
+
+    def test_parse_selected_rejects_malformed_types(self):
+        self.assertEqual(parse_selected(123), [])
+        self.assertEqual(parse_selected({"a": 1}), [])
+        self.assertEqual(parse_selected([1, {"bad": True}, "valid"]), ["valid"])
+
+    def test_is_safe_card_id_rejects_windows_invalid_chars(self):
+        for bad in ['bad<name', 'bad>name', 'bad"name', 'bad|name', 'bad?name', 'bad*name']:
+            self.assertFalse(cp.is_safe_card_id(bad), bad)
 
 
 if __name__ == "__main__":

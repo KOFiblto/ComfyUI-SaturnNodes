@@ -1,31 +1,17 @@
 import os
-import time
-import torch
-import numpy as np
 import re
+import threading
+import time
+import numpy as np
+import torch
 from PIL import Image, ImageOps
 import comfy.model_management
-from .utils import sanitize_folder_path, is_safe_path, get_allowed_folder_watch_directories
-
-def get_current_prompt_id():
-    try:
-        from server import PromptServer
-        server = getattr(PromptServer, "instance", None)
-        if server and hasattr(server, "prompt_queue"):
-            queue = server.prompt_queue
-            if hasattr(queue, "currently_running") and queue.currently_running:
-                mutex = getattr(queue, "mutex", None)
-                if mutex:
-                    with mutex:
-                        items = list(queue.currently_running.values())
-                else:
-                    items = list(queue.currently_running.values())
-                for item in items:
-                    if isinstance(item, (tuple, list)) and len(item) > 1:
-                        return str(item[1])
-    except Exception:
-        pass
-    return None
+from .utils import (
+    sanitize_folder_path,
+    is_safe_path,
+    get_allowed_folder_watch_directories,
+    get_current_prompt_id,
+)
 
 def is_file_ready(filepath):
     try:
@@ -37,7 +23,31 @@ def is_file_ready(filepath):
     except (OSError, IOError, PermissionError):
         return False
 
+_WATCHER_LOCK = threading.RLock()
 _WATCHER_STATE = {}
+_MAX_WATCHER_KEYS = 100
+
+
+def _sleep_interruptible(seconds):
+    remaining = max(0.0, float(seconds))
+    while remaining > 0.0:
+        comfy.model_management.throw_exception_if_processing_interrupted()
+        chunk = min(0.25, remaining)
+        time.sleep(chunk)
+        remaining -= chunk
+
+
+def _prune_watcher_state():
+    if len(_WATCHER_STATE) > _MAX_WATCHER_KEYS:
+        keep = sorted(
+            _WATCHER_STATE.keys(),
+            key=lambda k: _WATCHER_STATE[k].get("last_updated", 0),
+            reverse=True,
+        )[:_MAX_WATCHER_KEYS]
+        keep_set = set(keep)
+        for k in [k for k in _WATCHER_STATE.keys() if k not in keep_set]:
+            del _WATCHER_STATE[k]
+
 
 class LoadImageFromFolder:
     @classmethod
@@ -68,8 +78,8 @@ class LoadImageFromFolder:
         return float("NaN")
 
     def create_dummy_image(self):
-        # Returns a 512x512 standard 0-tensor for safe no-image state
-        return torch.zeros((1, 512, 512, 3), dtype=torch.float32)
+        # Returns a 64x64 standard 0-tensor for safe no-image state
+        return torch.zeros((1, 64, 64, 3), dtype=torch.float32)
 
     def load_and_remove_image(self, filepath, delete_image=False):
         with Image.open(filepath) as img:
@@ -89,7 +99,7 @@ class LoadImageFromFolder:
         return img_tensor
 
     def get_filtered_files(self, folder, sort_by, regex_filter):
-        valid_extensions = ('.png', '.jpg', '.jpeg', '.webp')
+        valid_extensions = ('.png', '.jpg', '.jpeg', '.webp', '.bmp')
         try:
             regex = re.compile(regex_filter)
         except Exception as e:
@@ -97,11 +107,14 @@ class LoadImageFromFolder:
             regex = re.compile(".*")
 
         files = []
-        for f in os.listdir(folder):
-            filepath = os.path.join(folder, f)
-            if os.path.isfile(filepath) and f.lower().endswith(valid_extensions):
-                if regex.search(f) and is_file_ready(filepath):
-                    files.append(filepath)
+        with os.scandir(folder) as it:
+            for entry in it:
+                try:
+                    if entry.is_file(follow_symlinks=False) and entry.name.lower().endswith(valid_extensions):
+                        if regex.search(entry.name):
+                            files.append(entry.path)
+                except OSError:
+                    continue
 
         if not files:
             return []
@@ -126,37 +139,66 @@ class LoadImageFromFolder:
             
         return [x[0] for x in valid_files]
 
-    def _select_file(self, files, delete_image, unique_id, folder):
+    def _try_load_from_candidates(self, files, delete_image, unique_id, folder):
         if not files:
             return None
 
         if delete_image:
-            # When deleting on each run, always consume the first available file
-            return files[0]
+            for filepath in files:
+                comfy.model_management.throw_exception_if_processing_interrupted()
+                if not is_file_ready(filepath):
+                    continue
+                try:
+                    return self.load_and_remove_image(filepath, delete_image=True)
+                except Exception as e:
+                    print(f"[SaturnNodes] Error processing {filepath}: {e}")
+            return None
 
-        # When keeping images (delete_image=False), cycle sequentially through all files!
         state_key = f"{unique_id}_{folder}"
         current_pid = get_current_prompt_id()
-        
-        node_state = _WATCHER_STATE.get(state_key, {"index": 0, "assigned": {}})
-        assigned = node_state.get("assigned", {})
-        current_idx = int(node_state.get("index", 0))
+        num_files = len(files)
 
-        if current_pid and current_pid in assigned:
-            # Re-use exact index on persistent queue crash recovery
-            idx = assigned[current_pid] % len(files)
-        else:
-            idx = current_idx % len(files)
-            if current_pid:
-                assigned[current_pid] = idx
-                if len(assigned) > 50:
-                    for k in list(assigned.keys())[:-50]:
-                        del assigned[k]
-            node_state["index"] = (current_idx + 1) % len(files)
-            node_state["assigned"] = assigned
-            _WATCHER_STATE[state_key] = node_state
+        with _WATCHER_LOCK:
+            node_state = _WATCHER_STATE.get(state_key, {"index": 0, "assigned": {}, "last_updated": 0})
+            assigned = dict(node_state.get("assigned", {}))
+            current_idx = int(node_state.get("index", 0))
+            if current_pid and current_pid in assigned:
+                start_idx = assigned[current_pid] % num_files
+                reused_pid = True
+            else:
+                start_idx = current_idx % num_files
+                reused_pid = False
 
-        return files[idx]
+        # Try candidates starting from start_idx, skipping unreadable/corrupt files
+        for offset in range(num_files):
+            comfy.model_management.throw_exception_if_processing_interrupted()
+            idx = (start_idx + offset) % num_files
+            filepath = files[idx]
+            if not is_file_ready(filepath):
+                continue
+            try:
+                img_tensor = self.load_and_remove_image(filepath, delete_image=False)
+            except Exception as e:
+                print(f"[SaturnNodes] Error processing {filepath}: {e}")
+                continue
+
+            # Advance index only after load succeeds
+            with _WATCHER_LOCK:
+                if current_pid:
+                    assigned.pop(current_pid, None)
+                    assigned[current_pid] = idx
+                    while len(assigned) > 50:
+                        assigned.pop(next(iter(assigned)))
+                next_idx = (idx + 1) % num_files if not reused_pid else current_idx
+                _WATCHER_STATE[state_key] = {
+                    "index": next_idx,
+                    "assigned": assigned,
+                    "last_updated": time.time(),
+                }
+                _prune_watcher_state()
+            return img_tensor
+
+        return None
 
     def watch(self, folder, wait_if_folder_is_empty, rescan_interval, sort_by, regex_filter, delete_image=False, unique_id="default", **kwargs):
         folder = sanitize_folder_path(folder, default_dir="watch")
@@ -168,30 +210,24 @@ class LoadImageFromFolder:
                 if os.path.exists(folder) and os.path.isdir(folder):
                     try:
                         files = self.get_filtered_files(folder, sort_by, regex_filter)
-                        if files:
-                            filepath = self._select_file(files, delete_image, unique_id, folder)
-                            if filepath:
-                                try:
-                                    img_tensor = self.load_and_remove_image(filepath, delete_image=delete_image)
-                                    return (img_tensor, True)
-                                except Exception as e:
-                                    print(f"[SaturnNodes] Error processing {filepath}: {e}")
+                        img_tensor = self._try_load_from_candidates(files, delete_image, unique_id, folder)
+                        if img_tensor is not None:
+                            return (img_tensor, True)
+                    except comfy.model_management.InterruptProcessingException:
+                        raise
                     except Exception as e:
                         print(f"[SaturnNodes] Error accessing directory {folder}: {e}")
 
-                time.sleep(rescan_interval)
+                _sleep_interruptible(rescan_interval)
         else:
             if os.path.exists(folder) and os.path.isdir(folder):
                 try:
                     files = self.get_filtered_files(folder, sort_by, regex_filter)
-                    if files:
-                        filepath = self._select_file(files, delete_image, unique_id, folder)
-                        if filepath:
-                            try:
-                                img_tensor = self.load_and_remove_image(filepath, delete_image=delete_image)
-                                return (img_tensor, True)
-                            except Exception as e:
-                                print(f"[SaturnNodes] Error processing {filepath}: {e}")
+                    img_tensor = self._try_load_from_candidates(files, delete_image, unique_id, folder)
+                    if img_tensor is not None:
+                        return (img_tensor, True)
+                except comfy.model_management.InterruptProcessingException:
+                    raise
                 except Exception as e:
                     print(f"[SaturnNodes] Error accessing directory {folder}: {e}")
 

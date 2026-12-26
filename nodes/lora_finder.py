@@ -1,17 +1,22 @@
 import os
 import re
 import folder_paths
+import comfy.model_management
 import comfy.sd
 from comfy.utils import load_torch_file
 from .lora_loader import (
     get_filtered_loras_mapping,
     increment_lora_usage,
+    load_lora_for_models_with_metadata,
     LORA_CATEGORY,
     LORA_OUTPUT_FORMAT_CHOICES
 )
 from .utils import parse_pretty_name, format_lora_output_name
 
 class TextLoraFinder:
+    def __init__(self):
+        self.loaded_lora = None
+
     @classmethod
     def INPUT_TYPES(cls):
         return {
@@ -96,7 +101,8 @@ class TextLoraFinder:
                 try:
                     pattern = re.compile(custom_regex, re.IGNORECASE)
                     for m in pattern.finditer(text_str):
-                        matched_text = m.group(0).strip().lower()
+                        group_val = m.group(1) if (pattern.groups >= 1 and m.group(1) is not None) else m.group(0)
+                        matched_text = group_val.strip().lower()
                         for display_name, sys_path in lookup.get(matched_text, []):
                             if sys_path in seen_paths:
                                 continue
@@ -163,15 +169,22 @@ class TextLoraFinder:
         formatted_names = []
 
         for start_idx, disp_name, sys_path in selected_matches:
+            comfy.model_management.throw_exception_if_processing_interrupted()
             lora_path = folder_paths.get_full_path("loras", sys_path)
             if not lora_path or not os.path.exists(lora_path):
                 continue
 
             if strength_model != 0 or strength_clip != 0:
                 try:
-                    lora_weights = load_torch_file(lora_path, safe_load=True)
-                    current_model, current_clip = comfy.sd.load_lora_for_models(
-                        current_model, current_clip, lora_weights, strength_model, strength_clip
+                    current_model, current_clip = load_lora_for_models_with_metadata(
+                        current_model,
+                        current_clip,
+                        lora_path,
+                        strength_model,
+                        strength_clip,
+                        load_torch_fn=load_torch_file,
+                        apply_lora_fn=comfy.sd.load_lora_for_models,
+                        cache_holder=self,
                     )
                     increment_lora_usage(sys_path)
                 except Exception as e:

@@ -9,6 +9,7 @@ import {
     createWindow,
     stripImports,
 } from "./fake_dom.mjs";
+import { apiUrl, getBoolSetting } from "../web/js/graph_utils.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "..");
@@ -36,7 +37,6 @@ source += `
 globalThis.__copyTest = {
     injectCopyPromptNextToDownload,
     injectContextMenuCopy,
-    injectHoverCopyAction,
     registerAssetInteraction,
     getActiveImageSrc,
     scanAndInject,
@@ -52,6 +52,8 @@ const context = vm.createContext({
     navigator: {},
     app,
     api: { addEventListener() {}, fetchApi: async () => null },
+    apiUrl,
+    getBoolSetting,
     MutationObserver: FakeMutationObserver,
     setTimeout: () => 0,
     clearTimeout: () => {},
@@ -170,7 +172,7 @@ assert.equal(
 const menuCard = makeCard("menu-1", "menu-image.png");
 copyTest.registerAssetInteraction(menuCard.img);
 const menu = document.createElement("div");
-menu.className = "p-contextmenu";
+menu.setAttribute("role", "menu");
 const downloadItem = document.createElement("li");
 downloadItem.setAttribute("role", "menuitem");
 downloadItem.setAttribute("aria-label", "Download");

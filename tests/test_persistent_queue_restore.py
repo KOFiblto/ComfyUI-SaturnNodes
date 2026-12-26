@@ -54,7 +54,11 @@ class FakePromptQueue:
     def delete_queue_item(self, predicate):
         if self.fail_delete:
             raise RuntimeError("delete failed")
-        self.queue = [item for item in self.queue if not predicate(item)]
+        for idx, item in enumerate(self.queue):
+            if predicate(item):
+                del self.queue[idx]
+                return True
+        return False
 
     def wipe_queue(self):
         if self.fail_wipe:
@@ -375,6 +379,36 @@ class TestPersistentQueueRestore(unittest.TestCase):
             [item["item"][3]["client_id"] for item in payload["items"]],
             ["client-x", "client-x"],
         )
+
+    def test_add_item_strips_sensitive_tokens_in_item_5(self):
+        item = (0, "secret-pid", {"prompt": {}}, {"client_id": "c1"}, [], {"auth_token_comfy_org": "super-secret"})
+        self.manager.add_item(item)
+        self.manager.flush()
+        payload = self._read_payload()
+        saved_item = payload["items"][0]["item"]
+        self.assertEqual(len(saved_item), 6)
+        self.assertEqual(saved_item[5], {})
+
+    def test_pause_queue_interrupt_while_paused_clears_pause(self):
+        pm = queue_control.PauseQueueManager()
+        pm.paused = True
+        pm.is_waiting = True
+        pm.event.clear()
+
+        fake_queue = SimpleNamespace(get=MagicMock(return_value=None))
+        fake_server = SimpleNamespace(prompt_queue=fake_queue, send_sync=MagicMock())
+        fake_mm = SimpleNamespace(processing_interrupted=MagicMock(return_value=True))
+        fake_comfy = SimpleNamespace(model_management=fake_mm)
+
+        with patch.object(queue_control.PromptServer, "instance", fake_server), \
+             patch.dict(sys.modules, {"comfy": fake_comfy, "comfy.model_management": fake_mm}):
+            pm.patch_all()
+            result = fake_queue.get(timeout=0.05)
+
+        self.assertIsNone(result)
+        self.assertFalse(pm.paused)
+        self.assertFalse(pm.is_waiting)
+        self.assertTrue(pm.event.is_set())
 
 
 if __name__ == "__main__":

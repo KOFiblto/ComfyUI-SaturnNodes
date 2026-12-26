@@ -1,6 +1,7 @@
 import { app } from "/scripts/app.js";
 import { api } from "/scripts/api.js";
 import { authenticatedFetch } from "./js/auth_helper.js";
+import { getBoolSetting, getRootGraph, getSettingValue } from "./js/graph_utils.js";
 
 // 36 Curated Accessible, High-Contrast Cycling Colors for Batch Visual Grouping
 const BATCH_COLORS = [
@@ -103,7 +104,7 @@ function getNextBatch(batchCount = 1) {
     batchCounter++;
     const colorIndex = (batchCounter - 1) % BATCH_COLORS.length;
     const color = BATCH_COLORS[colorIndex];
-    const batchId = `batch_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`;
+    const batchId = `batch_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     
     const batch = {
         batchId,
@@ -241,49 +242,15 @@ function removeBatchLineFromElement(element) {
 
 // Check if SaturnNodes Batch Queue is enabled in settings
 function isBatchQueueEnabled() {
-    try {
-        if (app.extensionManager?.setting?.get) {
-            const val = app.extensionManager.setting.get(SETTING_ID);
-            if (val !== undefined) return val !== false;
-        }
-        if (app.ui?.settings?.get) {
-            const val = app.ui.settings.get(SETTING_ID);
-            if (val !== undefined) return val !== false;
-        }
-    } catch (e) {}
-    return true;
+    return getBoolSetting(app, SETTING_ID, true);
 }
 
 function isSnapshotGuardEnabled() {
-    try {
-        if (app.extensionManager?.setting?.get) {
-            const val = app.extensionManager.setting.get(SETTING_SNAPSHOT_GUARD);
-            if (val !== undefined) return val !== false;
-        }
-        if (app.ui?.settings?.get) {
-            const val = app.ui.settings.get(SETTING_SNAPSHOT_GUARD);
-            if (val !== undefined) return val !== false;
-        }
-    } catch (e) {}
-    return true;
+    return getBoolSetting(app, SETTING_SNAPSHOT_GUARD, true);
 }
 
 function isTabSafeBatchEnabled() {
-    try {
-        if (app.extensionManager?.setting?.get) {
-            const val = app.extensionManager.setting.get(SETTING_TAB_SAFE_BATCH);
-            if (val !== undefined) return Boolean(val);
-        }
-        if (app.ui?.settings?.getSettingValue) {
-            const val = app.ui.settings.getSettingValue(SETTING_TAB_SAFE_BATCH);
-            if (val !== undefined) return Boolean(val);
-        }
-        if (app.ui?.settings?.get) {
-            const val = app.ui.settings.get(SETTING_TAB_SAFE_BATCH);
-            if (val !== undefined) return Boolean(val);
-        }
-    } catch (e) {}
-    return false;
+    return getBoolSetting(app, SETTING_TAB_SAFE_BATCH, false);
 }
 
 function generateRandomSeed() {
@@ -298,7 +265,10 @@ function generateRandomSeed() {
 
 function captureSeedModesAtClick() {
     const modes = new Map();
+    const visited = new Set();
     const walkGraph = (graph, prefix = "") => {
+        if (!graph || typeof graph !== "object" || visited.has(graph)) return;
+        visited.add(graph);
         const nodes = graph?._nodes || graph?.nodes || [];
         for (const node of nodes) {
             if (!node || node.id === undefined) continue;
@@ -309,7 +279,6 @@ function captureSeedModesAtClick() {
             );
             if (ctrlWidget && typeof ctrlWidget.value === "string") {
                 modes.set(fullId, ctrlWidget.value.toLowerCase());
-                modes.set(String(node.id), ctrlWidget.value.toLowerCase());
             }
             if (node.subgraph) {
                 walkGraph(node.subgraph, fullId);
@@ -317,7 +286,7 @@ function captureSeedModesAtClick() {
         }
     };
     try {
-        walkGraph(app?.graph);
+        walkGraph(getRootGraph(app));
     } catch (_) {}
     return modes;
 }
@@ -328,7 +297,8 @@ function buildSnapshotBatchItem(basePrompt, seedModes, stepIndex) {
 
     for (const [nodeId, nodeObj] of Object.entries(cloned.output)) {
         if (!nodeObj || !nodeObj.inputs) continue;
-        const mode = seedModes?.get(String(nodeId)) || "randomize";
+        // Default to "fixed": only step nodes with an explicit control widget
+        const mode = seedModes?.get(String(nodeId)) || "fixed";
         if (mode === "fixed") continue;
 
         for (const [key, val] of Object.entries(nodeObj.inputs)) {
@@ -342,8 +312,10 @@ function buildSnapshotBatchItem(basePrompt, seedModes, stepIndex) {
                 nextNum = baseNum + stepIndex;
             } else if (mode === "decrement") {
                 nextNum = Math.max(0, baseNum - stepIndex);
-            } else {
+            } else if (mode === "randomize") {
                 nextNum = generateRandomSeed();
+            } else {
+                continue;
             }
             nodeObj.inputs[key] = isString ? String(nextNum) : nextNum;
         }
@@ -394,7 +366,8 @@ function mergeDynamicSeeds(snapPrompt, livePrompt) {
                 if (!snapNode || snapNode.id === undefined) continue;
                 const liveWfNode = liveWorkflowMap.get(String(snapNode.id));
                 if (liveWfNode && Array.isArray(liveWfNode.widgets_values) && Array.isArray(snapNode.widgets_values)) {
-                    const graphNode = app.graph?.getNodeById?.(snapNode.id) || app.graph?.getNodeById?.(Number(snapNode.id));
+                    const rootGraph = getRootGraph(app);
+                    const graphNode = rootGraph?.getNodeById?.(snapNode.id) || rootGraph?.getNodeById?.(Number(snapNode.id));
                     for (let i = 0; i < liveWfNode.widgets_values.length; i++) {
                         const liveVal = liveWfNode.widgets_values[i];
                         const snapVal = snapNode.widgets_values[i];
@@ -491,7 +464,7 @@ function scheduleBatchVisualRefresh(durationMs = 1200) {
 }
 
 // Refresh visual lines in DOM for both v1 and v2
-async function updateQueueBatchVisuals() {
+function updateQueueBatchVisuals() {
     if (!isBatchQueueEnabled()) {
         document.querySelectorAll(".saturnnodes-batch-line-wrap").forEach(el => el.remove());
         return;
@@ -597,6 +570,116 @@ let batchSubmissionQueue = Promise.resolve();
 // Number of queue actions whose submission turn has not settled yet. Used to
 // detect that ComfyUI will serialize this prompt later instead of immediately.
 let pendingSubmissions = 0;
+// Re-entrancy guard for direct tab-safe batch submission (replaces removed
+// `app.processingQueue` property in ComfyUI 1.61+).
+let _submittingTabSafeBatch = false;
+
+function extractPartialQueueNodeIds(optionsOrQueueNodeIds) {
+    if (Array.isArray(optionsOrQueueNodeIds)) {
+        return optionsOrQueueNodeIds.length > 0 ? optionsOrQueueNodeIds : null;
+    }
+    if (optionsOrQueueNodeIds && typeof optionsOrQueueNodeIds === "object") {
+        const ids = optionsOrQueueNodeIds.queueNodeIds ?? optionsOrQueueNodeIds.partialExecutionTargets;
+        if (Array.isArray(ids) && ids.length > 0) {
+            return ids;
+        }
+    }
+    return null;
+}
+
+function buildTabSafeSubmissionOptions(optionsOrQueueNodeIds) {
+    const optsObj = (optionsOrQueueNodeIds && !Array.isArray(optionsOrQueueNodeIds) && typeof optionsOrQueueNodeIds === "object")
+        ? optionsOrQueueNodeIds
+        : null;
+    const apiOptions = {};
+    const authOverrides = {};
+
+    const previewMethod = optsObj?.previewMethod ?? getSettingValue(app, "Comfy.Execution.PreviewMethod");
+    if (previewMethod && previewMethod !== "default") {
+        apiOptions.previewMethod = previewMethod;
+    }
+
+    if (optsObj) {
+        for (const key of ["workflowPath", "extra_data"]) {
+            if (optsObj[key] !== undefined) {
+                apiOptions[key] = optsObj[key];
+            }
+        }
+        if (optsObj.apiKey !== undefined) {
+            authOverrides.apiKey = optsObj.apiKey;
+        }
+        if (optsObj.authToken !== undefined) {
+            authOverrides.authToken = optsObj.authToken;
+        }
+    }
+
+    return {
+        apiOptions: Object.keys(apiOptions).length > 0 ? apiOptions : undefined,
+        authOverrides,
+    };
+}
+
+function formatQueueErrorMessage(error, nodeErrors) {
+    const parts = [];
+    if (typeof error === "string" && error.trim()) {
+        parts.push(error.trim());
+    } else if (error && typeof error === "object") {
+        const respErr = error.response?.error;
+        if (typeof respErr === "string" && respErr.trim()) {
+            parts.push(respErr.trim());
+        } else if (respErr && typeof respErr === "object") {
+            const msg = respErr.message || "";
+            const details = respErr.details || "";
+            if (msg) parts.push(details ? `${msg}: ${details}` : msg);
+        }
+        if (!parts.length) {
+            const rendered = typeof error.toString === "function" ? error.toString() : "";
+            if (rendered && rendered !== "[object Object]") {
+                parts.push(rendered);
+            } else if (error.message) {
+                parts.push(String(error.message));
+            }
+        }
+    }
+
+    if (nodeErrors && typeof nodeErrors === "object") {
+        const nodeLines = [];
+        for (const [nodeId, nodeErr] of Object.entries(nodeErrors)) {
+            if (!nodeErr || typeof nodeErr !== "object") continue;
+            const title = nodeErr.class_type || `Node ${nodeId}`;
+            const reasons = Array.isArray(nodeErr.errors)
+                ? nodeErr.errors.map(r => (r?.details ? `${r.message}: ${r.details}` : r?.message)).filter(Boolean)
+                : [];
+            nodeLines.push(reasons.length ? `${title}: ${reasons.join("; ")}` : title);
+        }
+        if (nodeLines.length) {
+            parts.push(nodeLines.join("\n"));
+        }
+    }
+
+    return parts.filter(Boolean).join("\n") || "Failed to queue prompt.";
+}
+
+function surfaceQueueSubmissionError(error, nodeErrors) {
+    const detail = formatQueueErrorMessage(error, nodeErrors);
+    console.error("[SaturnNodes BatchQueue] Tab-safe batch submission failed:", error || nodeErrors);
+    try {
+        if (app?.extensionManager?.toast?.add) {
+            app.extensionManager.toast.add({
+                severity: "error",
+                summary: "Prompt Execution Error",
+                detail,
+                life: 8000
+            });
+            return;
+        }
+    } catch (_) {}
+    try {
+        if (typeof app?.ui?.dialog?.show === "function") {
+            app.ui.dialog.show(detail);
+        }
+    } catch (_) {}
+}
 
 function capturePromptAtClick() {
     // Serialize the graph now, while the canvas still shows what the user
@@ -625,20 +708,21 @@ function setupQueueHooks() {
     // 1. Hook app.queuePrompt to know when a batch is initiated
     if (app && typeof app.queuePrompt === "function") {
         const origQueuePrompt = app.queuePrompt.bind(app);
-        app.queuePrompt = async function(number, batchCount = 1, queueNodeIds) {
+        app.queuePrompt = async function(number, batchCount = 1, optionsOrQueueNodeIds) {
             const count = Math.max(1, parseInt(batchCount, 10) || 1);
 
-            const useTabSafeDirect = isTabSafeBatchEnabled() && count > 1 && !queueNodeIds;
+            const hasPartialQueueNodes = extractPartialQueueNodeIds(optionsOrQueueNodeIds) !== null;
+            const useTabSafeDirect = isTabSafeBatchEnabled() && count > 1 && !hasPartialQueueNodes;
 
-            // Only ComfyUI's own processing loop or this submission queue can
-            // delay serialization. When idle, ComfyUI snapshots immediately, so
-            // skipping the extra graphToPrompt() keeps single clicks cheap —
-            // unless Tab-Safe Click-Time Batch Submission is enabled, in which
-            // case we ALWAYS snapshot once at click time so switching tabs
-            // immediately after clicking Run never aborts the batch.
+            // Only an already-queued submission turn can delay serialization.
+            // When idle, ComfyUI snapshots immediately, so skipping the extra
+            // graphToPrompt() keeps single clicks cheap — unless Tab-Safe
+            // Click-Time Batch Submission is enabled, in which case we ALWAYS
+            // snapshot once at click time so switching tabs immediately after
+            // clicking Run never aborts the batch.
             const shouldCapture = useTabSafeDirect || (
                 isSnapshotGuardEnabled() &&
-                (pendingSubmissions > 0 || (app && app.processingQueue === true))
+                (pendingSubmissions > 0 || _submittingTabSafeBatch)
             );
             const clickPromptPromise = shouldCapture ? capturePromptAtClick() : null;
             const clickSeedModes = useTabSafeDirect ? captureSeedModesAtClick() : null;
@@ -652,20 +736,72 @@ function setupQueueHooks() {
                     batch.clickPromptPromise = clickPromptPromise;
                 }
                 activeBatchContext = batch;
-                saveStorage();
                 try {
                     if (useTabSafeDirect && clickPromptPromise) {
                         const basePrompt = await clickPromptPromise;
                         if (basePrompt && basePrompt.output) {
                             batch.tabSafeDirect = true;
-                            for (let i = 0; i < count; i++) {
-                                const itemPrompt = buildSnapshotBatchItem(basePrompt, clickSeedModes, i);
-                                await api.queuePrompt(number, itemPrompt);
+                            const { apiOptions, authOverrides } = buildTabSafeSubmissionOptions(optionsOrQueueNodeIds);
+                            const hadPrevApiKey = api && Object.prototype.hasOwnProperty.call(api, "apiKey");
+                            const prevApiKey = api?.apiKey;
+                            const hadPrevAuthToken = api && Object.prototype.hasOwnProperty.call(api, "authToken");
+                            const prevAuthToken = api?.authToken;
+
+                            let hadError = false;
+                            let queuedCount = 0;
+                            _submittingTabSafeBatch = true;
+                            try {
+                                if (api && authOverrides.apiKey !== undefined && prevApiKey === undefined) {
+                                    api.apiKey = authOverrides.apiKey;
+                                }
+                                if (api && authOverrides.authToken !== undefined && prevAuthToken === undefined) {
+                                    api.authToken = authOverrides.authToken;
+                                }
+                                for (let i = 0; i < count; i++) {
+                                    const itemPrompt = buildSnapshotBatchItem(basePrompt, clickSeedModes, i);
+                                    let res;
+                                    try {
+                                        res = apiOptions !== undefined
+                                            ? await api.queuePrompt(number, itemPrompt, apiOptions)
+                                            : await api.queuePrompt(number, itemPrompt);
+                                    } catch (err) {
+                                        hadError = true;
+                                        surfaceQueueSubmissionError(err, err?.response?.node_errors);
+                                        break;
+                                    }
+                                    if (res && res.node_errors && Object.keys(res.node_errors).length > 0) {
+                                        hadError = true;
+                                        surfaceQueueSubmissionError(
+                                            res.error || "Workflow validation failed with node errors.",
+                                            res.node_errors
+                                        );
+                                        if (!res.prompt_id) break;
+                                    }
+                                    queuedCount++;
+                                }
+                            } finally {
+                                _submittingTabSafeBatch = false;
+                                if (api && authOverrides.apiKey !== undefined && prevApiKey === undefined) {
+                                    if (hadPrevApiKey) api.apiKey = prevApiKey;
+                                    else delete api.apiKey;
+                                }
+                                if (api && authOverrides.authToken !== undefined && prevAuthToken === undefined) {
+                                    if (hadPrevAuthToken) api.authToken = prevAuthToken;
+                                    else delete api.authToken;
+                                }
                             }
-                            return true;
+                            if (queuedCount > 0) {
+                                try {
+                                    app?.ui?.queue?.update?.()?.catch?.(() => {});
+                                } catch (_) {}
+                                try {
+                                    api?.dispatchCustomEvent?.("promptQueued", { number, batchCount: queuedCount });
+                                } catch (_) {}
+                            }
+                            return !hadError;
                         }
                     }
-                    return await origQueuePrompt(number, batchCount, queueNodeIds);
+                    return await origQueuePrompt(number, batchCount, optionsOrQueueNodeIds);
                 } finally {
                     activeBatchContext = null;
                 }
@@ -682,18 +818,13 @@ function setupQueueHooks() {
     // 2. Hook api.queuePrompt to record every generated prompt_id & enforce snapshot guard
     if (api && typeof api.queuePrompt === "function") {
         const origApiQueuePrompt = api.queuePrompt.bind(api);
-        api.queuePrompt = async function(number, prompt, targets) {
+        api.queuePrompt = async function(number, prompt, targets, ...rest) {
             let promptToSend = prompt;
 
             // Reserve the item index before the request is sent; concurrent
-            // submissions must not race on the post-response queue length.
-            if (!activeBatchContext) {
-                activeBatchContext = getNextBatch(1);
-            }
-            // Capture this request's context. A concurrent request may finish
-            // the batch and clear the global reference while we are awaiting
-            // the server.
-            const batchContext = activeBatchContext;
+            // direct api.queuePrompt() calls without an active app batch get
+            // isolated single-item contexts so they cannot cross-contaminate.
+            const batchContext = activeBatchContext || getNextBatch(1);
             if (!Number.isInteger(batchContext.nextItemIndex)) {
                 batchContext.nextItemIndex = 0;
             }
@@ -743,7 +874,7 @@ function setupQueueHooks() {
 
             let res;
             try {
-                res = await origApiQueuePrompt(number, promptToSend, targets);
+                res = await origApiQueuePrompt(number, promptToSend, targets, ...rest);
             } catch (e) {
                 batchContext.inFlight--;
                 if (activeBatchContext === batchContext &&

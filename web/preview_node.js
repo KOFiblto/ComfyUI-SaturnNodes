@@ -2,6 +2,7 @@ import { app } from "/scripts/app.js";
 import { api } from "/scripts/api.js";
 import { PreviewManager } from "./js/preview_manager.js";
 import { resolveLiveElement } from "./js/live_dom.js";
+import { isNodeClass } from "./js/graph_utils.js";
 
 // Global CSS injection to guarantee zero-expansion in Vue Node 2.0 and LiteGraph
 if (typeof document !== "undefined") {
@@ -67,6 +68,7 @@ function isSamplerNode(type = "", title = "") {
 function getKSamplerNodes() {
     const samplers = [];
     const visitedNodes = new Set();
+    const visitedGraphs = new Set();
 
     const checkNode = (node, prefix = "") => {
         if (!node) return;
@@ -85,15 +87,16 @@ function getKSamplerNodes() {
             });
         }
 
-        // Deep subgraph / group exploration
-        const sub = node.subgraph || node.inner_graph || (typeof node.getInnerGraph === "function" ? node.getInnerGraph() : null) || node.sub_nodes || node.nodes;
-        if (sub) {
+        // Deep subgraph / group exploration (no arbitrary node.nodes fallback)
+        const sub = node.subgraph || node.inner_graph || (typeof node.getInnerGraph === "function" ? node.getInnerGraph() : null) || node.sub_nodes;
+        if (sub && typeof sub === "object") {
             traverseGraph(sub, title);
         }
     };
 
     const traverseGraph = (graph, prefix = "") => {
-        if (!graph) return;
+        if (!graph || typeof graph !== "object" || visitedGraphs.has(graph)) return;
+        visitedGraphs.add(graph);
         let nodesList = [];
         if (Array.isArray(graph._nodes)) {
             nodesList = graph._nodes;
@@ -116,14 +119,15 @@ function getKSamplerNodes() {
         if (app.canvas?.graph && app.canvas.graph !== app.graph) traverseGraph(app.canvas.graph);
     }
 
-    // Comprehensive DOM search for any rendered nodes in canvas (Vue Node 2.0 and LiteGraph)
+    // Read textContent on node headers only to avoid forced layout reflows
     if (typeof document !== "undefined") {
         document.querySelectorAll('[data-node-id], [data-widgets-grid-node-id], .lg-node, [node-id]').forEach(el => {
             const id = el.dataset.nodeId || el.dataset.widgetsGridNodeId || el.getAttribute('data-node-id') || el.getAttribute('node-id');
             if (!id || visitedNodes.has(String(id))) return;
 
             const headerEl = el.querySelector('[data-testid^="node-header-"], [data-testid="node-title"], .lg-node-header, .node-title');
-            const text = (headerEl ? headerEl.innerText : el.innerText) || "";
+            const text = (headerEl?.textContent || "").trim();
+            if (!text) return;
 
             if (isSamplerNode("", text)) {
                 visitedNodes.add(String(id));
@@ -138,16 +142,36 @@ function getKSamplerNodes() {
     return samplers;
 }
 
+let _dropdownUpdateTimer = null;
+function scheduleDropdownUpdate(delayMs = 150) {
+    clearTimeout(_dropdownUpdateTimer);
+    _dropdownUpdateTimer = setTimeout(() => {
+        _dropdownUpdateTimer = null;
+        updateAllPreviewNodeDropdowns();
+    }, delayMs);
+}
+
+function arraysEqual(a, b) {
+    if (a === b) return true;
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+        if (a[i] !== b[i]) return false;
+    }
+    return true;
+}
+
 function updateAllPreviewNodeDropdowns() {
     if (!app || !app.graph) return;
     
     const previewNodes = [];
+    const visitedGraphs = new Set();
     const collectPreviewNodes = (g) => {
-        if (!g) return;
+        if (!g || typeof g !== "object" || visitedGraphs.has(g)) return;
+        visitedGraphs.add(g);
         const list = g._nodes || g.nodes || (g._nodes_by_id ? Object.values(g._nodes_by_id) : []);
         if (Array.isArray(list)) {
             for (const n of list) {
-                if (n && n.type === "PreviewLatentLive") previewNodes.push(n);
+                if (isNodeClass(n, "PreviewLatentLive")) previewNodes.push(n);
                 if (n && n.subgraph) collectPreviewNodes(n.subgraph);
             }
         }
@@ -155,6 +179,7 @@ function updateAllPreviewNodeDropdowns() {
 
     collectPreviewNodes(app.graph);
     if (app.rootGraph && app.rootGraph !== app.graph) collectPreviewNodes(app.rootGraph);
+    if (!previewNodes.length) return;
 
     const currentNodes = getKSamplerNodes();
     const currentValues = ["Auto", ...currentNodes.map(n => `${n.title} (${n.id})`)];
@@ -164,13 +189,15 @@ function updateAllPreviewNodeDropdowns() {
         if (widget) {
             const currentVal = widget.value;
             widget.options = widget.options || {};
-            widget.options.values = [...currentValues];
-            
-            if (currentVal && currentVal !== "Auto" && !currentValues.includes(currentVal)) {
-                widget.options.values.push(currentVal);
+            const nextValues = [...currentValues];
+            if (currentVal && currentVal !== "Auto" && !nextValues.includes(currentVal)) {
+                nextValues.push(currentVal);
             }
-            if (typeof node.setDirtyCanvas === "function") {
-                node.setDirtyCanvas(true, true);
+            if (!arraysEqual(widget.options.values, nextValues)) {
+                widget.options.values = nextValues;
+                if (typeof node.setDirtyCanvas === "function") {
+                    node.setDirtyCanvas(true, true);
+                }
             }
         }
     }
@@ -180,26 +207,21 @@ app.registerExtension({
     name: "ComfyUI.SaturnNodes.PreviewLatentLive",
     async setup() {
         PreviewManager.init(app, api);
-        
-        api.addEventListener("status", () => {
-            updateAllPreviewNodeDropdowns();
-        });
 
         if (typeof document !== "undefined") {
             document.addEventListener("pointerdown", (e) => {
-                if (e.target && (e.target.closest?.('[data-testid="widget-select-default-trigger"]') || e.target.closest?.('.lg-node') || e.target.closest?.('[data-node-id]'))) {
+                if (e.target && e.target.closest?.('[data-testid="widget-select-default-trigger"]')) {
                     updateAllPreviewNodeDropdowns();
                 }
             }, { passive: true });
         }
     },
-    async loadedGraph() {
-        setTimeout(updateAllPreviewNodeDropdowns, 200);
-        setTimeout(updateAllPreviewNodeDropdowns, 1000);
+    async afterConfigureGraph() {
+        scheduleDropdownUpdate(200);
     },
     async nodeCreated(node) {
-        if (node && node.type === "PreviewLatentLive") {
-            setTimeout(updateAllPreviewNodeDropdowns, 100);
+        if (isNodeClass(node, "PreviewLatentLive") || isSamplerNode(node?.type || node?.comfyClass, node?.title)) {
+            scheduleDropdownUpdate(100);
         }
     },
     async beforeRegisterNodeDef(nodeType, nodeData) {
@@ -286,7 +308,7 @@ app.registerExtension({
                 });
                 
                 PreviewManager.registerNode(this);
-                setTimeout(updateAllPreviewNodeDropdowns, 100);
+                scheduleDropdownUpdate(100);
             };
 
             nodeType.prototype.computeSize = function() {
@@ -303,7 +325,7 @@ app.registerExtension({
             };
 
             nodeType.prototype.onDrawBackground = function(ctx) {
-                if (this.flags.collapsed) return;
+                if (this.flags?.collapsed) return;
                 if (this.imgs && this.imgs.length) {
                     const img = this.imgs[this.imageIndex || 0];
                     if (!img || !img.complete || (img.naturalWidth === 0 && img.width === 0)) return;
@@ -341,7 +363,6 @@ app.registerExtension({
             };
 
             nodeType.prototype.onNewPreview = function(img, samplerId) {
-                updateAllPreviewNodeDropdowns();
                 const sourceWidget = this.widgets?.find(w => w.name === "Source");
                 const selectedSource = sourceWidget ? sourceWidget.value : "Auto";
                 
@@ -357,18 +378,6 @@ app.registerExtension({
                 
                 this.imgs = [img];
                 this.imageIndex = 0;
-                
-                if (typeof document !== "undefined") {
-                    const domImgs = document.querySelectorAll(`[data-node-id="${this.id}"] .saturnnodes-live-preview-img, [data-widgets-grid-node-id="${this.id}"] .saturnnodes-live-preview-img`);
-                    if (domImgs.length > 0) {
-                        domImgs.forEach(imgEl => {
-                            imgEl.src = img.src;
-                            imgEl.style.display = "block";
-                            const fallback = imgEl.parentElement?.querySelector(".saturnnodes-live-preview-fallback");
-                            if (fallback) fallback.style.display = "none";
-                        });
-                    }
-                }
                 
                 if (this.previewImgElement && this.previewFallbackText && img && img.src) {
                     // The Vue node renderer can remount the DOM widget while the

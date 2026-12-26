@@ -30,13 +30,22 @@ export function resolveLiveElement(cachedEl, findFresh) {
  * Re-resolve a node DOM widget by its `data-widget-name` marker.
  * Used by the prompt counter and LoRA count badges.
  */
+function escapeSelectorValue(value) {
+    const str = String(value);
+    if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
+        return CSS.escape(str);
+    }
+    return str.replace(/["\\]/g, "\\$&");
+}
+
 export function resolveLiveWidgetElement(cachedEl, nodeId, widgetName) {
     return resolveLiveElement(cachedEl, () => {
         if (nodeId === undefined || nodeId === null) return null;
-        const id = String(nodeId);
+        const id = escapeSelectorValue(nodeId);
+        const name = escapeSelectorValue(widgetName);
         return document.querySelector(
-            `[data-node-id="${id}"] [data-widget-name="${widgetName}"], ` +
-            `[data-widgets-grid-node-id="${id}"] [data-widget-name="${widgetName}"]`
+            `[data-node-id="${id}"] [data-widget-name="${name}"], ` +
+            `[data-widgets-grid-node-id="${id}"] [data-widget-name="${name}"]`
         );
     });
 }

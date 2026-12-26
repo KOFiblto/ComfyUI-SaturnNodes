@@ -8,25 +8,19 @@ from unittest.mock import MagicMock, patch
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
-
-# Stub ComfyUI's folder_paths if running outside ComfyUI
-if "folder_paths" not in sys.modules:
-    stub_fp = SimpleNamespace(
-        get_user_directory=lambda: tempfile.gettempdir(),
-        get_input_directory=lambda: tempfile.gettempdir(),
-        get_output_directory=lambda: tempfile.gettempdir(),
-        get_temp_directory=lambda: tempfile.gettempdir(),
-    )
-    sys.modules["folder_paths"] = stub_fp
+TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if TESTS_DIR not in sys.path:
+    sys.path.insert(0, TESTS_DIR)
+import test_helper  # noqa: F401  (redirects SaturnNodes state to a temp dir)
 
 from nodes.network_monitor import RemoteConnectionMonitor, extract_client_ip
 
 
-def _make_request(remote="192.168.1.42", method="GET", path="/", ua="Mozilla/5.0 (iPhone) Safari/604.1", upgrade=""):
+def _make_request(remote="192.168.1.42", method="GET", path="/", ua="Mozilla/5.0 (iPhone) Safari/604.1", upgrade="", query=None):
     headers = {"User-Agent": ua}
     if upgrade:
         headers["Upgrade"] = upgrade
-    return SimpleNamespace(remote=remote, method=method, path=path, headers=headers, transport=None)
+    return SimpleNamespace(remote=remote, method=method, path=path, headers=headers, transport=None, query=query or {})
 
 
 class TestRemoteConnectionMonitor(unittest.TestCase):
@@ -61,13 +55,17 @@ class TestRemoteConnectionMonitor(unittest.TestCase):
 
     @patch.object(RemoteConnectionMonitor, "_schedule_dns_lookup", lambda self, ip: None)
     def test_remote_request_logs_and_notifies_with_cooldown(self):
+        self.server.sockets = {"loopback-tab": object(), "remote-tab": object()}
+        self.monitor.record_request(_make_request(remote="127.0.0.1", path="/ws", upgrade="websocket", query={"clientId": "loopback-tab"}))
+
         with patch("nodes.network_monitor.is_monitor_enabled", return_value=True), \
              patch("nodes.network_monitor.is_notify_enabled", return_value=True):
-            # First hit from LAN IP -> logs & notifies
+            # First hit from LAN IP -> logs & notifies ONLY loopback sid
             e1 = self.monitor.record_request(_make_request(remote="192.168.1.77", path="/"))
             self.assertIsNotNone(e1)
             self.assertEqual(e1["ip"], "192.168.1.77")
             self.assertEqual(self.server.send_sync.call_count, 1)
+            self.assertEqual(self.server.send_sync.call_args.kwargs.get("sid"), "loopback-tab")
             self.assertEqual(self.tray.notify.call_count, 1)
 
             # Second hit within 60s cooldown -> counted in summary, NO duplicate alert

@@ -8,6 +8,7 @@ supported and act as categories.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import copy
 import hashlib
@@ -26,20 +27,27 @@ from aiohttp import web
 from server import PromptServer
 
 from .utils import (
+    atomic_write_json,
+    get_current_prompt_id,
     get_env_setting,
+    get_or_create_thumbnail as _shared_get_or_create_thumbnail,
     get_saturnnodes_user_dir,
     is_authenticated_local_request,
     is_local_request,
+    is_safe_path,
     is_same_origin_or_direct,
+    parse_env_bool,
 )
 
 try:  # Keep the applier independent if the LoRA loader module is unavailable.
-    from .lora_loader import increment_lora_usage
+    from .lora_loader import increment_lora_usage, load_lora_for_models_with_metadata
 except Exception:  # pragma: no cover - test stubs
     def increment_lora_usage(*_args, **_kwargs):
         return None
+    load_lora_for_models_with_metadata = None
 
 try:  # ComfyUI runtime
+    import comfy.model_management
     import comfy.sd
     from comfy.utils import load_torch_file
 except Exception:  # pragma: no cover - test stubs provide mocks
@@ -99,14 +107,25 @@ def normalize_card_id(card_id):
     return text
 
 
+_WIN_INVALID_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def _strip_invalid_filename_chars(name):
+    cleaned = _WIN_INVALID_CHARS_RE.sub(" ", str(name or ""))
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
 def is_safe_card_id(card_id):
     if not card_id or len(card_id) > 240:
         return False
     if card_id.startswith("/") or ":" in card_id or "\x00" in card_id:
         return False
     parts = card_id.split("/")
-    if any(part in ("", ".", "..") for part in parts):
-        return False
+    for part in parts:
+        if part in ("", ".", ".."):
+            return False
+        if _WIN_INVALID_CHARS_RE.search(part):
+            return False
     return True
 
 
@@ -146,12 +165,17 @@ def _sidecar_image(base_no_ext):
     return found[0] if found else None
 
 
-def card_preview_path(card_id, card=None, available=None):
+def card_preview_path(card_id, card=None, available=None, sidecar_index=None):
     """Card thumbnail: sidecar image first, then a single LoRA preview."""
     path = card_json_path(card_id)
     if not path:
         return None
-    sidecar = _sidecar_image(os.path.splitext(path)[0])
+    base_no_ext = os.path.splitext(path)[0]
+    if sidecar_index is not None:
+        key = os.path.normcase(base_no_ext)
+        sidecar = sidecar_index.get(key)
+    else:
+        sidecar = _sidecar_image(base_no_ext)
     if sidecar:
         return sidecar
 
@@ -298,10 +322,12 @@ def normalize_card(data, card_id):
     negative = str(raw.get("negative") or raw.get("negative_prompt") or "").strip()
 
     loras = []
-    for entry in raw.get("loras") or []:
-        normalized = normalize_lora_entry(entry)
-        if normalized:
-            loras.append(normalized)
+    raw_loras = raw.get("loras")
+    if isinstance(raw_loras, list):
+        for entry in raw_loras:
+            normalized = normalize_lora_entry(entry)
+            if normalized:
+                loras.append(normalized)
 
     tags = raw.get("tags")
     if isinstance(tags, str):
@@ -356,10 +382,7 @@ def save_card(card_id, card):
         "notes": normalized["notes"],
         "enabled": normalized["enabled"],
     }
-    temp_path = path + ".tmp"
-    with open(temp_path, "w", encoding="utf-8") as handle:
-        json.dump(payload, handle, indent=2, ensure_ascii=False)
-    os.replace(temp_path, path)
+    atomic_write_json(path, payload, indent=2)
     invalidate_card_cache()
     return normalized
 
@@ -382,6 +405,8 @@ def delete_card(card_id):
             removed = True
         except OSError:
             pass
+    if removed:
+        _remove_usage_key(card_id)
     invalidate_card_cache()
     return removed
 
@@ -436,6 +461,21 @@ def invalidate_card_cache():
         _CARD_CACHE["cards"] = []
 
 
+def _build_sidecar_index():
+    """Index all sidecar images under PRESETS_DIR once to avoid O(N^2) os.listdir calls."""
+    index = {}
+    for root, dirs, files in os.walk(PRESETS_DIR):
+        dirs.sort()
+        for filename in sorted(files):
+            lowered = filename.lower()
+            stem, ext = os.path.splitext(lowered)
+            if ext in _IMAGE_EXTENSIONS:
+                full = os.path.join(root, filename)
+                stem_key = os.path.normcase(os.path.join(root, stem))
+                index.setdefault(stem_key, full)
+    return index
+
+
 def list_cards(folder="", include_disabled=False, use_cache=True):
     """Return every card under the presets directory (optionally filtered)."""
     ensure_presets_dir()
@@ -462,9 +502,10 @@ def list_cards(folder="", include_disabled=False, use_cache=True):
 
     usage = load_usage() if usage_tracking_enabled() else {}
     available = available_loras()
+    sidecar_index = _build_sidecar_index()
     for card in cards:
         card["usage"] = usage.get(card["id"], 0)
-        card["has_preview"] = card_preview_path(card["id"], card, available) is not None
+        card["has_preview"] = card_preview_path(card["id"], card, available, sidecar_index=sidecar_index) is not None
         card["missing_loras"] = [
             entry["name"]
             for entry in card["loras"]
@@ -502,16 +543,10 @@ def _scan_cards():
 def list_folders():
     ensure_presets_dir()
     folders = set()
-    for root, dirs, files in os.walk(PRESETS_DIR):
+    for root, _dirs, _files in os.walk(PRESETS_DIR):
         relative = os.path.relpath(root, PRESETS_DIR).replace("\\", "/")
         if relative != ".":
             folders.add(relative)
-        for filename in files:
-            if not filename.lower().endswith(".json"):
-                continue
-            sub = os.path.relpath(root, PRESETS_DIR).replace("\\", "/")
-            if sub != ".":
-                folders.add(sub)
     return sorted(folders)
 
 
@@ -683,8 +718,8 @@ def humanize_lora_name(filename):
             break
     # Capitalise all-lowercase file-name slugs without touching real casing.
     name = " ".join(token[:1].upper() + token[1:] if token.islower() else token for token in tokens)
-    name = re.sub(r"\s+", " ", name).strip()
-    return name or stem
+    name = _strip_invalid_filename_chars(name)
+    return name or _strip_invalid_filename_chars(stem)
 
 
 def lora_version_tag(filename):
@@ -726,7 +761,7 @@ def scan_lora_import(
     overrides = {}
     if isinstance(name_overrides, dict):
         for key, value in name_overrides.items():
-            cleaned = str(value or "").strip()
+            cleaned = _strip_invalid_filename_chars(value)
             if str(key).strip() and cleaned:
                 overrides[str(key).replace("\\", "/").lower()] = cleaned
 
@@ -951,7 +986,7 @@ def import_lora_cards(
 # ---------------------------------------------------------------------------
 
 def usage_tracking_enabled():
-    return str(get_env_setting("ENABLE_CHARACTER_USAGE", "true")).lower() in ("true", "1", "yes", "on")
+    return parse_env_bool(get_env_setting("ENABLE_CHARACTER_USAGE", "true"), default=True)
 
 
 def load_usage():
@@ -967,6 +1002,38 @@ def load_usage():
     return {}
 
 
+def _save_usage(usage):
+    os.makedirs(USER_DIR, exist_ok=True)
+    atomic_write_json(USAGE_FILE, usage, indent=2)
+
+
+def _remove_usage_key(card_id):
+    if not card_id or not os.path.exists(USAGE_FILE):
+        return
+    with _USAGE_LOCK:
+        usage = load_usage()
+        if card_id in usage:
+            del usage[card_id]
+            try:
+                _save_usage(usage)
+            except Exception as exc:
+                print(f"[SaturnNodes] Error updating character usage on delete: {exc}")
+
+
+def _migrate_usage_key(old_id, new_id):
+    if not old_id or not new_id or old_id == new_id or not os.path.exists(USAGE_FILE):
+        return
+    with _USAGE_LOCK:
+        usage = load_usage()
+        if old_id in usage:
+            old_val = int(usage.pop(old_id))
+            usage[new_id] = int(usage.get(new_id, 0)) + old_val
+            try:
+                _save_usage(usage)
+            except Exception as exc:
+                print(f"[SaturnNodes] Error migrating character usage on rename: {exc}")
+
+
 def increment_usage(card_ids):
     if not card_ids or not usage_tracking_enabled():
         return
@@ -975,11 +1042,7 @@ def increment_usage(card_ids):
         for card_id in card_ids:
             usage[card_id] = int(usage.get(card_id, 0)) + 1
         try:
-            os.makedirs(USER_DIR, exist_ok=True)
-            temp_path = USAGE_FILE + ".tmp"
-            with open(temp_path, "w", encoding="utf-8") as handle:
-                json.dump(usage, handle, indent=2, ensure_ascii=False)
-            os.replace(temp_path, USAGE_FILE)
+            _save_usage(usage)
         except Exception as exc:
             print(f"[SaturnNodes] Error saving character usage: {exc}")
 
@@ -988,30 +1051,49 @@ def increment_usage(card_ids):
 # Selection: trigger detection and cycling
 # ---------------------------------------------------------------------------
 
+def _trigger_iter(haystack, needle, match_mode):
+    """Yield (start, end) spans for every occurrence of ``needle`` in ``haystack``."""
+    if not needle:
+        return
+    if match_mode == "Exact":
+        if haystack.strip() == needle:
+            start = haystack.find(needle)
+            if start >= 0:
+                yield (start, start + len(needle))
+        return
+    if match_mode == "Whole Word":
+        pattern = r"(?<!\w)" + re.escape(needle) + r"(?!\w)"
+        for match in re.finditer(pattern, haystack, flags=re.UNICODE):
+            yield (match.start(), match.end())
+        return
+    nlen = len(needle)
+    pos = 0
+    while True:
+        idx = haystack.find(needle, pos)
+        if idx < 0:
+            break
+        yield (idx, idx + nlen)
+        pos = idx + 1
+
+
 def _trigger_match(text_lowered, trigger_lowered, match_mode):
     """Return the character index of a trigger hit, or -1."""
-    if not trigger_lowered:
-        return -1
-    if match_mode == "Exact":
-        return 0 if text_lowered.strip() == trigger_lowered else -1
-    if match_mode == "Whole Word":
-        pattern = r"(?<![0-9a-z_])" + re.escape(trigger_lowered) + r"(?![0-9a-z_])"
-        match = re.search(pattern, text_lowered)
-        return match.start() if match else -1
-    return text_lowered.find(trigger_lowered)
+    for start, _end in _trigger_iter(text_lowered, trigger_lowered, match_mode):
+        return start
+    return -1
 
 
 def match_cards(text, cards, match_mode="Whole Word", case_sensitive=False, match_all=False, match_index=0):
     """Find cards whose triggers appear in ``text``.
 
-    Every trigger of a card is checked, preferring the earliest hit and
-    breaking ties by the longest trigger span. Matches are ordered by position
-    in the text (longest trigger first at the same start), and overlapping
-    spans are suppressed so a shorter sub-trigger (e.g. ``Emma Watson``)
-    cannot shadow or double-match a longer trigger (e.g. ``Emma Watson Young``
-    or ``Young Emma Watson``). When ``match_all`` is disabled, ``match_index``
-    selects which matched character to return (or ``[]`` if fewer distinct
-    characters matched).
+    Every trigger occurrence of every card is considered so a valid later hit
+    is not discarded just because an earlier trigger overlapped a longer match
+    from another card. Matches are ordered by position in the text (longest
+    trigger first at the same start), and overlapping spans are suppressed so
+    a shorter sub-trigger (e.g. ``Emma Watson``) cannot shadow or double-match
+    a longer trigger (e.g. ``Emma Watson Young`` or ``Young Emma Watson``).
+    When ``match_all`` is disabled, ``match_index`` selects which matched
+    character to return (or ``[]`` if fewer distinct characters matched).
     """
     if not text:
         return []
@@ -1021,32 +1103,25 @@ def match_cards(text, cards, match_mode="Whole Word", case_sensitive=False, matc
         triggers = card.get("triggers")
         if not triggers:
             triggers = [card.get("trigger") or ""]
-        best_start = -1
-        best_len = 0
         for trigger in triggers:
             trigger = str(trigger or "").strip()
             if not trigger:
                 continue
             needle = trigger if case_sensitive else trigger.lower()
-            index = _trigger_match(haystack, needle, match_mode)
-            tlen = len(needle)
-            if index >= 0 and (
-                best_start < 0
-                or index < best_start
-                or (index == best_start and tlen > best_len)
-            ):
-                best_start = index
-                best_len = tlen
-        if best_start >= 0:
-            hits.append((best_start, best_start + best_len, best_len, card["id"], card))
+            for start, end in _trigger_iter(haystack, needle, match_mode):
+                hits.append((start, end, end - start, card["id"], card))
     # Earliest start first; at the same start, longest trigger wins.
     hits.sort(key=lambda item: (item[0], -item[2], item[3]))
     matched = []
     accepted_spans = []
-    for start, end, _tlen, _cid, card in hits:
+    seen_card_ids = set()
+    for start, end, _tlen, cid, card in hits:
+        if cid in seen_card_ids:
+            continue
         if any(start < a_end and end > a_start for a_start, a_end in accepted_spans):
             continue
         accepted_spans.append((start, end))
+        seen_card_ids.add(cid)
         matched.append(card)
     if not matched:
         return []
@@ -1057,6 +1132,15 @@ def match_cards(text, cards, match_mode="Whole Word", case_sensitive=False, matc
     except (TypeError, ValueError):
         idx = 0
     return [matched[idx]] if idx < len(matched) else []
+
+
+def _entry_timestamp(entry):
+    if isinstance(entry, dict):
+        try:
+            return int(entry.get("last_updated", 0))
+        except (TypeError, ValueError):
+            return 0
+    return 0
 
 
 def _load_cycle_state():
@@ -1073,30 +1157,18 @@ def _load_cycle_state():
 def _save_cycle_state(state):
     try:
         os.makedirs(USER_DIR, exist_ok=True)
-        temp_path = CYCLE_STATE_FILE + ".tmp"
-        with open(temp_path, "w", encoding="utf-8") as handle:
-            json.dump(state, handle, indent=2, ensure_ascii=False)
-        os.replace(temp_path, CYCLE_STATE_FILE)
+        # Global LRU prune: keep the 100 most recently used entries (matching lora_loader.py).
+        if len(state) > 100:
+            keep = set(sorted(state.keys(), key=lambda k: _entry_timestamp(state[k]), reverse=True)[:100])
+            for k in [k for k in state.keys() if k not in keep]:
+                del state[k]
+        atomic_write_json(CYCLE_STATE_FILE, state, indent=2)
     except Exception as exc:
         print(f"[SaturnNodes] Error saving character cycle state: {exc}")
 
 
 def _current_prompt_id():
-    try:
-        server = PromptServer.instance
-        queue = getattr(server, "prompt_queue", None)
-        mutex = getattr(queue, "mutex", None)
-        if mutex:
-            with mutex:
-                items = list(queue.currently_running.values())
-        else:
-            items = list(queue.currently_running.values())
-        for item in items:
-            if isinstance(item, (tuple, list)) and len(item) > 1:
-                return str(item[1])
-    except Exception:
-        pass
-    return None
+    return get_current_prompt_id()
 
 
 def _remember_assignment(assigned, prompt_id, card_id, limit=50):
@@ -1191,11 +1263,13 @@ def select_cycled(mode, node_id, card_ids, prompt_id=None):
 
 
 def parse_selected(raw):
-    if not raw:
+    if raw is None or isinstance(raw, (bool, int, float, dict)):
         return []
     if isinstance(raw, (list, tuple)):
-        return [str(item) for item in raw if str(item).strip()]
-    text = str(raw).strip()
+        return [item.strip() for item in raw if isinstance(item, str) and item.strip()]
+    if not isinstance(raw, str):
+        return []
+    text = raw.strip()
     if not text:
         return []
     if text.startswith("[") or text.startswith("{"):
@@ -1204,7 +1278,7 @@ def parse_selected(raw):
         except Exception:
             return []
         if isinstance(parsed, list):
-            return [str(item) for item in parsed if str(item).strip()]
+            return [item.strip() for item in parsed if isinstance(item, str) and item.strip()]
         return []
     return [part.strip() for part in text.split(",") if part.strip()]
 
@@ -1413,6 +1487,9 @@ class CharacterPresetPicker:
 class ApplyCharacterLoRAs:
     """Apply a character preset LoRA stack to a MODEL/CLIP pair."""
 
+    def __init__(self):
+        self.loaded_lora = None
+
     @classmethod
     def INPUT_TYPES(cls):
         return {
@@ -1450,6 +1527,8 @@ class ApplyCharacterLoRAs:
         available = available_loras()
 
         for entry in stack:
+            if comfy is not None and hasattr(comfy, "model_management"):
+                comfy.model_management.throw_exception_if_processing_interrupted()
             if not isinstance(entry, dict):
                 continue
             requested = entry.get("name") or entry.get("requested") or ""
@@ -1472,10 +1551,22 @@ class ApplyCharacterLoRAs:
                 if not lora_path or not os.path.exists(lora_path):
                     print(f"[SaturnNodes] Apply Character LoRAs: file not found for '{resolved}'")
                     continue
-                lora_data = load_torch_file(lora_path, safe_load=True)
-                current_model, current_clip = comfy.sd.load_lora_for_models(
-                    current_model, current_clip, lora_data, strength_model, strength_clip
-                )
+                if load_lora_for_models_with_metadata is not None:
+                    current_model, current_clip = load_lora_for_models_with_metadata(
+                        current_model,
+                        current_clip,
+                        lora_path,
+                        strength_model,
+                        strength_clip,
+                        load_torch_fn=load_torch_file,
+                        apply_lora_fn=comfy.sd.load_lora_for_models,
+                        cache_holder=self,
+                    )
+                else:
+                    lora_data = load_torch_file(lora_path, safe_load=True)
+                    current_model, current_clip = comfy.sd.load_lora_for_models(
+                        current_model, current_clip, lora_data, strength_model, strength_clip
+                    )
                 # A character card counts as LoRA usage too, so the Visual LoRA
                 # Loader badges stay in sync with character-driven renders.
                 increment_lora_usage(resolved)
@@ -1488,10 +1579,6 @@ class ApplyCharacterLoRAs:
 # ---------------------------------------------------------------------------
 # HTTP routes
 # ---------------------------------------------------------------------------
-
-server = PromptServer.instance
-routes = server.routes
-
 
 def _read_allowed(request):
     """Read-only card endpoints are loaded by plain fetch/`<img>` tags, which
@@ -1538,11 +1625,7 @@ def reset_cycle_state(node_id=""):
 def reset_usage_file():
     """Empty character_usage.json (usage badges, rank borders and sorting)."""
     with _USAGE_LOCK:
-        os.makedirs(USER_DIR, exist_ok=True)
-        temp_path = USAGE_FILE + ".tmp"
-        with open(temp_path, "w", encoding="utf-8") as handle:
-            json.dump({}, handle, indent=2)
-        os.replace(temp_path, USAGE_FILE)
+        _save_usage({})
 
 
 def clear_thumbnail_cache():
@@ -1569,176 +1652,119 @@ def clear_thumbnail_cache():
     return removed
 
 
-@routes.get("/saturnnodes/character_presets/get_presets")
-async def get_presets_endpoint(request):
-    if not _read_allowed(request):
-        return web.json_response({"error": "Forbidden: Local access only"}, status=403)
-    try:
-        folder = request.query.get("folder", "")
-        include_disabled = request.query.get("include_disabled", "false").lower() == "true"
-        if request.query.get("scrape_on_new", "false").lower() == "true":
-            try:
-                from .lora_loader import start_async_scraping
-
-                start_async_scraping()
-            except Exception:
-                pass
-        cards = list_cards(folder=folder, include_disabled=include_disabled, use_cache=False)
-        # Every card id, independent of the folder filter, so the picker can
-        # drop selections that were deleted or moved outside the current folder.
-        all_ids = [card["id"] for card in list_cards(folder="", include_disabled=True, use_cache=False)]
-        return web.json_response(
-            {
-                "cards": cards,
-                "folders": list_folders(),
-                "ids": all_ids,
-                "root": PRESETS_DIR,
-            }
-        )
-    except Exception as exc:
-        return web.json_response({"error": str(exc)}, status=500)
-
-
-@routes.post("/saturnnodes/character_presets/reset_cycle")
-async def reset_character_cycle_endpoint(request):
-    """Clear this picker's Sequential/Random cycle counters."""
-    if not is_authenticated_local_request(request):
-        return web.json_response({"error": "Forbidden: Local authenticated access only"}, status=403)
-    try:
-        payload = await request.json()
-    except Exception:
-        payload = {}
-    node_id = str(payload.get("node_id", "")).strip()
-    try:
-        removed = reset_cycle_state(node_id)
-        return web.json_response({"status": "ok", "removed": removed})
-    except Exception as exc:
-        return web.json_response({"status": "error", "message": str(exc)}, status=500)
-
-
-@routes.post("/saturnnodes/character_presets/reset_usage")
-async def reset_character_usage_endpoint(request):
-    """Empty character_usage.json (usage badges, rank borders and sorting)."""
-    if not is_authenticated_local_request(request):
-        return web.json_response({"error": "Forbidden: Local authenticated access only"}, status=403)
-    try:
-        reset_usage_file()
-        return web.json_response({"status": "ok"})
-    except Exception as exc:
-        return web.json_response({"status": "error", "message": str(exc)}, status=500)
-
-
-@routes.post("/saturnnodes/character_presets/clear_cache")
-async def clear_character_cache_endpoint(request):
-    """Delete cached WebP thumbnails (regenerated on demand)."""
-    if not is_authenticated_local_request(request):
-        return web.json_response({"error": "Forbidden: Local authenticated access only"}, status=403)
-    try:
-        removed = clear_thumbnail_cache()
-        return web.json_response({"status": "ok", "removed": removed})
-    except Exception as exc:
-        return web.json_response({"status": "error", "message": str(exc)}, status=500)
-
-
-@routes.get("/saturnnodes/character_presets/get_preview")
-async def get_preview_endpoint(request):
-    if not _read_allowed(request):
-        return web.json_response({"error": "Forbidden: Local access only"}, status=403)
-    card_id = request.query.get("id", "")
-    card = load_card(card_id)
-    path = card_preview_path(card_id, card)
-    if not path or not os.path.exists(path):
-        return web.Response(status=404)
-
-    full = request.query.get("full", "false").lower() == "true"
-    try:
-        if full:
-            with open(path, "rb") as handle:
-                return web.Response(body=handle.read(), content_type=_content_type(path))
-        from .lora_loader import get_or_create_thumbnail
-
-        thumb = get_or_create_thumbnail(path, max_size=256)
-        if thumb and os.path.exists(thumb):
-            with open(thumb, "rb") as handle:
-                return web.Response(body=handle.read(), content_type="image/webp")
-    except Exception:
-        pass
-
-    with open(path, "rb") as handle:
-        return web.Response(body=handle.read(), content_type=_content_type(path))
-
-
-def _content_type(path):
-    extension = os.path.splitext(path)[1].lower()
+def _build_presets_response(folder, include_disabled):
+    all_cards = list_cards(folder="", include_disabled=True, use_cache=False)
+    all_ids = [card["id"] for card in all_cards]
+    prefix = normalize_card_id(folder).lower()
+    cards = all_cards
+    if prefix:
+        cards = [
+            card
+            for card in cards
+            if card["folder"].lower() == prefix
+            or card["folder"].lower().startswith(prefix + "/")
+        ]
+    if not include_disabled:
+        cards = [card for card in cards if card.get("enabled", True)]
     return {
-        ".png": "image/png",
-        ".jpg": "image/jpeg",
-        ".jpeg": "image/jpeg",
-        ".webp": "image/webp",
-    }.get(extension, "application/octet-stream")
+        "cards": cards,
+        "folders": list_folders(),
+        "ids": all_ids,
+        "root": PRESETS_DIR,
+    }
 
 
-@routes.get("/saturnnodes/character_presets/get_loras")
-async def get_loras_endpoint(request):
-    if not _read_allowed(request):
-        return web.json_response({"error": "Forbidden: Local access only"}, status=403)
-    # Card LoRA names are stored with forward slashes; normalize so the editor
-    # can match them instead of flagging every entry as missing on Windows.
-    names = sorted({str(name).replace("\\", "/") for name in available_loras()}, key=str.lower)
-    return web.json_response({"loras": names})
+def _rename_case_only_sidecars(source_base, target_base):
+    """Safely rename sidecar thumbnails when only letter casing changes on Windows."""
+    moved = False
+    for candidate in _sidecar_images(source_base):
+        extension = os.path.splitext(candidate)[1]
+        final_target = target_base + extension
+        if candidate == final_target:
+            continue
+        tmp_path = f"{candidate}.renaming.{os.getpid()}.{threading.get_ident()}"
+        try:
+            os.replace(candidate, tmp_path)
+            os.replace(tmp_path, final_target)
+            moved = True
+        except OSError:
+            if os.path.exists(tmp_path) and not os.path.exists(candidate):
+                try:
+                    os.replace(tmp_path, candidate)
+                except OSError:
+                    pass
+    if moved:
+        invalidate_card_cache()
+    return moved
 
 
-@routes.post("/saturnnodes/character_presets/save")
-async def save_card_endpoint(request):
-    if not is_authenticated_local_request(request):
-        return web.json_response({"error": "Forbidden: Local authenticated access only"}, status=403)
-    try:
-        payload = await request.json()
-    except Exception:
-        return web.json_response({"error": "Invalid JSON body"}, status=400)
+def _save_card_with_rename(card_id, original_id, card, thumbnail=None, remove_thumbnail=False):
+    """Saves a card and safely handles renames (including Windows case-only renames).
 
-    card_id = normalize_card_id(payload.get("id", ""))
-    original_id = normalize_card_id(payload.get("original_id", "") or card_id)
-    card = payload.get("card") or {}
-    if not is_safe_card_id(card_id):
-        return web.json_response({"error": "Invalid card id"}, status=400)
+    Returns (status_code, body_dict).
+    """
+    is_rename = bool(original_id and original_id != card_id)
+    orig_path = card_json_path(original_id) if is_rename else None
+    target_path = card_json_path(card_id)
+    if not target_path:
+        return 400, {"error": "Invalid card id"}
+
+    is_case_only_rename = bool(
+        is_rename
+        and orig_path
+        and os.path.normcase(orig_path) == os.path.normcase(target_path)
+    )
+
+    if is_rename and not is_case_only_rename and os.path.exists(target_path):
+        return 409, {"error": "A card with that name already exists"}
+
+    if is_case_only_rename and orig_path and os.path.exists(orig_path):
+        tmp_json = f"{orig_path}.renaming.{os.getpid()}.{threading.get_ident()}"
+        try:
+            os.replace(orig_path, tmp_json)
+            os.replace(tmp_json, target_path)
+        except OSError:
+            if os.path.exists(tmp_json) and not os.path.exists(orig_path):
+                try:
+                    os.replace(tmp_json, orig_path)
+                except OSError:
+                    pass
+        _rename_case_only_sidecars(os.path.splitext(orig_path)[0], os.path.splitext(target_path)[0])
 
     try:
         saved = save_card(card_id, card)
     except Exception as exc:
-        return web.json_response({"error": str(exc)}, status=500)
+        return 500, {"error": str(exc)}
 
-    _maybe_start_scraping(payload)
+    if is_rename:
+        if not is_case_only_rename:
+            try:
+                _move_thumbnail(original_id, card_id)
+            except Exception:
+                pass
+            try:
+                delete_card(original_id)
+            except Exception:
+                pass
+        _migrate_usage_key(original_id, card_id)
 
-    if original_id and original_id != card_id:
-        try:
-            _move_thumbnail(original_id, card_id)
-        except Exception:
-            pass
-        try:
-            delete_card(original_id)
-        except Exception:
-            pass
-
-    thumbnail = payload.get("thumbnail_data_url")
     thumbnail_error = None
     if thumbnail:
         thumbnail_error = _write_thumbnail(card_id, thumbnail)
-    elif payload.get("remove_thumbnail"):
+    elif remove_thumbnail:
         _remove_thumbnail(card_id)
 
-    return web.json_response(
-        {
-            "status": "ok",
-            "card": saved,
-            "missing_loras": [
-                entry["name"]
-                for entry in saved["loras"]
-                if not resolve_lora(entry["name"])
-            ],
-            "thumbnail_error": thumbnail_error,
-        }
-    )
+    available = available_loras()
+    return 200, {
+        "status": "ok",
+        "card": saved,
+        "missing_loras": [
+            entry["name"]
+            for entry in saved["loras"]
+            if not resolve_lora(entry["name"], available)
+        ],
+        "thumbnail_error": thumbnail_error,
+    }
 
 
 def _move_thumbnail(source_id, target_id):
@@ -1748,6 +1774,8 @@ def _move_thumbnail(source_id, target_id):
         return False
     source_base = os.path.splitext(source)[0]
     target_base = os.path.splitext(target)[0]
+    if os.path.normcase(source_base) == os.path.normcase(target_base):
+        return _rename_case_only_sidecars(source_base, target_base)
     try:
         os.makedirs(os.path.dirname(target_base), exist_ok=True)
     except OSError:
@@ -1809,166 +1837,301 @@ def _write_thumbnail(card_id, data_url):
                     os.remove(stale)
                 except OSError:
                     pass
-        with open(target, "wb") as handle:
-            handle.write(raw)
+        tmp_path = f"{target}.tmp.{os.getpid()}.{threading.get_ident()}"
+        try:
+            with open(tmp_path, "wb") as handle:
+                handle.write(raw)
+                handle.flush()
+            os.replace(tmp_path, target)
+            tmp_path = None
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
         invalidate_card_cache()
         return None
     except Exception as exc:
         return str(exc)
 
 
-@routes.post("/saturnnodes/character_presets/delete")
-async def delete_card_endpoint(request):
-    if not is_authenticated_local_request(request):
-        return web.json_response({"error": "Forbidden: Local authenticated access only"}, status=403)
-    try:
-        payload = await request.json()
-    except Exception:
-        return web.json_response({"error": "Invalid JSON body"}, status=400)
-    card_id = normalize_card_id(payload.get("id", ""))
-    if not is_safe_card_id(card_id):
-        return web.json_response({"error": "Invalid card id"}, status=400)
-    removed = delete_card(card_id)
-    return web.json_response({"status": "ok" if removed else "missing"})
-
-
-@routes.post("/saturnnodes/character_presets/duplicate")
-async def duplicate_card_endpoint(request):
-    if not is_authenticated_local_request(request):
-        return web.json_response({"error": "Forbidden: Local authenticated access only"}, status=403)
-    try:
-        payload = await request.json()
-    except Exception:
-        return web.json_response({"error": "Invalid JSON body"}, status=400)
-    card_id = normalize_card_id(payload.get("id", ""))
-    new_id = normalize_card_id(payload.get("new_id", ""))
-    if not is_safe_card_id(card_id) or not is_safe_card_id(new_id):
-        return web.json_response({"error": "Invalid card id"}, status=400)
-    if card_json_path(new_id) and os.path.exists(card_json_path(new_id)):
-        return web.json_response({"error": "A card with that name already exists"}, status=409)
-    saved = duplicate_card(card_id, new_id)
-    if not saved:
-        return web.json_response({"error": "Source card not found"}, status=404)
-    return web.json_response({"status": "ok", "card": saved})
-
-
-@routes.post("/saturnnodes/character_presets/use_lora_preview")
-async def use_lora_preview_endpoint(request):
-    if not is_authenticated_local_request(request):
-        return web.json_response({"error": "Forbidden: Local authenticated access only"}, status=403)
-    try:
-        payload = await request.json()
-    except Exception:
-        return web.json_response({"error": "Invalid JSON body"}, status=400)
-    card_id = normalize_card_id(payload.get("id", ""))
-    if not is_safe_card_id(card_id):
-        return web.json_response({"error": "Invalid card id"}, status=400)
-
+def _resolve_card_preview_and_thumb(card_id, full=False, max_size=256):
     card = load_card(card_id)
-    if not card:
-        return web.json_response({"error": "Card not found"}, status=404)
-
-    enabled = [entry for entry in card.get("loras", []) if entry.get("enabled", True)]
-    if len(enabled) != 1:
-        return web.json_response({"error": "Card needs exactly one LoRA to inherit its preview"}, status=400)
-    resolved = resolve_lora(enabled[0].get("name", ""))
-    if not resolved:
-        return web.json_response({"error": "LoRA not found"}, status=404)
-    source = lora_preview_path(resolved)
-    if not source:
-        return web.json_response({"error": "Image not found"}, status=404)
-
-    card_path = card_json_path(card_id)
-    if not card_path:
-        return web.json_response({"error": "Invalid card id"}, status=400)
-    base_no_ext = os.path.splitext(card_path)[0]
-    target = base_no_ext + os.path.splitext(source)[1].lower()
-    for stale in _sidecar_images(base_no_ext):
-        if os.path.normcase(stale) != os.path.normcase(target):
-            try:
-                os.remove(stale)
-            except OSError:
-                pass
-    try:
-        shutil.copyfile(source, target)
-    except OSError as exc:
-        return web.json_response({"error": str(exc)}, status=500)
-    invalidate_card_cache()
-    return web.json_response({"status": "ok"})
+    path = card_preview_path(card_id, card)
+    if not path or not os.path.isfile(path):
+        return None
+    allowed_bases = [PRESETS_DIR] + lora_roots()
+    if not is_safe_path(path, allowed_bases=allowed_bases):
+        return None
+    if full:
+        return path
+    thumb = _shared_get_or_create_thumbnail(path, max_size=max_size)
+    return thumb if (thumb and os.path.exists(thumb)) else path
 
 
-@routes.post("/saturnnodes/character_presets/import_scan")
-async def import_scan_endpoint(request):
-    if not is_authenticated_local_request(request):
-        return web.json_response({"error": "Forbidden: Local authenticated access only"}, status=403)
-    try:
-        payload = await request.json()
-    except Exception:
-        return web.json_response({"error": "Invalid JSON body"}, status=400)
-    try:
-        root, entries = scan_lora_import(
-            payload.get("folder", ""),
-            target_folder=payload.get("target_folder", ""),
-            trigger_mode=payload.get("trigger_mode", "name"),
-            overwrite=bool(payload.get("overwrite", False)),
-            include_subfolders=payload.get("include_subfolders", True) is not False,
-            name_overrides=payload.get("name_overrides"),
+if PromptServer.instance is not None:
+    server = PromptServer.instance
+    routes = server.routes
+
+    @routes.get("/saturnnodes/character_presets/get_presets")
+    async def get_presets_endpoint(request):
+        if not _read_allowed(request):
+            return web.json_response({"error": "Forbidden: Local access only"}, status=403)
+        try:
+            folder = request.query.get("folder", "")
+            include_disabled = request.query.get("include_disabled", "false").lower() == "true"
+            if request.query.get("scrape_on_new", "false").lower() == "true":
+                try:
+                    from .lora_loader import start_async_scraping
+
+                    start_async_scraping()
+                except Exception:
+                    pass
+            body = await asyncio.to_thread(_build_presets_response, folder, include_disabled)
+            return web.json_response(body)
+        except Exception as exc:
+            return web.json_response({"error": str(exc)}, status=500)
+
+    @routes.post("/saturnnodes/character_presets/reset_cycle")
+    async def reset_character_cycle_endpoint(request):
+        """Clear this picker's Sequential/Random cycle counters."""
+        if not is_authenticated_local_request(request):
+            return web.json_response({"error": "Forbidden: Local authenticated access only"}, status=403)
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        node_id = str(payload.get("node_id", "")).strip()
+        try:
+            removed = await asyncio.to_thread(reset_cycle_state, node_id)
+            return web.json_response({"status": "ok", "removed": removed})
+        except Exception as exc:
+            return web.json_response({"status": "error", "message": str(exc)}, status=500)
+
+    @routes.post("/saturnnodes/character_presets/reset_usage")
+    async def reset_character_usage_endpoint(request):
+        """Empty character_usage.json (usage badges, rank borders and sorting)."""
+        if not is_authenticated_local_request(request):
+            return web.json_response({"error": "Forbidden: Local authenticated access only"}, status=403)
+        try:
+            await asyncio.to_thread(reset_usage_file)
+            return web.json_response({"status": "ok"})
+        except Exception as exc:
+            return web.json_response({"status": "error", "message": str(exc)}, status=500)
+
+    @routes.post("/saturnnodes/character_presets/clear_cache")
+    async def clear_character_cache_endpoint(request):
+        """Delete cached WebP thumbnails (regenerated on demand)."""
+        if not is_authenticated_local_request(request):
+            return web.json_response({"error": "Forbidden: Local authenticated access only"}, status=403)
+        try:
+            removed = await asyncio.to_thread(clear_thumbnail_cache)
+            return web.json_response({"status": "ok", "removed": removed})
+        except Exception as exc:
+            return web.json_response({"status": "error", "message": str(exc)}, status=500)
+
+    @routes.get("/saturnnodes/character_presets/get_preview")
+    async def get_preview_endpoint(request):
+        if not _read_allowed(request):
+            return web.json_response({"error": "Forbidden: Local access only"}, status=403)
+        card_id = request.query.get("id", "")
+        full = parse_env_bool(request.query.get("full", "false"), default=False)
+        try:
+            thumb_size = int(request.query.get("size", 256))
+            thumb_size = max(64, min(1024, thumb_size))
+        except Exception:
+            thumb_size = 256
+        serve_path = await asyncio.to_thread(_resolve_card_preview_and_thumb, card_id, full, thumb_size)
+        if not serve_path or not os.path.isfile(serve_path):
+            return web.Response(status=404)
+        return web.FileResponse(serve_path)
+
+    @routes.get("/saturnnodes/character_presets/get_loras")
+    async def get_loras_endpoint(request):
+        if not _read_allowed(request):
+            return web.json_response({"error": "Forbidden: Local access only"}, status=403)
+        names = await asyncio.to_thread(
+            lambda: sorted({str(name).replace("\\", "/") for name in available_loras()}, key=str.lower)
         )
-    except ValueError as exc:
-        return web.json_response({"error": str(exc)}, status=400)
-    except Exception as exc:
-        return web.json_response({"error": str(exc)}, status=500)
-    return web.json_response(
-        {
-            "status": "ok",
-            "root": root,
-            "roots": lora_roots(),
-            "candidates": entries,
-        }
-    )
+        return web.json_response({"loras": names})
 
+    @routes.post("/saturnnodes/character_presets/save")
+    async def save_card_endpoint(request):
+        if not is_authenticated_local_request(request):
+            return web.json_response({"error": "Forbidden: Local authenticated access only"}, status=403)
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
 
-@routes.post("/saturnnodes/character_presets/import_loras")
-async def import_loras_endpoint(request):
-    if not is_authenticated_local_request(request):
-        return web.json_response({"error": "Forbidden: Local authenticated access only"}, status=403)
-    try:
-        payload = await request.json()
-    except Exception:
-        return web.json_response({"error": "Invalid JSON body"}, status=400)
-    loras = payload.get("loras")
-    if loras is not None and not isinstance(loras, list):
-        return web.json_response({"error": "loras must be a list of LoRA names"}, status=400)
-    try:
-        result = import_lora_cards(
-            payload.get("folder", ""),
-            loras,
-            target_folder=payload.get("target_folder", ""),
-            trigger_mode=payload.get("trigger_mode", "name"),
-            overwrite=bool(payload.get("overwrite", False)),
-            include_subfolders=payload.get("include_subfolders", True) is not False,
-            overrides=payload.get("overrides"),
+        card_id = normalize_card_id(payload.get("id", ""))
+        original_id = normalize_card_id(payload.get("original_id", "") or card_id)
+        card = payload.get("card") or {}
+        if not is_safe_card_id(card_id):
+            return web.json_response({"error": "Invalid card id"}, status=400)
+        if original_id and original_id != card_id and not is_safe_card_id(original_id):
+            return web.json_response({"error": "Invalid original card id"}, status=400)
+
+        status, body = await asyncio.to_thread(
+            _save_card_with_rename,
+            card_id,
+            original_id,
+            card,
+            payload.get("thumbnail_data_url"),
+            bool(payload.get("remove_thumbnail")),
         )
-    except ValueError as exc:
-        return web.json_response({"error": str(exc)}, status=400)
-    except Exception as exc:
-        return web.json_response({"error": str(exc)}, status=500)
-    _maybe_start_scraping(payload)
-    return web.json_response({"status": "ok", **result})
+        if status == 200:
+            _maybe_start_scraping(payload)
+        return web.json_response(body, status=status)
 
+    @routes.post("/saturnnodes/character_presets/delete")
+    async def delete_card_endpoint(request):
+        if not is_authenticated_local_request(request):
+            return web.json_response({"error": "Forbidden: Local authenticated access only"}, status=403)
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+        card_id = normalize_card_id(payload.get("id", ""))
+        if not is_safe_card_id(card_id):
+            return web.json_response({"error": "Invalid card id"}, status=400)
+        removed = await asyncio.to_thread(delete_card, card_id)
+        return web.json_response({"status": "ok" if removed else "missing"})
 
-@routes.post("/saturnnodes/character_presets/open_folder")
-async def open_folder_endpoint(request):
-    if not is_authenticated_local_request(request):
-        return web.json_response({"error": "Forbidden: Local authenticated access only"}, status=403)
-    ensure_presets_dir()
-    try:
-        if sys.platform == "win32":
-            os.startfile(PRESETS_DIR)  # noqa: S606 - local user initiated
-        elif sys.platform == "darwin":
-            subprocess.Popen(["open", PRESETS_DIR])
-        else:
-            subprocess.Popen(["xdg-open", PRESETS_DIR])
+    @routes.post("/saturnnodes/character_presets/use_lora_preview")
+    async def use_lora_preview_endpoint(request):
+        if not is_authenticated_local_request(request):
+            return web.json_response({"error": "Forbidden: Local authenticated access only"}, status=403)
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+        card_id = normalize_card_id(payload.get("id", ""))
+        if not is_safe_card_id(card_id):
+            return web.json_response({"error": "Invalid card id"}, status=400)
+
+        card = load_card(card_id)
+        if not card:
+            return web.json_response({"error": "Card not found"}, status=404)
+
+        enabled = [entry for entry in card.get("loras", []) if entry.get("enabled", True)]
+        if len(enabled) != 1:
+            return web.json_response({"error": "Card needs exactly one LoRA to inherit its preview"}, status=400)
+        resolved = resolve_lora(enabled[0].get("name", ""))
+        if not resolved:
+            return web.json_response({"error": "LoRA not found"}, status=404)
+        source = lora_preview_path(resolved)
+        if not source:
+            return web.json_response({"error": "Image not found"}, status=404)
+
+        card_path = card_json_path(card_id)
+        if not card_path:
+            return web.json_response({"error": "Invalid card id"}, status=400)
+        base_no_ext = os.path.splitext(card_path)[0]
+        target = base_no_ext + os.path.splitext(source)[1].lower()
+        for stale in _sidecar_images(base_no_ext):
+            if os.path.normcase(stale) != os.path.normcase(target):
+                try:
+                    os.remove(stale)
+                except OSError:
+                    pass
+        tmp_path = f"{target}.tmp.{os.getpid()}.{threading.get_ident()}"
+        try:
+            shutil.copyfile(source, tmp_path)
+            os.replace(tmp_path, target)
+            tmp_path = None
+        except OSError as exc:
+            return web.json_response({"error": str(exc)}, status=500)
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+        invalidate_card_cache()
         return web.json_response({"status": "ok"})
-    except Exception as exc:
-        return web.json_response({"error": str(exc)}, status=500)
+
+    @routes.post("/saturnnodes/character_presets/import_scan")
+    async def import_scan_endpoint(request):
+        if not is_authenticated_local_request(request):
+            return web.json_response({"error": "Forbidden: Local authenticated access only"}, status=403)
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+        try:
+            root, entries = await asyncio.to_thread(
+                scan_lora_import,
+                payload.get("folder", ""),
+                payload.get("target_folder", ""),
+                payload.get("trigger_mode", "name"),
+                bool(payload.get("overwrite", False)),
+                payload.get("include_subfolders", True) is not False,
+                None,
+                payload.get("name_overrides"),
+            )
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except Exception as exc:
+            return web.json_response({"error": str(exc)}, status=500)
+        return web.json_response(
+            {
+                "status": "ok",
+                "root": root,
+                "roots": lora_roots(),
+                "candidates": entries,
+            }
+        )
+
+    @routes.post("/saturnnodes/character_presets/import_loras")
+    async def import_loras_endpoint(request):
+        if not is_authenticated_local_request(request):
+            return web.json_response({"error": "Forbidden: Local authenticated access only"}, status=403)
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+        loras = payload.get("loras")
+        if loras is not None and not isinstance(loras, list):
+            return web.json_response({"error": "loras must be a list of LoRA names"}, status=400)
+        try:
+            result = await asyncio.to_thread(
+                import_lora_cards,
+                payload.get("folder", ""),
+                loras,
+                payload.get("target_folder", ""),
+                payload.get("trigger_mode", "name"),
+                bool(payload.get("overwrite", False)),
+                payload.get("include_subfolders", True) is not False,
+                payload.get("overrides"),
+            )
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except Exception as exc:
+            return web.json_response({"error": str(exc)}, status=500)
+        _maybe_start_scraping(payload)
+        return web.json_response({"status": "ok", **result})
+
+    @routes.post("/saturnnodes/character_presets/open_folder")
+    async def open_folder_endpoint(request):
+        if not is_authenticated_local_request(request):
+            return web.json_response({"error": "Forbidden: Local authenticated access only"}, status=403)
+        ensure_presets_dir()
+        canonical_presets = os.path.realpath(PRESETS_DIR)
+        canonical_user = os.path.realpath(USER_DIR)
+        try:
+            if os.path.commonpath([canonical_user, canonical_presets]) != canonical_user:
+                return web.json_response({"error": "Security: presets directory escapes user directory"}, status=403)
+        except ValueError:
+            return web.json_response({"error": "Security path validation error"}, status=403)
+        try:
+            if sys.platform == "win32":
+                os.startfile(canonical_presets)  # noqa: S606 - local user initiated
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", canonical_presets])
+            else:
+                subprocess.Popen(["xdg-open", canonical_presets])
+            return web.json_response({"status": "ok"})
+        except Exception as exc:
+            return web.json_response({"error": str(exc)}, status=500)

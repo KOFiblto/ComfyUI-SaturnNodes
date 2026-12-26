@@ -9,20 +9,24 @@ import test_helper
 from nodes.local_runner import (
     RunLocalFileNode,
     get_allowed_scripts_directory,
-    is_script_path_permitted,
     resolve_target_path,
     authorize_node_run,
     consume_node_authorization,
-    clear_all_authorizations
+    _AUTHORIZED_RUNS,
+    _AUTH_LOCK,
 )
+
+def _clear_auths():
+    with _AUTH_LOCK:
+        _AUTHORIZED_RUNS.clear()
 
 class TestLocalRunner(unittest.TestCase):
     def setUp(self):
         self.node = RunLocalFileNode()
-        clear_all_authorizations()
+        _clear_auths()
 
     def tearDown(self):
-        clear_all_authorizations()
+        _clear_auths()
 
     def test_operator_authorization_required(self):
         with patch("nodes.local_runner.is_local_file_execution_enabled", return_value=True):
@@ -105,12 +109,40 @@ class TestLocalRunner(unittest.TestCase):
                 self.assertFalse(success2)
                 self.assertIn("Node has not been authorized", stderr2)
 
+    def test_empty_path_authorization_rejected(self):
+        self.assertFalse(authorize_node_run("node_empty", ""))
+        self.assertFalse(authorize_node_run("node_empty", "   "))
+        self.assertFalse(authorize_node_run("node_empty", "scripts/"))
+
+    def test_bat_cmd_metacharacters_rejected(self):
+        if sys.platform.startswith("win"):
+            with self.assertRaises(ValueError):
+                self.node.build_command_args("test.bat", "--arg foo&whoami")
+            with self.assertRaises(ValueError):
+                self.node.build_command_args("test.cmd", "--arg %COMSPEC%")
+            with self.assertRaises(ValueError):
+                self.node.build_command_args("test.bat", "--arg a|b")
+
     def test_script_mismatch_authorization_rejected(self):
-        with patch("nodes.local_runner.is_local_file_execution_enabled", return_value=True):
-            authorize_node_run("node_1", "approved_tool.bat")
-            authorized, msg = consume_node_authorization("node_1", "C:\\scripts\\malicious_tool.bat")
-            self.assertFalse(authorized)
-            self.assertIn("does not match", msg)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with patch("nodes.local_runner.get_allowed_scripts_directory", return_value=temp_dir), \
+                 patch("nodes.local_runner.is_local_file_execution_enabled", return_value=True):
+                authorize_node_run("node_1", "approved_tool.bat")
+                authorized, msg = consume_node_authorization(
+                    "node_1",
+                    os.path.join(temp_dir, "malicious_tool.bat"),
+                )
+                self.assertFalse(authorized)
+                self.assertIn("does not match", msg)
+
+                authorize_node_run("node_2", "approved_tool.bat", parameters="--a 1")
+                authorized2, msg2 = consume_node_authorization(
+                    "node_2",
+                    os.path.join(temp_dir, "approved_tool.bat"),
+                    parameters="--a 2",
+                )
+                self.assertFalse(authorized2)
+                self.assertIn("parameters", msg2)
 
     def test_build_command_args(self):
         target = "test_script.bat" if sys.platform.startswith("win") else "test_script.sh"
@@ -137,7 +169,7 @@ class TestLocalRunner(unittest.TestCase):
                     f.write('#!/bin/bash\necho "Output: $1 $2"\n')
 
             filename = os.path.basename(script_path)
-            authorize_node_run("node_sync", filename)
+            authorize_node_run("node_sync", filename, parameters="Hello World")
 
             with patch("nodes.local_runner.get_allowed_scripts_directory", return_value=temp_dir), \
                  patch("nodes.local_runner.is_local_file_execution_enabled", return_value=True):

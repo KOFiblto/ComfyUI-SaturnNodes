@@ -12,7 +12,7 @@ import json
 import math
 import time
 import threading
-from .utils import get_saturnnodes_user_dir
+from .utils import get_saturnnodes_user_dir, atomic_write_json
 
 USER_DIR = get_saturnnodes_user_dir()
 GENERATION_TIMES_FILE = os.path.join(USER_DIR, "generation_times.json")
@@ -21,6 +21,7 @@ MAX_ENTRIES = 1000
 _LOCK = threading.RLock()
 _DATA = None
 _DATA_MTIME = None
+_BARE_INDEX = {}
 _START_TIMES = {}
 _PATCHED = False
 
@@ -68,8 +69,16 @@ def _sanitize_data(data):
     return payload
 
 
+def _rebuild_bare_index(entries):
+    index = {}
+    for k, v in entries.items():
+        bare = k.rsplit("/", 1)[-1]
+        index.setdefault(bare, []).append((k, v))
+    return index
+
+
 def _load_data():
-    global _DATA, _DATA_MTIME
+    global _DATA, _DATA_MTIME, _BARE_INDEX
     with _LOCK:
         mtime = None
         try:
@@ -91,46 +100,21 @@ def _load_data():
                 pass
         _DATA = data
         _DATA_MTIME = mtime
+        _BARE_INDEX = _rebuild_bare_index(data.get("entries", {}))
         return _DATA
 
 
 def _save_data(data):
     global _DATA_MTIME
-    temp_file = None
     try:
-        os.makedirs(USER_DIR, exist_ok=True)
         data = _sanitize_data(data)
-        # Unique temp names keep a stale temp file from a crashed process (or a
-        # second ComfyUI instance) from being clobbered mid-write.
-        temp_file = f"{GENERATION_TIMES_FILE}.{os.getpid()}.{threading.get_ident()}.tmp"
-        with open(temp_file, "w", encoding="utf-8") as f:
-            json.dump(data, f, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
-            f.flush()
-            try:
-                os.fsync(f.fileno())
-            except OSError:
-                pass
-        for attempt in range(3):
-            try:
-                os.replace(temp_file, GENERATION_TIMES_FILE)
-                temp_file = None
-                break
-            except PermissionError:
-                if attempt == 2:
-                    raise
-                time.sleep(0.05)
+        atomic_write_json(GENERATION_TIMES_FILE, data, indent=None, retries=3)
         try:
             _DATA_MTIME = os.stat(GENERATION_TIMES_FILE).st_mtime_ns
         except OSError:
             _DATA_MTIME = None
     except Exception as e:
         print(f"[SaturnNodes] Error saving generation times: {e}")
-    finally:
-        if temp_file and os.path.exists(temp_file):
-            try:
-                os.remove(temp_file)
-            except OSError:
-                pass
 
 
 def _normalize_ref(filename, subfolder=""):
@@ -171,6 +155,8 @@ def record_generation_time(prompt_id, duration, files, status="success"):
             for key in [k for k in entries.keys() if k not in keep]:
                 del entries[key]
 
+        global _BARE_INDEX
+        _BARE_INDEX = _rebuild_bare_index(entries)
         _save_data(data)
 
 
@@ -189,19 +175,18 @@ def get_generation_time(filename, subfolder="", file_mtime=None):
         entry = entries.get(key)
         if entry is None:
             bare = str(filename).replace("\\", "/").strip("/")
-            matches = [
-                (k, v) for k, v in entries.items()
-                if k == bare or k.endswith("/" + bare)
-            ]
+            matches = list(_BARE_INDEX.get(bare, ()))
             if file_mtime is not None:
                 try:
                     mtime_ms = float(file_mtime) * 1000.0
-                    matches = [
-                        (k, v) for k, v in matches
-                        if abs(_entry_timestamp(v) - mtime_ms) <= 300000
-                    ]
-                except (TypeError, ValueError):
-                    pass
+                    if not math.isfinite(mtime_ms):
+                        return None
+                except (TypeError, ValueError, OverflowError):
+                    return None
+                matches = [
+                    (k, v) for k, v in matches
+                    if abs(_entry_timestamp(v) - mtime_ms) <= 300000
+                ]
             # Only use the fallback when exactly one record can belong to this
             # file. Guessing between same-named outputs is worse than showing
             # no duration at all.
@@ -215,7 +200,6 @@ def get_generation_time(filename, subfolder="", file_mtime=None):
             if math.isfinite(duration) and duration >= 0:
                 return duration
         return None
-    return None
 
 
 def get_generation_time_debug():
@@ -313,12 +297,13 @@ def patch_prompt_queue(server):
         finally:
             if prompt_id and started is not None:
                 status_str = getattr(status, "status_str", status)
-                record_generation_time(
-                    prompt_id,
-                    max(0.0, time.time() - started),
-                    _extract_output_files(history_result),
-                    status=status_str,
-                )
+                elapsed = max(0.0, time.time() - started)
+                files = _extract_output_files(history_result)
+                threading.Thread(
+                    target=record_generation_time,
+                    args=(prompt_id, elapsed, files, status_str),
+                    daemon=True,
+                ).start()
 
     queue.get = timed_get
     queue.task_done = timed_task_done

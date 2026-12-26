@@ -16,12 +16,12 @@ from nodes.utils import (
     format_lora_output_name,
     is_local_request,
     is_safe_path,
-    sanitize_image_loader_folder,
     get_csrf_token,
     is_same_origin_or_direct,
     is_authenticated_local_request,
     get_env_setting,
-    invalidate_env_settings_cache
+    invalidate_env_settings_cache,
+    atomic_write_json,
 )
 
 class TestUtils(unittest.TestCase):
@@ -47,6 +47,8 @@ class TestUtils(unittest.TestCase):
         self.assertFalse(is_local_request(DummyReq("192.168.1.50")))
         self.assertFalse(is_local_request(DummyReq("10.0.0.1")))
         self.assertFalse(is_local_request(DummyReq("8.8.8.8")))
+        self.assertFalse(is_local_request(None))
+        self.assertFalse(is_same_origin_or_direct(None))
 
     def test_csrf_token_generation(self):
         token = get_csrf_token()
@@ -208,17 +210,17 @@ class TestUtils(unittest.TestCase):
         self.assertEqual(parse_pretty_name("[ NONE ]"), "")
         self.assertEqual(parse_pretty_name("[ RANDOM ]"), "")
 
-    def test_sanitize_image_loader_folder_confinement(self):
-        from nodes.utils import sanitize_image_loader_folder
-        import folder_paths
-        inp = os.path.abspath(os.path.realpath(folder_paths.get_input_directory()))
-        out = os.path.abspath(os.path.realpath(folder_paths.get_output_directory()))
-
-        for bad in ["C:\\Windows", "/etc", "../../escape", "output/../../secret", "\\\\server\\share"]:
-            res = sanitize_image_loader_folder(bad)
-            res_norm = os.path.abspath(os.path.realpath(res))
-            is_confined = (os.path.commonpath([inp, res_norm]) == inp) or (os.path.commonpath([out, res_norm]) == out)
-            self.assertTrue(is_confined, f"Image folder '{bad}' escaped confinement: '{res_norm}'")
+    def test_atomic_write_json(self):
+        import json
+        temp_dir = tempfile.mkdtemp()
+        target = os.path.join(temp_dir, "data.json")
+        try:
+            atomic_write_json(target, {"hello": "world", "num": 42})
+            with open(target, "r", encoding="utf-8") as f:
+                self.assertEqual(json.load(f), {"hello": "world", "num": 42})
+            self.assertEqual([n for n in os.listdir(temp_dir) if ".tmp" in n], [])
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
     def test_get_env_setting_cache_and_invalidation(self):
         temp_dir = tempfile.mkdtemp()

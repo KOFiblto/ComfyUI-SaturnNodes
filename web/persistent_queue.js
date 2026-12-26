@@ -7,23 +7,46 @@ app.registerExtension({
     async setup() {
         let rgthreeModule = null;
         let rgthreeUnavailable = false;
+        let rgthreeLoadPromise = null;
+        let patchTimer = null;
+        let lastClaimedClientId = null;
+
+        const hasRgthreeInstalled = () => {
+            try {
+                if (typeof app?.extensions?.some === "function") {
+                    return app.extensions.some((ext) => String(ext?.name || "").toLowerCase().includes("rgthree"));
+                }
+            } catch (_) {}
+            return true;
+        };
+
         const loadRgthree = async () => {
             if (rgthreeModule) return rgthreeModule;
             if (rgthreeUnavailable) return null;
-            for (const url of [
-                "/rgthree/common/prompt_service.js",
-                "/extensions/rgthree-comfy/common/prompt_service.js",
-            ]) {
-                try {
-                    const mod = await import(url);
-                    if (mod && mod.SERVICE) {
-                        rgthreeModule = mod;
-                        return rgthreeModule;
-                    }
-                } catch (_) {}
+            if (!hasRgthreeInstalled()) {
+                rgthreeUnavailable = true;
+                return null;
             }
-            rgthreeUnavailable = true;
-            return null;
+            if (rgthreeLoadPromise) return rgthreeLoadPromise;
+            rgthreeLoadPromise = (async () => {
+                for (const url of [
+                    "/rgthree/common/prompt_service.js",
+                    "/extensions/rgthree-comfy/common/prompt_service.js",
+                ]) {
+                    try {
+                        const mod = await import(url);
+                        if (mod && mod.SERVICE) {
+                            rgthreeModule = mod;
+                            return rgthreeModule;
+                        }
+                    } catch (_) {}
+                }
+                rgthreeUnavailable = true;
+                return null;
+            })();
+            const mod = await rgthreeLoadPromise;
+            rgthreeLoadPromise = null;
+            return mod;
         };
 
         const patchRgthree = async () => {
@@ -34,6 +57,7 @@ app.registerExtension({
                     const queue = await api.getQueue();
                     const running = queue.queue_running || queue.Running || [];
                     const pending = queue.queue_pending || queue.Pending || [];
+                    const runningIds = new Set(running.map(r => r[1]).filter(Boolean));
                     const allItems = [...running, ...pending];
                     let patched = false;
                     for (const item of allItems) {
@@ -48,7 +72,7 @@ app.registerExtension({
                                 }
                                 patched = true;
                             }
-                            if (running.some(r => r[1] === promptId)) {
+                            if (runningIds.has(promptId)) {
                                 if (!rgthree.SERVICE.currentExecution || !rgthree.SERVICE.currentExecution.totalNodes) {
                                     rgthree.SERVICE.currentExecution = promptExecution;
                                     patched = true;
@@ -67,41 +91,57 @@ app.registerExtension({
             }
         };
 
-        const claimQueueOwnership = async () => {
-            if (api && api.clientId) {
-                try {
-                    await authenticatedFetch("/saturnnodes/persistent_queue/claim", {
-                        method: "POST",
-                        headers: { "Content-Type": "application/json" },
-                        body: JSON.stringify({ client_id: api.clientId })
-                    });
-                    
-                    // Wait for server to sync queue state back to clients, then patch rgthree
-                    setTimeout(patchRgthree, 150);
-                    setTimeout(patchRgthree, 600);
-                } catch (e) {
-                    console.error("[SaturnNodes PersistentQueue] Error claiming queue ownership:", e);
-                }
+        const schedulePatchRgthree = (delayMs = 150) => {
+            if (rgthreeUnavailable) return;
+            clearTimeout(patchTimer);
+            patchTimer = setTimeout(() => {
+                patchTimer = null;
+                patchRgthree();
+            }, delayMs);
+        };
+
+        const claimQueueOwnership = async (force = false) => {
+            const clientId = api?.clientId;
+            if (!clientId) return;
+            if (!force && lastClaimedClientId === clientId) return;
+            lastClaimedClientId = clientId;
+            try {
+                await authenticatedFetch("/saturnnodes/persistent_queue/claim", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ client_id: clientId })
+                });
+                
+                // Wait for server to sync queue state back to clients, then patch rgthree
+                schedulePatchRgthree(150);
+            } catch (e) {
+                lastClaimedClientId = null;
+                console.error("[SaturnNodes PersistentQueue] Error claiming queue ownership:", e);
             }
         };
 
         // Delay execution until after app & API client ID initialization
-        setTimeout(claimQueueOwnership, 500);
-        setTimeout(patchRgthree, 800);
+        setTimeout(() => claimQueueOwnership(false), 500);
+        schedulePatchRgthree(800);
 
         if (api && api.addEventListener) {
             api.addEventListener("status", () => {
-                claimQueueOwnership();
-                setTimeout(patchRgthree, 200);
+                claimQueueOwnership(false);
+                schedulePatchRgthree(200);
+            });
+
+            api.addEventListener("reconnected", () => {
+                lastClaimedClientId = null;
+                claimQueueOwnership(true);
             });
             
-            api.addEventListener("execution_start", (e) => {
-                setTimeout(patchRgthree, 50);
+            api.addEventListener("execution_start", () => {
+                schedulePatchRgthree(50);
             });
 
             api.addEventListener("executing", (e) => {
                 if (e && e.detail) {
-                    patchRgthree();
+                    schedulePatchRgthree(50);
                 }
             });
         }

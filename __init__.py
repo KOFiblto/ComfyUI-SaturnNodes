@@ -1,9 +1,12 @@
+import math
 import os
+import re
 import sys
+import threading
 from aiohttp import web
 from server import PromptServer
 
-__version__ = "2.6.4-beta.1"
+__version__ = "2.7.0"
 
 from .nodes.queue_control import (
     setup_queue_control_routes,
@@ -15,14 +18,14 @@ from .nodes.queue_control import (
 from .nodes.tray_icon import is_tray_icon_enabled
 from .nodes.assets_restore import (
     assets_restore_manager,
-    is_assets_restore_enabled
+    is_assets_restore_enabled,
+    is_native_assets_db_enabled,
 )
 from .nodes.lora_loader import (
     FolderLoraLoader,
     FolderLoraLoaderPretty,
     VisualLoraLoader
 )
-from .nodes.image_loader import VisualImageLoader
 from .nodes.auto_watcher import LoadImageFromFolder
 from .nodes.load_recent import LoadRecentOutputs
 from .nodes.preview_latent import PreviewLatentLiveNode
@@ -41,16 +44,20 @@ from .nodes.utils import (
     get_saturnnodes_user_dir,
     get_env_setting,
     is_local_request,
+    is_same_origin_or_direct,
     is_safe_path,
     get_csrf_token,
-    is_authenticated_local_request
+    is_authenticated_local_request,
+    atomic_write_text,
+    atomic_write_json,
+    parse_env_bool,
+    invalidate_env_settings_cache,
 )
 
 NODE_CLASS_MAPPINGS = {
     "FolderLoraLoader": FolderLoraLoader,
     "FolderLoraLoaderPretty": FolderLoraLoaderPretty,
     "VisualLoraLoader": VisualLoraLoader,
-    "VisualImageLoader": VisualImageLoader,
     "LoadImageFromFolder": LoadImageFromFolder,
     "LoadRecentOutputs": LoadRecentOutputs,
     "PreviewLatentLive": PreviewLatentLiveNode,
@@ -72,7 +79,6 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "FolderLoraLoader": "🪐 📁 LoRA Loader (Folder)",
     "FolderLoraLoaderPretty": "🪐 ✨ LoRA Loader (Pretty)",
     "VisualLoraLoader": "🪐 🖼️ Visual LoRA Loader",
-    "VisualImageLoader": "🪐 📷 Visual Image Loader",
     "LoadImageFromFolder": "🪐 📂 Load Image From Folder",
     "LoadRecentOutputs": "🪐 ⏱️ Recent Outputs",
     "PreviewLatentLive": "🪐 👁️ Live Latent Preview",
@@ -125,31 +131,31 @@ def get_saturn_nodes_info():
     info_list.sort(key=sort_key)
     return info_list
 
+_DISABLED_NODES_LOCK = threading.RLock()
+
 def load_disabled_nodes():
     """Loads set of user-disabled SaturnNodes from user settings directory."""
-    try:
-        import json
-        user_dir = get_saturnnodes_user_dir()
-        path = os.path.join(user_dir, "disabled_nodes.json")
-        if os.path.isfile(path):
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                if isinstance(data, list):
-                    return set(data)
-    except Exception as e:
-        print(f"[SaturnNodes] Notice: Unable to load disabled_nodes.json: {e}")
-    return set()
+    with _DISABLED_NODES_LOCK:
+        try:
+            import json
+            user_dir = get_saturnnodes_user_dir()
+            path = os.path.join(user_dir, "disabled_nodes.json")
+            if os.path.isfile(path):
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    if isinstance(data, list):
+                        return set(data)
+        except Exception as e:
+            print(f"[SaturnNodes] Notice: Unable to load disabled_nodes.json: {e}")
+        return set()
 
 def save_disabled_nodes(disabled_set):
     """Saves set of user-disabled SaturnNodes atomically."""
-    import json
-    user_dir = get_saturnnodes_user_dir()
-    os.makedirs(user_dir, exist_ok=True)
-    path = os.path.join(user_dir, "disabled_nodes.json")
-    temp_path = path + ".tmp"
-    with open(temp_path, "w", encoding="utf-8") as f:
-        json.dump(sorted(list(disabled_set)), f, indent=2)
-    os.replace(temp_path, path)
+    with _DISABLED_NODES_LOCK:
+        user_dir = get_saturnnodes_user_dir()
+        os.makedirs(user_dir, exist_ok=True)
+        path = os.path.join(user_dir, "disabled_nodes.json")
+        atomic_write_json(path, sorted(list(disabled_set)), indent=2)
 
 # Filter disabled nodes (all enabled by default when disabled_nodes.json is empty)
 _active_disabled_nodes = load_disabled_nodes()
@@ -198,11 +204,11 @@ def print_startup_banner():
 
     print()
     print(f"{AMBER}[ComfyUI-SaturnNodes]{RESET} {SAND}Version:{RESET} {WHITE}{__version__}{RESET}")
-    print(f"  {GOLD}*{RESET} {SAND}Loaded:{RESET} {WHITE}Visual LoRA & Image Loaders, LoRA Folder Loader{RESET}")
+    print(f"  {GOLD}*{RESET} {SAND}Loaded:{RESET} {WHITE}Visual LoRA Loader, LoRA Folder Loaders, Character Presets{RESET}")
     print(f"  {GOLD}*{RESET} {SAND}Loaded:{RESET} {WHITE}Live Latent Preview & Floating Dock{RESET}")
     print(f"  {GOLD}*{RESET} {SAND}Loaded:{RESET} {WHITE}Stereoscopic 3D Generator{RESET}")
     print(f"  {GOLD}*{RESET} {SAND}Loaded:{RESET} {WHITE}Prompt Queue Iterator, Prompt Counter, Text Tools{RESET}")
-    print(f"  {GOLD}*{RESET} {SAND}Loaded:{RESET} {WHITE}Queue Pause, Persistent Queue, Local Runner{RESET}")
+    print(f"  {GOLD}*{RESET} {SAND}Loaded:{RESET} {WHITE}Queue Pause, Persistent Queue, Local Runner, Remote Connection Monitor{RESET}")
     print()
 
     # System status lines
@@ -217,7 +223,9 @@ def print_startup_banner():
         tray_str = "System tray icon disabled in settings."
 
     try:
-        if is_assets_restore_enabled():
+        if is_native_assets_db_enabled():
+            assets_str = "Legacy Assets restore skipped (native ComfyUI Assets DB enabled)."
+        elif is_assets_restore_enabled():
             r_count = getattr(assets_restore_manager, "restored_count", 0)
             assets_str = f"Restored {r_count} recent image(s) into Assets pane."
         else:
@@ -248,12 +256,11 @@ except Exception:
 
 @routes.get("/saturnnodes/auth/token")
 async def get_csrf_token_endpoint(request):
-    if not is_local_request(request):
+    if not (is_local_request(request) and is_same_origin_or_direct(request)):
         return web.json_response({"error": "Forbidden: Local access only"}, status=403)
     return web.json_response({"csrf_token": get_csrf_token()})
 
 @routes.get("/saturnnodes/get_image_prompt")
-@routes.get("/saturnnodes/view_image_prompt")
 async def get_image_prompt_endpoint(request):
     if not is_local_request(request):
         return web.json_response({"success": False, "error": "Forbidden: Local access only"}, status=403)
@@ -279,10 +286,10 @@ async def get_image_prompt_endpoint(request):
         else:
             filepath = os.path.join(base_dir, filename)
 
-        if not is_safe_path(filepath) or not os.path.exists(filepath) or not os.path.isfile(filepath):
+        if not is_safe_path(filepath, [base_dir]) or not os.path.exists(filepath) or not os.path.isfile(filepath):
             return web.json_response({"success": False, "error": "File not found or forbidden"}, status=404)
 
-        from .nodes.image_loader import extract_metadata_from_image
+        from .nodes.prompt_metadata import extract_metadata_from_image
         prompt, width, height = extract_metadata_from_image(filepath)
 
         return web.json_response({
@@ -295,51 +302,238 @@ async def get_image_prompt_endpoint(request):
     except Exception as e:
         return web.json_response({"success": False, "error": str(e)}, status=500)
 
-def _env_bool(key, default=False):
-    return str(get_env_setting(key, "true" if default else "false")).lower() in ["true", "1", "yes"]
+_ENV_WRITE_LOCK = threading.Lock()
 
-def _env_int(key, default):
-    try:
-        return int(get_env_setting(key, str(default)))
-    except (TypeError, ValueError):
-        return default
+_DEFAULT_PAUSE_UNPAUSED_COLOR = "#16a34a"
+_DEFAULT_PAUSE_PAUSED_COLOR = "#ea580c"
+_HEX_COLOR_RE = re.compile(r"^#?([0-9a-fA-F]{6})$")
 
-@routes.get("/saturnnodes/settings")
-async def get_settings(request):
-    if not is_local_request(request):
-        return web.json_response({"error": "Forbidden: Local access only"}, status=403)
-    # Return the full settings surface (not just API keys) so the settings UI,
-    # debug export and .env never disagree about the effective values.
-    return web.json_response({
-        "civitai_api_key": get_env_setting("CIVITAI_API_KEY", ""),
-        "tmdb_api_key": get_env_setting("TMDB_API_KEY", ""),
-        "enable_civitai_scraping": _env_bool("ENABLE_CIVITAI_SCRAPING", False),
-        "enable_tmdb_scraping": _env_bool("ENABLE_TMDB_SCRAPING", False),
-        "enable_lora_usage": _env_bool("ENABLE_LORA_USAGE", True),
-        "enable_character_usage": _env_bool("ENABLE_CHARACTER_USAGE", True),
-        "enable_persistent_queue": _env_bool("ENABLE_PERSISTENT_QUEUE", True),
-        "persistent_queue_restored_state": get_env_setting("PERSISTENT_QUEUE_RESTORED_STATE", "Match Default"),
-        "persistent_queue_max_retries": _env_int("PERSISTENT_QUEUE_MAX_RETRIES", 0),
-        "persist_pause_state": _env_bool("PERSIST_PAUSE_STATE", False),
-        "default_pause_state": get_env_setting("DEFAULT_PAUSE_STATE", "Running"),
-        "default_pause_mode": get_env_setting("DEFAULT_PAUSE_MODE", "after_finish"),
-        "enable_tray_icon": _env_bool("ENABLE_TRAY_ICON", False),
-        "enable_assets_restore": _env_bool("ENABLE_ASSETS_RESTORE", True),
-        "restore_assets_count": _env_int("RESTORE_ASSETS_COUNT", 64),
-        "restore_assets_recursive": _env_bool("RESTORE_ASSETS_RECURSIVE", True),
-        "show_restored_generation_time": _env_bool("SHOW_RESTORED_GENERATION_TIME", True),
-        "image_loader_metadata_limit": _env_int("IMAGE_LOADER_METADATA_LIMIT", 128),
-        "enable_process_management": _env_bool("ALLOW_PROCESS_MANAGEMENT", False),
-        "enable_local_file_execution": _env_bool("ENABLE_LOCAL_FILE_EXECUTION", False),
-        "enable_remote_access_monitor": _env_bool("ENABLE_REMOTE_ACCESS_MONITOR", True),
-        "notify_remote_connections": _env_bool("NOTIFY_REMOTE_CONNECTIONS", True),
-        "clear_prompt_iterator_on_launch": _env_bool("CLEAR_PROMPT_ITERATOR_ON_LAUNCH", False)
-    })
+_DEFAULT_PAUSE_STATES = ("Running", "Paused")
+_DEFAULT_PAUSE_MODES = ("after_finish", "instant")
+_PERSISTENT_QUEUE_RESTORED_STATES = ("Match Default", "Force Paused", "Force Running")
+
+_REVEALABLE_API_KEYS = {
+    "civitai_api_key": "CIVITAI_API_KEY",
+    "tmdb_api_key": "TMDB_API_KEY",
+}
+
+_BOOL_SETTING_DEFAULTS = {
+    "enable_persistent_queue": True,
+    "enable_civitai_scraping": False,
+    "enable_tmdb_scraping": False,
+    "enable_lora_usage": True,
+    "enable_character_usage": True,
+    "enable_tray_icon": False,
+    "enable_assets_restore": True,
+    "clear_prompt_iterator_on_launch": False,
+    "enable_process_management": False,
+    "enable_local_file_execution": False,
+    "enable_remote_access_monitor": True,
+    "notify_remote_connections": True,
+    "persist_pause_state": False,
+    "restore_assets_recursive": True,
+    "show_restored_generation_time": True,
+}
+
+_INT_SETTING_BOUNDS = {
+    "restore_assets_count": (1, 1000, 64),
+    "persistent_queue_max_retries": (0, 10, 0),
+}
+
+_HEX_COLOR_DEFAULTS = {
+    "pause_button_unpaused_color": _DEFAULT_PAUSE_UNPAUSED_COLOR,
+    "pause_button_paused_color": _DEFAULT_PAUSE_PAUSED_COLOR,
+}
+
+# Maps incoming JSON key -> env variable name
+_SETTINGS_SCHEMA = {
+    "civitai_api_key": "CIVITAI_API_KEY",
+    "tmdb_api_key": "TMDB_API_KEY",
+    "enable_persistent_queue": "ENABLE_PERSISTENT_QUEUE",
+    "default_pause_state": "DEFAULT_PAUSE_STATE",
+    "default_pause_mode": "DEFAULT_PAUSE_MODE",
+    "enable_civitai_scraping": "ENABLE_CIVITAI_SCRAPING",
+    "enable_tmdb_scraping": "ENABLE_TMDB_SCRAPING",
+    "enable_lora_usage": "ENABLE_LORA_USAGE",
+    "enable_character_usage": "ENABLE_CHARACTER_USAGE",
+    "enable_tray_icon": "ENABLE_TRAY_ICON",
+    "enable_assets_restore": "ENABLE_ASSETS_RESTORE",
+    "restore_assets_count": "RESTORE_ASSETS_COUNT",
+    "clear_prompt_iterator_on_launch": "CLEAR_PROMPT_ITERATOR_ON_LAUNCH",
+    "persistent_queue_restored_state": "PERSISTENT_QUEUE_RESTORED_STATE",
+    "enable_process_management": "ALLOW_PROCESS_MANAGEMENT",
+    "enable_local_file_execution": "ENABLE_LOCAL_FILE_EXECUTION",
+    "enable_remote_access_monitor": "ENABLE_REMOTE_ACCESS_MONITOR",
+    "notify_remote_connections": "NOTIFY_REMOTE_CONNECTIONS",
+    "persistent_queue_max_retries": "PERSISTENT_QUEUE_MAX_RETRIES",
+    "persist_pause_state": "PERSIST_PAUSE_STATE",
+    "restore_assets_recursive": "RESTORE_ASSETS_RECURSIVE",
+    "show_restored_generation_time": "SHOW_RESTORED_GENERATION_TIME",
+    "pause_button_unpaused_color": "PAUSE_BUTTON_UNPAUSED_COLOR",
+    "pause_button_paused_color": "PAUSE_BUTTON_PAUSED_COLOR",
+}
 
 def _clean_env_val(v):
     if v is None:
         return None
     return str(v).replace("\n", "").replace("\r", "").strip()
+
+def _normalize_hex_color(value):
+    if not isinstance(value, str):
+        return None
+    match = _HEX_COLOR_RE.match(value.strip())
+    if not match:
+        return None
+    return f"#{match.group(1).lower()}"
+
+def _parse_clamped_int(value, min_val, max_val):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        if isinstance(value, float):
+            if not math.isfinite(value):
+                return None
+            num = int(value)
+        else:
+            raw = str(value).strip()
+            if not raw:
+                return None
+            num = int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return max(min_val, min(max_val, num))
+
+def _normalize_enum(value, allowlist, aliases=None):
+    if not isinstance(value, str):
+        return None
+    cleaned = value.replace("\n", "").replace("\r", "").strip()
+    if not cleaned:
+        return None
+    low = cleaned.lower()
+    if aliases and low in aliases:
+        return aliases[low]
+    for allowed in allowlist:
+        if low == allowed.lower():
+            return allowed
+    return None
+
+def _mask_api_key_hint(raw_key):
+    key = (raw_key or "").strip()
+    if len(key) >= 8:
+        return "\u2022\u2022\u2022\u2022" + key[-4:]
+    return ""
+
+def _env_bool(key, default=False):
+    return parse_env_bool(get_env_setting(key, "true" if default else "false"), default=default)
+
+def _env_int(key, default, min_val=None, max_val=None):
+    lo = min_val if min_val is not None else -10**18
+    hi = max_val if max_val is not None else 10**18
+    val = _parse_clamped_int(get_env_setting(key, str(default)), lo, hi)
+    return default if val is None else val
+
+def _env_enum(key, allowlist, default, aliases=None):
+    raw = get_env_setting(key, default)
+    normalized = _normalize_enum(raw, allowlist, aliases=aliases)
+    return normalized if normalized is not None else default
+
+def _env_hex_color(key, default):
+    raw = get_env_setting(key, default)
+    normalized = _normalize_hex_color(raw)
+    return normalized if normalized is not None else default
+
+def _normalize_setting_value(json_key, raw_value):
+    if raw_value is None:
+        return None
+    if json_key in _BOOL_SETTING_DEFAULTS:
+        if isinstance(raw_value, bool):
+            return "true" if raw_value else "false"
+        cleaned = _clean_env_val(raw_value)
+        if cleaned is None:
+            return None
+        if cleaned.lower() not in {"true", "1", "yes", "on", "false", "0", "no", "off"}:
+            return None
+        return "true" if parse_env_bool(cleaned, default=_BOOL_SETTING_DEFAULTS[json_key]) else "false"
+    if json_key in _INT_SETTING_BOUNDS:
+        lo, hi, _default = _INT_SETTING_BOUNDS[json_key]
+        clamped = _parse_clamped_int(raw_value, lo, hi)
+        return str(clamped) if clamped is not None else None
+    if json_key in _HEX_COLOR_DEFAULTS:
+        return _normalize_hex_color(_clean_env_val(raw_value))
+    if json_key == "default_pause_state":
+        return _normalize_enum(_clean_env_val(raw_value), _DEFAULT_PAUSE_STATES)
+    if json_key == "default_pause_mode":
+        return _normalize_enum(
+            _clean_env_val(raw_value),
+            _DEFAULT_PAUSE_MODES,
+            aliases={"instantly": "instant"},
+        )
+    if json_key == "persistent_queue_restored_state":
+        return _normalize_enum(_clean_env_val(raw_value), _PERSISTENT_QUEUE_RESTORED_STATES)
+    return _clean_env_val(raw_value)
+
+@routes.get("/saturnnodes/settings")
+async def get_settings(request):
+    if not is_authenticated_local_request(request):
+        return web.json_response({"error": "Forbidden: Local authenticated access only"}, status=403)
+    civitai_key = (get_env_setting("CIVITAI_API_KEY", "") or "").strip()
+    tmdb_key = (get_env_setting("TMDB_API_KEY", "") or "").strip()
+    # Return the full settings surface without leaking raw API keys.
+    return web.json_response({
+        "version": __version__,
+        "native_assets_enabled": is_native_assets_db_enabled(),
+        "civitai_api_key_configured": bool(civitai_key),
+        "civitai_api_key_hint": _mask_api_key_hint(civitai_key),
+        "tmdb_api_key_configured": bool(tmdb_key),
+        "tmdb_api_key_hint": _mask_api_key_hint(tmdb_key),
+        "enable_civitai_scraping": _env_bool("ENABLE_CIVITAI_SCRAPING", False),
+        "enable_tmdb_scraping": _env_bool("ENABLE_TMDB_SCRAPING", False),
+        "enable_lora_usage": _env_bool("ENABLE_LORA_USAGE", True),
+        "enable_character_usage": _env_bool("ENABLE_CHARACTER_USAGE", True),
+        "enable_persistent_queue": _env_bool("ENABLE_PERSISTENT_QUEUE", True),
+        "persistent_queue_restored_state": _env_enum(
+            "PERSISTENT_QUEUE_RESTORED_STATE",
+            _PERSISTENT_QUEUE_RESTORED_STATES,
+            "Match Default",
+        ),
+        "persistent_queue_max_retries": _env_int("PERSISTENT_QUEUE_MAX_RETRIES", 0, 0, 10),
+        "persist_pause_state": _env_bool("PERSIST_PAUSE_STATE", False),
+        "default_pause_state": _env_enum("DEFAULT_PAUSE_STATE", _DEFAULT_PAUSE_STATES, "Running"),
+        "default_pause_mode": _env_enum(
+            "DEFAULT_PAUSE_MODE",
+            _DEFAULT_PAUSE_MODES,
+            "after_finish",
+            aliases={"instantly": "instant"},
+        ),
+        "pause_button_unpaused_color": _env_hex_color("PAUSE_BUTTON_UNPAUSED_COLOR", _DEFAULT_PAUSE_UNPAUSED_COLOR),
+        "pause_button_paused_color": _env_hex_color("PAUSE_BUTTON_PAUSED_COLOR", _DEFAULT_PAUSE_PAUSED_COLOR),
+        "enable_tray_icon": _env_bool("ENABLE_TRAY_ICON", False),
+        "enable_assets_restore": _env_bool("ENABLE_ASSETS_RESTORE", True),
+        "restore_assets_count": _env_int("RESTORE_ASSETS_COUNT", 64, 1, 1000),
+        "restore_assets_recursive": _env_bool("RESTORE_ASSETS_RECURSIVE", True),
+        "show_restored_generation_time": _env_bool("SHOW_RESTORED_GENERATION_TIME", True),
+        "enable_process_management": _env_bool("ALLOW_PROCESS_MANAGEMENT", False),
+        "enable_local_file_execution": _env_bool("ENABLE_LOCAL_FILE_EXECUTION", False),
+        "enable_remote_access_monitor": _env_bool("ENABLE_REMOTE_ACCESS_MONITOR", True),
+        "notify_remote_connections": _env_bool("NOTIFY_REMOTE_CONNECTIONS", True),
+        "clear_prompt_iterator_on_launch": _env_bool("CLEAR_PROMPT_ITERATOR_ON_LAUNCH", False),
+    })
+
+@routes.post("/saturnnodes/settings/reveal_key")
+async def reveal_api_key(request):
+    if not is_authenticated_local_request(request):
+        return web.json_response({"error": "Forbidden: Local authenticated access only"}, status=403)
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"error": "Invalid JSON body"}, status=400)
+    if not isinstance(data, dict):
+        return web.json_response({"error": "Invalid JSON body"}, status=400)
+    env_key = _REVEALABLE_API_KEYS.get(data.get("key"))
+    if not env_key:
+        return web.json_response({"error": "Invalid key name"}, status=400)
+    raw_key = (get_env_setting(env_key, "") or "").strip()
+    return web.json_response({"value": raw_key})
 
 @routes.post("/saturnnodes/settings")
 async def save_settings(request):
@@ -347,237 +541,80 @@ async def save_settings(request):
         return web.json_response({"error": "Forbidden: Local authenticated access only"}, status=403)
     try:
         data = await request.json()
-        civitai_key = _clean_env_val(data.get("civitai_api_key"))
-        tmdb_key = _clean_env_val(data.get("tmdb_api_key"))
-        enable_persistent_queue = _clean_env_val(data.get("enable_persistent_queue"))
-        default_pause_state = _clean_env_val(data.get("default_pause_state"))
-        default_pause_mode = _clean_env_val(data.get("default_pause_mode"))
-        enable_civitai = _clean_env_val(data.get("enable_civitai_scraping"))
-        enable_tmdb = _clean_env_val(data.get("enable_tmdb_scraping"))
-        enable_lora_usage = _clean_env_val(data.get("enable_lora_usage"))
-        enable_character_usage = _clean_env_val(data.get("enable_character_usage"))
-        enable_tray_icon = _clean_env_val(data.get("enable_tray_icon"))
-        enable_assets_restore = _clean_env_val(data.get("enable_assets_restore"))
-        restore_assets_count = _clean_env_val(data.get("restore_assets_count"))
-        clear_prompt_iterator_on_launch = _clean_env_val(data.get("clear_prompt_iterator_on_launch"))
-        restored_state = _clean_env_val(data.get("persistent_queue_restored_state"))
-        enable_process_management = _clean_env_val(data.get("enable_process_management"))
-        enable_local_file_execution = _clean_env_val(data.get("enable_local_file_execution"))
-        enable_remote_access_monitor = _clean_env_val(data.get("enable_remote_access_monitor"))
-        notify_remote_connections = _clean_env_val(data.get("notify_remote_connections"))
-        persistent_queue_max_retries = _clean_env_val(data.get("persistent_queue_max_retries"))
-        persist_pause_state = _clean_env_val(data.get("persist_pause_state"))
-        restore_assets_recursive = _clean_env_val(data.get("restore_assets_recursive"))
-        show_restored_generation_time = _clean_env_val(data.get("show_restored_generation_time"))
-        image_loader_metadata_limit = _clean_env_val(data.get("image_loader_metadata_limit"))
+        if not isinstance(data, dict):
+            return web.json_response({"status": "error", "message": "Invalid JSON body"}, status=400)
 
-        lines = []
-        if os.path.exists(ENV_FILE):
-            try:
-                with open(ENV_FILE, "r", encoding="utf-8") as f:
-                    lines = f.readlines()
-            except Exception:
-                lines = []
-
-        new_lines = []
-        has_civitai = False
-        has_tmdb = False
-        has_persistent = False
-        has_pause_state = False
-        has_pause_mode = False
-        has_civ_enable = False
-        has_tmdb_enable = False
-        has_lora_usage = False
-        has_character_usage = False
-        has_tray_enable = False
-        has_assets_restore = False
-        has_restore_count = False
-        has_clear_prompt_iterator = False
-        has_restored_state = False
-        has_process_mgmt = False
-        has_local_file_exec = False
-        has_remote_monitor = False
-        has_remote_notify = False
-        has_pq_retries = False
-        has_persist_pause = False
-        has_restore_recursive = False
-        has_show_generation_time = False
-        has_image_metadata_limit = False
-
-        for line in lines:
-            if line.strip().startswith("CIVITAI_API_KEY=") and civitai_key is not None:
-                new_lines.append(f"CIVITAI_API_KEY={civitai_key}\n")
-                has_civitai = True
-            elif line.strip().startswith("TMDB_API_KEY=") and tmdb_key is not None:
-                new_lines.append(f"TMDB_API_KEY={tmdb_key}\n")
-                has_tmdb = True
-            elif line.strip().startswith("ENABLE_PERSISTENT_QUEUE=") and enable_persistent_queue is not None:
-                new_lines.append(f"ENABLE_PERSISTENT_QUEUE={enable_persistent_queue}\n")
-                has_persistent = True
-            elif line.strip().startswith("DEFAULT_PAUSE_STATE=") and default_pause_state is not None:
-                new_lines.append(f"DEFAULT_PAUSE_STATE={default_pause_state}\n")
-                has_pause_state = True
-            elif line.strip().startswith("DEFAULT_PAUSE_MODE=") and default_pause_mode is not None:
-                new_lines.append(f"DEFAULT_PAUSE_MODE={default_pause_mode}\n")
-                has_pause_mode = True
-            elif line.strip().startswith("ENABLE_CIVITAI_SCRAPING=") and enable_civitai is not None:
-                new_lines.append(f"ENABLE_CIVITAI_SCRAPING={enable_civitai}\n")
-                has_civ_enable = True
-            elif line.strip().startswith("ENABLE_TMDB_SCRAPING=") and enable_tmdb is not None:
-                new_lines.append(f"ENABLE_TMDB_SCRAPING={enable_tmdb}\n")
-                has_tmdb_enable = True
-            elif line.strip().startswith("ENABLE_LORA_USAGE=") and enable_lora_usage is not None:
-                new_lines.append(f"ENABLE_LORA_USAGE={enable_lora_usage}\n")
-                has_lora_usage = True
-            elif line.strip().startswith("ENABLE_CHARACTER_USAGE=") and enable_character_usage is not None:
-                new_lines.append(f"ENABLE_CHARACTER_USAGE={enable_character_usage}\n")
-                has_character_usage = True
-            elif line.strip().startswith("ENABLE_TRAY_ICON=") and enable_tray_icon is not None:
-                new_lines.append(f"ENABLE_TRAY_ICON={enable_tray_icon}\n")
-                has_tray_enable = True
-            elif line.strip().startswith("ENABLE_ASSETS_RESTORE=") and enable_assets_restore is not None:
-                new_lines.append(f"ENABLE_ASSETS_RESTORE={enable_assets_restore}\n")
-                has_assets_restore = True
-            elif line.strip().startswith("RESTORE_ASSETS_COUNT=") and restore_assets_count is not None:
-                new_lines.append(f"RESTORE_ASSETS_COUNT={restore_assets_count}\n")
-                has_restore_count = True
-            elif line.strip().startswith("CLEAR_PROMPT_ITERATOR_ON_LAUNCH=") and clear_prompt_iterator_on_launch is not None:
-                new_lines.append(f"CLEAR_PROMPT_ITERATOR_ON_LAUNCH={clear_prompt_iterator_on_launch}\n")
-                has_clear_prompt_iterator = True
-            elif line.strip().startswith("PERSISTENT_QUEUE_RESTORED_STATE=") and restored_state is not None:
-                new_lines.append(f"PERSISTENT_QUEUE_RESTORED_STATE={restored_state}\n")
-                has_restored_state = True
-            elif line.strip().startswith("ALLOW_PROCESS_MANAGEMENT=") and enable_process_management is not None:
-                new_lines.append(f"ALLOW_PROCESS_MANAGEMENT={enable_process_management}\n")
-                has_process_mgmt = True
-            elif line.strip().startswith("ENABLE_LOCAL_FILE_EXECUTION=") and enable_local_file_execution is not None:
-                new_lines.append(f"ENABLE_LOCAL_FILE_EXECUTION={enable_local_file_execution}\n")
-                has_local_file_exec = True
-            elif line.strip().startswith("ENABLE_REMOTE_ACCESS_MONITOR=") and enable_remote_access_monitor is not None:
-                new_lines.append(f"ENABLE_REMOTE_ACCESS_MONITOR={enable_remote_access_monitor}\n")
-                has_remote_monitor = True
-            elif line.strip().startswith("NOTIFY_REMOTE_CONNECTIONS=") and notify_remote_connections is not None:
-                new_lines.append(f"NOTIFY_REMOTE_CONNECTIONS={notify_remote_connections}\n")
-                has_remote_notify = True
-            elif line.strip().startswith("PERSISTENT_QUEUE_MAX_RETRIES=") and persistent_queue_max_retries is not None:
-                new_lines.append(f"PERSISTENT_QUEUE_MAX_RETRIES={persistent_queue_max_retries}\n")
-                has_pq_retries = True
-            elif line.strip().startswith("PERSIST_PAUSE_STATE=") and persist_pause_state is not None:
-                new_lines.append(f"PERSIST_PAUSE_STATE={persist_pause_state}\n")
-                has_persist_pause = True
-            elif line.strip().startswith("RESTORE_ASSETS_RECURSIVE=") and restore_assets_recursive is not None:
-                new_lines.append(f"RESTORE_ASSETS_RECURSIVE={restore_assets_recursive}\n")
-                has_restore_recursive = True
-            elif line.strip().startswith("SHOW_RESTORED_GENERATION_TIME=") and show_restored_generation_time is not None:
-                new_lines.append(f"SHOW_RESTORED_GENERATION_TIME={show_restored_generation_time}\n")
-                has_show_generation_time = True
-            elif line.strip().startswith("IMAGE_LOADER_METADATA_LIMIT=") and image_loader_metadata_limit is not None:
-                new_lines.append(f"IMAGE_LOADER_METADATA_LIMIT={image_loader_metadata_limit}\n")
-                has_image_metadata_limit = True
-            elif line.strip().startswith("ALLOW_ANY_SCRIPT_PATH="):
-                # Deprecated and removed for security; drop from .env
+        updates = {}
+        for json_key, env_key in _SETTINGS_SCHEMA.items():
+            if json_key not in data:
                 continue
-            else:
-                new_lines.append(line)
+            val = _normalize_setting_value(json_key, data.get(json_key))
+            if val is not None:
+                updates[env_key] = val
 
-        if not has_civitai and civitai_key is not None:
-            new_lines.append(f"CIVITAI_API_KEY={civitai_key}\n")
-        if not has_tmdb and tmdb_key is not None:
-            new_lines.append(f"TMDB_API_KEY={tmdb_key}\n")
-        if not has_persistent and enable_persistent_queue is not None:
-            new_lines.append(f"ENABLE_PERSISTENT_QUEUE={enable_persistent_queue}\n")
-        if not has_pause_state and default_pause_state is not None:
-            new_lines.append(f"DEFAULT_PAUSE_STATE={default_pause_state}\n")
-        if not has_pause_mode and default_pause_mode is not None:
-            new_lines.append(f"DEFAULT_PAUSE_MODE={default_pause_mode}\n")
-        if not has_civ_enable and enable_civitai is not None:
-            new_lines.append(f"ENABLE_CIVITAI_SCRAPING={enable_civitai}\n")
-        if not has_tmdb_enable and enable_tmdb is not None:
-            new_lines.append(f"ENABLE_TMDB_SCRAPING={enable_tmdb}\n")
-        if not has_lora_usage and enable_lora_usage is not None:
-            new_lines.append(f"ENABLE_LORA_USAGE={enable_lora_usage}\n")
-        if not has_character_usage and enable_character_usage is not None:
-            new_lines.append(f"ENABLE_CHARACTER_USAGE={enable_character_usage}\n")
-        if not has_tray_enable and enable_tray_icon is not None:
-            new_lines.append(f"ENABLE_TRAY_ICON={enable_tray_icon}\n")
-        if not has_assets_restore and enable_assets_restore is not None:
-            new_lines.append(f"ENABLE_ASSETS_RESTORE={enable_assets_restore}\n")
-        if not has_restore_count and restore_assets_count is not None:
-            new_lines.append(f"RESTORE_ASSETS_COUNT={restore_assets_count}\n")
-        if not has_clear_prompt_iterator and clear_prompt_iterator_on_launch is not None:
-            new_lines.append(f"CLEAR_PROMPT_ITERATOR_ON_LAUNCH={clear_prompt_iterator_on_launch}\n")
-        if not has_restored_state and restored_state is not None:
-            new_lines.append(f"PERSISTENT_QUEUE_RESTORED_STATE={restored_state}\n")
-        if not has_process_mgmt and enable_process_management is not None:
-            new_lines.append(f"ALLOW_PROCESS_MANAGEMENT={enable_process_management}\n")
-        if not has_local_file_exec and enable_local_file_execution is not None:
-            new_lines.append(f"ENABLE_LOCAL_FILE_EXECUTION={enable_local_file_execution}\n")
-        if not has_remote_monitor and enable_remote_access_monitor is not None:
-            new_lines.append(f"ENABLE_REMOTE_ACCESS_MONITOR={enable_remote_access_monitor}\n")
-        if not has_remote_notify and notify_remote_connections is not None:
-            new_lines.append(f"NOTIFY_REMOTE_CONNECTIONS={notify_remote_connections}\n")
-        if not has_pq_retries and persistent_queue_max_retries is not None:
-            new_lines.append(f"PERSISTENT_QUEUE_MAX_RETRIES={persistent_queue_max_retries}\n")
-        if not has_persist_pause and persist_pause_state is not None:
-            new_lines.append(f"PERSIST_PAUSE_STATE={persist_pause_state}\n")
-        if not has_restore_recursive and restore_assets_recursive is not None:
-            new_lines.append(f"RESTORE_ASSETS_RECURSIVE={restore_assets_recursive}\n")
-        if not has_show_generation_time and show_restored_generation_time is not None:
-            new_lines.append(f"SHOW_RESTORED_GENERATION_TIME={show_restored_generation_time}\n")
-        if not has_image_metadata_limit and image_loader_metadata_limit is not None:
-            new_lines.append(f"IMAGE_LOADER_METADATA_LIMIT={image_loader_metadata_limit}\n")
+        if not updates:
+            return web.json_response({"status": "ok"})
 
-        os.makedirs(USER_DIR, exist_ok=True)
-        temp_env = ENV_FILE + ".tmp"
-        with open(temp_env, "w", encoding="utf-8") as f:
-            f.writelines(new_lines)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(temp_env, ENV_FILE)
+        with _ENV_WRITE_LOCK:
+            lines = []
+            if os.path.exists(ENV_FILE):
+                try:
+                    with open(ENV_FILE, "r", encoding="utf-8") as f:
+                        lines = f.readlines()
+                except Exception:
+                    lines = []
 
-        if civitai_key is not None:
-            os.environ["CIVITAI_API_KEY"] = civitai_key
-        if tmdb_key is not None:
-            os.environ["TMDB_API_KEY"] = tmdb_key
-        if enable_persistent_queue is not None:
-            os.environ["ENABLE_PERSISTENT_QUEUE"] = str(enable_persistent_queue)
-        if default_pause_state is not None:
-            os.environ["DEFAULT_PAUSE_STATE"] = str(default_pause_state)
-        if default_pause_mode is not None:
-            os.environ["DEFAULT_PAUSE_MODE"] = str(default_pause_mode)
-        if enable_civitai is not None:
-            os.environ["ENABLE_CIVITAI_SCRAPING"] = str(enable_civitai)
-        if enable_tmdb is not None:
-            os.environ["ENABLE_TMDB_SCRAPING"] = str(enable_tmdb)
-        if restored_state is not None:
-            os.environ["PERSISTENT_QUEUE_RESTORED_STATE"] = str(restored_state)
-        if enable_lora_usage is not None:
-            os.environ["ENABLE_LORA_USAGE"] = enable_lora_usage
-        if enable_character_usage is not None:
-            os.environ["ENABLE_CHARACTER_USAGE"] = enable_character_usage
-        if enable_tray_icon is not None:
-            os.environ["ENABLE_TRAY_ICON"] = str(enable_tray_icon)
-            tray_enabled_bool = str(enable_tray_icon).lower() in ["true", "1", "yes"]
-            tray_manager.set_enabled(tray_enabled_bool)
-        if enable_assets_restore is not None:
-            os.environ["ENABLE_ASSETS_RESTORE"] = str(enable_assets_restore)
-        if enable_process_management is not None:
-            os.environ["ALLOW_PROCESS_MANAGEMENT"] = str(enable_process_management)
-        if enable_local_file_execution is not None:
-            os.environ["ENABLE_LOCAL_FILE_EXECUTION"] = str(enable_local_file_execution)
-        if enable_remote_access_monitor is not None:
-            os.environ["ENABLE_REMOTE_ACCESS_MONITOR"] = str(enable_remote_access_monitor)
-        if notify_remote_connections is not None:
-            os.environ["NOTIFY_REMOTE_CONNECTIONS"] = str(notify_remote_connections)
-        if restore_assets_count is not None:
-            os.environ["RESTORE_ASSETS_COUNT"] = str(restore_assets_count)
-        if clear_prompt_iterator_on_launch is not None:
-            os.environ["CLEAR_PROMPT_ITERATOR_ON_LAUNCH"] = str(clear_prompt_iterator_on_launch)
-        if persistent_queue_max_retries is not None:
-            os.environ["PERSISTENT_QUEUE_MAX_RETRIES"] = str(persistent_queue_max_retries)
-        if persist_pause_state is not None:
-            os.environ["PERSIST_PAUSE_STATE"] = str(persist_pause_state)
-            pause_manager.persist_state = str(persist_pause_state).lower() in ["true", "1", "yes"]
+            # Deduplicate any repeated .env keys, preserving last-occurrence-wins
+            # semantics for untouched keys and writing each updated key once.
+            last_key_index = {}
+            parsed_line_keys = []
+            for idx, line in enumerate(lines):
+                stripped = line.strip()
+                if stripped and not stripped.startswith("#") and "=" in stripped:
+                    k = stripped.split("=", 1)[0].strip()
+                    if k:
+                        last_key_index[k] = idx
+                        parsed_line_keys.append(k)
+                        continue
+                parsed_line_keys.append(None)
+
+            new_lines = []
+            written = set()
+            for idx, line in enumerate(lines):
+                k = parsed_line_keys[idx]
+                if k is None:
+                    new_lines.append(line)
+                    continue
+                if last_key_index.get(k) != idx:
+                    continue
+                if k in updates:
+                    new_lines.append(f"{k}={updates[k]}\n")
+                    written.add(k)
+                else:
+                    new_lines.append(line if line.endswith("\n") else line + "\n")
+
+            if new_lines and not new_lines[-1].endswith("\n"):
+                new_lines[-1] = new_lines[-1] + "\n"
+
+            for env_key, val in updates.items():
+                if env_key not in written:
+                    new_lines.append(f"{env_key}={val}\n")
+
+            atomic_write_text(ENV_FILE, "".join(new_lines))
+
+            for env_key, val in updates.items():
+                os.environ[env_key] = val
+
+            invalidate_env_settings_cache()
+
+        if "ENABLE_TRAY_ICON" in updates:
+            tray_manager.set_enabled(parse_env_bool(updates["ENABLE_TRAY_ICON"], default=False))
+
+        if "PAUSE_BUTTON_UNPAUSED_COLOR" in updates or "PAUSE_BUTTON_PAUSED_COLOR" in updates:
+            tray_manager.update_status()
+
+        if "PERSIST_PAUSE_STATE" in updates:
+            pause_manager.persist_state = parse_env_bool(updates["PERSIST_PAUSE_STATE"], default=False)
             if pause_manager.persist_state:
                 pause_manager._persist_pause_state()
             else:
@@ -586,16 +623,6 @@ async def save_settings(request):
                         os.remove(pause_manager.state_file)
                 except OSError:
                     pass
-        if restore_assets_recursive is not None:
-            os.environ["RESTORE_ASSETS_RECURSIVE"] = str(restore_assets_recursive)
-        if show_restored_generation_time is not None:
-            os.environ["SHOW_RESTORED_GENERATION_TIME"] = str(show_restored_generation_time)
-        if image_loader_metadata_limit is not None:
-            os.environ["IMAGE_LOADER_METADATA_LIMIT"] = str(image_loader_metadata_limit)
-
-        # Drop the parsed .env cache immediately so all modules see the new values.
-        from .nodes.utils import invalidate_env_settings_cache
-        invalidate_env_settings_cache()
 
     except Exception as e:
         print(f"[SaturnNodes] Error saving settings to .env: {e}")
@@ -605,7 +632,7 @@ async def save_settings(request):
 
 @routes.get("/saturnnodes/disabled_nodes")
 async def get_disabled_nodes_endpoint(request):
-    if not is_local_request(request):
+    if not (is_local_request(request) and is_same_origin_or_direct(request)):
         return web.json_response({"error": "Forbidden: Local access only"}, status=403)
     return web.json_response({
         "disabled_nodes": sorted(list(load_disabled_nodes())),
@@ -619,12 +646,38 @@ async def save_disabled_nodes_endpoint(request):
         return web.json_response({"error": "Forbidden: Local authenticated access only"}, status=403)
     try:
         data = await request.json()
-        disabled_list = data.get("disabled_nodes", [])
+        if not isinstance(data, dict):
+            return web.json_response({"error": "Invalid format"}, status=400)
+        valid_keys = set(ALL_SATURN_NODE_KEYS)
+
+        # Atomic single-node patch: {"node": "NodeClassName", "enabled": true|false}
+        if "node" in data and "enabled" in data:
+            node_name = str(data.get("node", "")).strip()
+            if node_name not in valid_keys:
+                return web.json_response({"error": "Unknown node"}, status=400)
+            raw_enabled = data.get("enabled")
+            if isinstance(raw_enabled, bool):
+                is_enabled = raw_enabled
+            elif isinstance(raw_enabled, str) and raw_enabled.strip().lower() in {"true", "1", "yes", "on", "false", "0", "no", "off"}:
+                is_enabled = parse_env_bool(raw_enabled, default=True)
+            else:
+                return web.json_response({"error": "Invalid enabled flag"}, status=400)
+            with _DISABLED_NODES_LOCK:
+                current = load_disabled_nodes() & valid_keys
+                if is_enabled:
+                    current.discard(node_name)
+                else:
+                    current.add(node_name)
+                save_disabled_nodes(current)
+                return web.json_response({"status": "ok", "disabled_nodes": sorted(list(current))})
+
+        # Backward-compatible full-list replacement: {"disabled_nodes": [...]}
+        disabled_list = data.get("disabled_nodes")
         if isinstance(disabled_list, list):
-            valid_keys = set(ALL_SATURN_NODE_KEYS)
-            cleaned = {str(k) for k in disabled_list if str(k) in valid_keys}
-            save_disabled_nodes(cleaned)
-            return web.json_response({"status": "ok", "disabled_nodes": sorted(list(cleaned))})
+            with _DISABLED_NODES_LOCK:
+                cleaned = {str(k) for k in disabled_list if str(k) in valid_keys}
+                save_disabled_nodes(cleaned)
+                return web.json_response({"status": "ok", "disabled_nodes": sorted(list(cleaned))})
         return web.json_response({"error": "Invalid format"}, status=400)
     except Exception as e:
         return web.json_response({"error": str(e)}, status=500)
@@ -647,7 +700,7 @@ async def clear_scrapes_endpoint(request):
 
 @routes.get("/saturnnodes/debug/export")
 async def export_debug_profile(request):
-    if not is_local_request(request):
+    if not (is_local_request(request) and is_same_origin_or_direct(request)):
         return web.json_response({"error": "Forbidden: Local access only"}, status=403)
     try:
         import platform
@@ -659,19 +712,9 @@ async def export_debug_profile(request):
         cuda_avail = torch.cuda.is_available() if hasattr(torch, "cuda") else False
         device_name = torch.cuda.get_device_name(0) if cuda_avail else "CPU"
 
-        # Check API key configuration status without revealing sensitive strings
-        civitai_key = os.getenv("CIVITAI_API_KEY", "")
-        tmdb_key = os.getenv("TMDB_API_KEY", "")
-        if os.path.exists(ENV_FILE):
-            try:
-                with open(ENV_FILE, "r", encoding="utf-8") as f:
-                    for line in f:
-                        if line.strip().startswith("CIVITAI_API_KEY=") and not civitai_key:
-                            civitai_key = line.split("=", 1)[1].strip()
-                        elif line.strip().startswith("TMDB_API_KEY=") and not tmdb_key:
-                            tmdb_key = line.split("=", 1)[1].strip()
-            except Exception:
-                pass
+        # Check API key configuration status via get_env_setting (.env first, os.environ fallback)
+        civitai_key = (get_env_setting("CIVITAI_API_KEY", "") or "").strip()
+        tmdb_key = (get_env_setting("TMDB_API_KEY", "") or "").strip()
 
         # Calculate counts of local storage files safely
         def safe_json_count(filename):
@@ -681,6 +724,16 @@ async def export_debug_profile(request):
                     with open(p, "r", encoding="utf-8") as f:
                         data = json.load(f)
                         return len(data) if isinstance(data, (list, dict)) else 0
+                except Exception:
+                    pass
+            return 0
+
+        def safe_jsonl_count(filename):
+            p = os.path.join(USER_DIR, filename)
+            if os.path.exists(p):
+                try:
+                    with open(p, "r", encoding="utf-8", errors="ignore") as f:
+                        return sum(1 for line in f if line.strip())
                 except Exception:
                     pass
             return 0
@@ -702,34 +755,52 @@ async def export_debug_profile(request):
             "registered_nodes_count": len(NODE_CLASS_MAPPINGS),
             "settings": {
                 "enable_persistent_queue": get_env_setting("ENABLE_PERSISTENT_QUEUE", "true"),
-                "default_pause_state": get_env_setting("DEFAULT_PAUSE_STATE", "Running"),
-                "default_pause_mode": get_env_setting("DEFAULT_PAUSE_MODE", "after_finish"),
+                "default_pause_state": _env_enum("DEFAULT_PAUSE_STATE", _DEFAULT_PAUSE_STATES, "Running"),
+                "default_pause_mode": _env_enum(
+                    "DEFAULT_PAUSE_MODE",
+                    _DEFAULT_PAUSE_MODES,
+                    "after_finish",
+                    aliases={"instantly": "instant"},
+                ),
+                "pause_button_unpaused_color": _env_hex_color("PAUSE_BUTTON_UNPAUSED_COLOR", _DEFAULT_PAUSE_UNPAUSED_COLOR),
+                "pause_button_paused_color": _env_hex_color("PAUSE_BUTTON_PAUSED_COLOR", _DEFAULT_PAUSE_PAUSED_COLOR),
                 "enable_civitai_scraping": get_env_setting("ENABLE_CIVITAI_SCRAPING", "false"),
                 "enable_tmdb_scraping": get_env_setting("ENABLE_TMDB_SCRAPING", "false"),
                 "enable_lora_usage": get_env_setting("ENABLE_LORA_USAGE", "true"),
                 "enable_character_usage": get_env_setting("ENABLE_CHARACTER_USAGE", "true"),
                 "enable_tray_icon": get_env_setting("ENABLE_TRAY_ICON", "false"),
                 "enable_assets_restore": get_env_setting("ENABLE_ASSETS_RESTORE", "true"),
-                "restore_assets_count": get_env_setting("RESTORE_ASSETS_COUNT", "64"),
+                "native_assets_enabled": is_native_assets_db_enabled(),
+                "restore_assets_count": str(_env_int("RESTORE_ASSETS_COUNT", 64, 1, 1000)),
                 "restore_assets_recursive": get_env_setting("RESTORE_ASSETS_RECURSIVE", "true"),
                 "show_restored_generation_time": get_env_setting("SHOW_RESTORED_GENERATION_TIME", "true"),
-                "image_loader_metadata_limit": get_env_setting("IMAGE_LOADER_METADATA_LIMIT", "128"),
                 "clear_prompt_iterator_on_launch": get_env_setting("CLEAR_PROMPT_ITERATOR_ON_LAUNCH", "false"),
-                "persistent_queue_restored_state": get_env_setting("PERSISTENT_QUEUE_RESTORED_STATE", "Match Default"),
-                "persistent_queue_max_retries": get_env_setting("PERSISTENT_QUEUE_MAX_RETRIES", "0"),
+                "persistent_queue_restored_state": _env_enum(
+                    "PERSISTENT_QUEUE_RESTORED_STATE",
+                    _PERSISTENT_QUEUE_RESTORED_STATES,
+                    "Match Default",
+                ),
+                "persistent_queue_max_retries": str(_env_int("PERSISTENT_QUEUE_MAX_RETRIES", 0, 0, 10)),
                 "persist_pause_state": get_env_setting("PERSIST_PAUSE_STATE", "false"),
                 "allow_process_management": get_env_setting("ALLOW_PROCESS_MANAGEMENT", "false"),
                 "enable_local_file_execution": get_env_setting("ENABLE_LOCAL_FILE_EXECUTION", "false"),
-                "civitai_api_key_configured": bool(civitai_key and civitai_key.strip()),
-                "tmdb_api_key_configured": bool(tmdb_key and tmdb_key.strip()),
+                "enable_remote_access_monitor": get_env_setting("ENABLE_REMOTE_ACCESS_MONITOR", "true"),
+                "notify_remote_connections": get_env_setting("NOTIFY_REMOTE_CONNECTIONS", "true"),
+                "civitai_api_key_configured": bool(civitai_key),
+                "tmdb_api_key_configured": bool(tmdb_key),
             },
             "local_storage_stats": {
                 "tracked_loras": safe_json_count("lora_usage.json"),
                 "lora_cycle_states": safe_json_count("lora_loader_state.json"),
+                "lora_hash_cached": safe_json_count("lora_hash_cache.json"),
+                "character_usage": safe_json_count("character_usage.json"),
+                "character_cycle_states": safe_json_count("character_cycle_state.json"),
+                "generation_times": safe_json_count("generation_times.json"),
                 "image_prompts_cached": safe_json_count("image_prompts_cache.json"),
                 "failed_scrapes_cached": safe_json_count("failed_scrapes.json"),
                 "prompt_iterator_queues": safe_json_count("prompt_iterator_state.json"),
                 "persisted_queue_items": safe_json_count("persistent_queue.json"),
+                "remote_connections_logged": safe_jsonl_count("remote_connections.jsonl"),
             }
         }
         return web.json_response(debug_profile)

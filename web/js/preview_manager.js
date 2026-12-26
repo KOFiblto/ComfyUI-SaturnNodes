@@ -1,6 +1,3 @@
-let currentExecutingNodeId = null;
-let previousUrl = null;
-
 class PreviewManagerClass {
     constructor() {
         this.latestImage = null;
@@ -12,6 +9,10 @@ class PreviewManagerClass {
         this.pollTimer = null;
         this.isExecuting = false;
         this.seenDomPreviewSrcs = new Set();
+        this.currentExecutingNodeId = null;
+        this.previousUrl = null;
+        this._frameSeq = 0;
+        this._latestAppliedSeq = 0;
     }
 
     init(appInstance, apiInstance) {
@@ -20,80 +21,156 @@ class PreviewManagerClass {
         this.api = apiInstance;
         this.initialized = true;
         this.setupListener();
-        this.startSafePolling();
+        this.syncPolling();
     }
 
     registerNode(node) {
         this.listeners.add(node);
         if (this.latestImage) {
-            node.onNewPreview(this.latestImage, this.latestSamplerId);
+            try {
+                node.onNewPreview(this.latestImage, this.latestSamplerId);
+            } catch (e) {
+                console.error("[SaturnNodes PreviewManager] Listener error:", e);
+            }
         }
+        this.syncPolling();
     }
 
     unregisterNode(node) {
         this.listeners.delete(node);
+        this.syncPolling();
+    }
+
+    setExecuting(executing) {
+        this.isExecuting = Boolean(executing);
+        this.syncPolling();
+    }
+
+    syncPolling() {
+        const shouldPoll = this.listeners.size > 0 && this.isExecuting;
+        if (shouldPoll && !this.pollTimer) {
+            this.pollTimer = setInterval(() => {
+                if (this.listeners.size > 0 && this.isExecuting) {
+                    this.checkDomPreviewImages();
+                } else {
+                    this.stopPolling();
+                }
+            }, 500);
+        } else if (!shouldPoll && this.pollTimer) {
+            this.stopPolling();
+        }
+    }
+
+    stopPolling() {
+        if (this.pollTimer) {
+            clearInterval(this.pollTimer);
+            this.pollTimer = null;
+        }
     }
 
     setupListener() {
         if (!this.api) return;
 
         this.api.addEventListener("execution_start", () => {
-            this.isExecuting = true;
+            this.setExecuting(true);
         });
 
-        this.api.addEventListener("executing", ({ detail }) => {
-            currentExecutingNodeId = detail;
-            this.isExecuting = detail !== null && detail !== undefined;
+        this.api.addEventListener("executing", (event) => {
+            const detail = event?.detail;
+            this.currentExecutingNodeId = (detail !== null && detail !== undefined) ? String(detail) : null;
+            this.setExecuting(detail !== null && detail !== undefined);
             if (this.isExecuting) {
                 this.checkDomPreviewImages();
             }
         });
 
-        this.api.addEventListener("progress", () => {
-            this.isExecuting = true;
+        this.api.addEventListener("progress", (event) => {
+            const nodeId = event?.detail?.node;
+            if (nodeId !== null && nodeId !== undefined) {
+                this.currentExecutingNodeId = String(nodeId);
+            }
+            this.setExecuting(true);
             this.checkDomPreviewImages();
         });
 
+        this.api.addEventListener("progress_state", (event) => {
+            const nodes = event?.detail?.nodes;
+            if (!nodes || typeof nodes !== "object") return;
+            let runningId = null;
+            for (const [key, state] of Object.entries(nodes)) {
+                if (state && state.state === "running") {
+                    runningId = state.display_node_id ?? state.node_id ?? key;
+                    break;
+                }
+            }
+            if (runningId !== null && runningId !== undefined) {
+                this.currentExecutingNodeId = String(runningId);
+                this.setExecuting(true);
+                this.checkDomPreviewImages();
+            }
+        });
+
+        this.api.addEventListener("execution_success", () => {
+            this.currentExecutingNodeId = null;
+            this.setExecuting(false);
+        });
+
         this.api.addEventListener("execution_interrupted", () => {
-            this.isExecuting = false;
+            this.currentExecutingNodeId = null;
+            this.setExecuting(false);
         });
 
         this.api.addEventListener("execution_error", () => {
-            this.isExecuting = false;
+            this.currentExecutingNodeId = null;
+            this.setExecuting(false);
         });
 
         this.api.addEventListener("status", (e) => {
             const remaining = e?.detail?.exec_info?.queue_remaining;
             if (remaining === 0) {
-                this.isExecuting = false;
+                this.currentExecutingNodeId = null;
+                this.setExecuting(false);
             }
         });
 
         this.api.addEventListener("b_preview_with_metadata", (event) => {
-            const { blob, nodeId, displayNodeId } = event.detail;
+            const detail = event?.detail;
+            if (!detail) return;
+            const { blob, nodeId, displayNodeId } = detail;
             if (!(blob instanceof Blob)) return;
-            this.isExecuting = true;
-            this.processBlob(blob, displayNodeId || nodeId);
-        });
-
-        this.api.addEventListener("b_preview", (event) => {
-            if (this.api.serverSupportsFeature?.("supports_preview_metadata")) return;
-            const blob = event.detail;
-            if (!(blob instanceof Blob)) return;
-
-            this.isExecuting = true;
-            const samplerId = currentExecutingNodeId !== null ? currentExecutingNodeId : (this.app?.runningNodeId || null);
+            this.setExecuting(true);
+            const samplerId = displayNodeId ?? nodeId ?? this.currentExecutingNodeId ?? null;
             this.processBlob(blob, samplerId);
         });
+
+        // Only attach the deprecated legacy b_preview listener if explicitly unsupported
+        // (avoids ComfyUI v1.63.0 deprecation warnings on modern servers).
+        if (this.api.supports_preview_metadata === false) {
+            this.api.addEventListener("b_preview", (event) => {
+                const blob = event?.detail;
+                if (!(blob instanceof Blob)) return;
+
+                this.setExecuting(true);
+                const samplerId = this.currentExecutingNodeId !== null
+                    ? this.currentExecutingNodeId
+                    : (this.app?.runningNodeId ?? null);
+                this.processBlob(blob, samplerId);
+            });
+        }
     }
 
     checkDomPreviewImages() {
-        if (this.listeners.size === 0) return;
+        if (this.listeners.size === 0 || !this.isExecuting) return;
 
-        const images = document.querySelectorAll('img[alt*="Live sampling preview"]');
+        // Locale-independent lookup: match blob preview <img> elements inside canvas nodes
+        // as primary selector, keeping English alt text only as secondary fallback.
+        const images = document.querySelectorAll(
+            '[data-node-id] img[src^="blob:"], [data-widgets-grid-node-id] img[src^="blob:"], .lg-node img[src^="blob:"], img[alt*="Live sampling preview"]'
+        );
         images.forEach(imgEl => {
             const src = imgEl.src;
             if (!src || !src.startsWith("blob:")) return;
+            if (imgEl.closest?.("#saturnnodes-floating-latent-dock, .lora-visual-container, .saturn-char-root")) return;
 
             // Always mark already-mounted blob URLs as seen. When switching
             // workflows while idle, Vue remounts that workflow's old preview
@@ -110,37 +187,42 @@ class PreviewManagerClass {
 
             const nodeEl = imgEl.closest('[data-node-id], [data-widgets-grid-node-id], .lg-node');
             const nodeId = nodeEl ? (nodeEl.dataset.nodeId || nodeEl.dataset.widgetsGridNodeId || nodeEl.getAttribute('data-node-id')) : null;
+            const resolvedNodeId = nodeId ?? this.currentExecutingNodeId ?? this.app?.runningNodeId ?? null;
 
+            const seq = ++this._frameSeq;
             const img = new Image();
             img.onload = () => {
-                this.updatePreview(img, nodeId || currentExecutingNodeId);
+                if (seq < this._latestAppliedSeq) return;
+                this._latestAppliedSeq = seq;
+                this.updatePreview(img, resolvedNodeId);
             };
             img.src = src;
         });
     }
 
-    startSafePolling() {
-        if (this.pollTimer) clearInterval(this.pollTimer);
-        // Gentle 500ms check ONLY when preview nodes exist on canvas
-        this.pollTimer = setInterval(() => {
-            if (this.listeners.size > 0) {
-                this.checkDomPreviewImages();
-            }
-        }, 500);
-    }
-
     processBlob(blob, samplerId) {
+        const seq = ++this._frameSeq;
         const url = URL.createObjectURL(blob);
         const img = new Image();
+        const cleanupUrl = () => {
+            try { URL.revokeObjectURL(url); } catch (_) {}
+        };
         img.onload = () => {
-            if (previousUrl) {
-                URL.revokeObjectURL(previousUrl);
+            if (seq < this._latestAppliedSeq) {
+                cleanupUrl();
+                return;
             }
-            previousUrl = url;
+            this._latestAppliedSeq = seq;
+            if (this.previousUrl) {
+                try { URL.revokeObjectURL(this.previousUrl); } catch (_) {}
+            }
+            this.previousUrl = url;
 
-            const id = samplerId !== null ? String(samplerId) : null;
+            const id = samplerId !== null && samplerId !== undefined ? String(samplerId) : null;
             this.updatePreview(img, id);
         };
+        img.onerror = cleanupUrl;
+        img.onabort = cleanupUrl;
         img.src = url;
     }
 
@@ -149,7 +231,11 @@ class PreviewManagerClass {
         this.latestSamplerId = samplerId;
 
         for (const node of this.listeners) {
-            node.onNewPreview(img, samplerId);
+            try {
+                node.onNewPreview(img, samplerId);
+            } catch (e) {
+                console.error("[SaturnNodes PreviewManager] Listener error:", e);
+            }
         }
     }
 }
