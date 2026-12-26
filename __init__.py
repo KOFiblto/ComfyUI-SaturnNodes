@@ -344,6 +344,8 @@ _BOOL_SETTING_DEFAULTS = {
     "persist_pause_state": False,
     "restore_assets_recursive": True,
     "show_restored_generation_time": True,
+    "copy_prompt_check_parameters": True,
+    "copy_prompt_check_graph": True,
 }
 
 _INT_SETTING_BOUNDS = {
@@ -384,6 +386,8 @@ _SETTINGS_SCHEMA = {
     "show_restored_generation_time": "SHOW_RESTORED_GENERATION_TIME",
     "pause_button_unpaused_color": "PAUSE_BUTTON_UNPAUSED_COLOR",
     "pause_button_paused_color": "PAUSE_BUTTON_PAUSED_COLOR",
+    "copy_prompt_check_parameters": "COPY_PROMPT_CHECK_PARAMETERS",
+    "copy_prompt_check_graph": "COPY_PROMPT_CHECK_GRAPH",
 }
 
 def _clean_env_val(v):
@@ -532,6 +536,8 @@ async def get_settings(request):
         "enable_remote_access_monitor": _env_bool("ENABLE_REMOTE_ACCESS_MONITOR", True),
         "notify_remote_connections": _env_bool("NOTIFY_REMOTE_CONNECTIONS", True),
         "clear_prompt_iterator_on_launch": _env_bool("CLEAR_PROMPT_ITERATOR_ON_LAUNCH", False),
+        "copy_prompt_check_parameters": _env_bool("COPY_PROMPT_CHECK_PARAMETERS", True),
+        "copy_prompt_check_graph": _env_bool("COPY_PROMPT_CHECK_GRAPH", True),
     })
 
 @routes.post("/saturnnodes/settings/reveal_key")
@@ -796,6 +802,8 @@ async def export_debug_profile(request):
                 "restore_assets_recursive": get_env_setting("RESTORE_ASSETS_RECURSIVE", "true"),
                 "show_restored_generation_time": get_env_setting("SHOW_RESTORED_GENERATION_TIME", "true"),
                 "clear_prompt_iterator_on_launch": get_env_setting("CLEAR_PROMPT_ITERATOR_ON_LAUNCH", "false"),
+                "copy_prompt_check_parameters": get_env_setting("COPY_PROMPT_CHECK_PARAMETERS", "true"),
+                "copy_prompt_check_graph": get_env_setting("COPY_PROMPT_CHECK_GRAPH", "true"),
                 "persistent_queue_restored_state": _env_enum(
                     "PERSISTENT_QUEUE_RESTORED_STATE",
                     _PERSISTENT_QUEUE_RESTORED_STATES,

@@ -478,6 +478,8 @@ Configure options directly under ComfyUI Settings (⚙ gear icon):
 
 - **`Show "Copy Prompt" Button on Images`** (`boolean`, *Default: true*): Shows the 📋 "Copy Prompt" overlay action button when hovering over generated images in the Assets / History pane and preview nodes.
 - **`Show Right-Click "Copy Prompt" Menu Action`** (`boolean`, *Default: true*): Adds "📋 Copy Prompt" to node right-click context menus.
+- **`Read Image Parameters Metadata`** (`boolean`, *Default: true*, `.env: COPY_PROMPT_CHECK_PARAMETERS`): Reads runtime A1111 / Image Saver `parameters` (and EXIF `UserComment`) metadata first — ideal for batch/iterator workflows where `Image Saver` records the exact single prompt generated.
+- **`Read Workflow Prompt Graph`** (`boolean`, *Default: true*, `.env: COPY_PROMPT_CHECK_GRAPH`): Falls back to tracing the embedded ComfyUI API `prompt` graph when no parameters metadata is present (or when reading parameters is disabled).
 </details>
 
 <details>

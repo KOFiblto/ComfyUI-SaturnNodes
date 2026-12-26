@@ -114,8 +114,11 @@ async function extractPromptFromImageUrl(imgSrc) {
             offset += 12 + length;
         }
 
+        const checkParameters = isCopyEnabled("SaturnNodes.📋 Prompt Actions.03_CheckParametersMetadata", true);
+        const checkGraph = isCopyEnabled("SaturnNodes.📋 Prompt Actions.04_CheckWorkflowPromptGraph", true);
+
         // 1. Check A1111 / WebUI / Forge / Civitai parameters
-        if (metadata["parameters"]) {
+        if (checkParameters && metadata["parameters"]) {
             const lines = metadata["parameters"].split("\n");
             const pos = [];
             for (const line of lines) {
@@ -127,7 +130,7 @@ async function extractPromptFromImageUrl(imgSrc) {
         }
 
         // 2. Check native ComfyUI prompt graph JSON
-        if (metadata["prompt"]) {
+        if (checkGraph && metadata["prompt"]) {
             try {
                 const promptData = JSON.parse(metadata["prompt"]);
                 if (typeof promptData === "object" && promptData !== null) {

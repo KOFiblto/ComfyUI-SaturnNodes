@@ -84,6 +84,38 @@ class TestPromptMetadata(unittest.TestCase):
         self.assertEqual(prompt, "2) Second prompt")
         self.assertEqual((w, h), (64, 64))
 
+    def test_metadata_source_flags_control_parameters_and_graph(self):
+        from unittest.mock import patch
+        graph = {
+            "1": {"class_type": "CLIPTextEncode", "inputs": {"text": "from graph"}},
+            "2": {"class_type": "KSampler", "inputs": {"positive": ["1", 0]}},
+        }
+        png_path = os.path.join(self.temp_dir, "both_sources.png")
+        meta = PngInfo()
+        meta.add_text("prompt", json.dumps(graph))
+        meta.add_text("parameters", "from parameters\nNegative prompt: \nSteps: 8")
+        Image.new("RGB", (64, 64), color=(10, 20, 30)).save(png_path, pnginfo=meta)
+
+        # Both enabled -> parameters takes priority
+        self.assertEqual(extract_metadata_from_image(png_path, check_parameters=True, check_graph=True)[0], "from parameters")
+        # Parameters disabled, graph enabled -> uses graph
+        self.assertEqual(extract_metadata_from_image(png_path, check_parameters=False, check_graph=True)[0], "from graph")
+        # Parameters enabled, graph disabled -> uses parameters
+        self.assertEqual(extract_metadata_from_image(png_path, check_parameters=True, check_graph=False)[0], "from parameters")
+        # Both disabled -> returns empty prompt
+        self.assertEqual(extract_metadata_from_image(png_path, check_parameters=False, check_graph=False)[0], "")
+
+        # Env settings honored when kwargs omitted
+        def fake_env(key, default=None):
+            if key == "COPY_PROMPT_CHECK_PARAMETERS":
+                return "false"
+            if key == "COPY_PROMPT_CHECK_GRAPH":
+                return "true"
+            return default
+
+        with patch("nodes.prompt_metadata.get_env_setting", side_effect=fake_env):
+            self.assertEqual(extract_metadata_from_image(png_path)[0], "from graph")
+
 
 if __name__ == "__main__":
     unittest.main()

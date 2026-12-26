@@ -56,7 +56,7 @@ In ComfyUI installs without the native SQLite Assets DB enabled (e.g. standard g
 
 ### Image Overlay Actions & Prompt Bookmarks
 Hovering over any image in the ComfyUI Assets / History pane or preview nodes provides quick actions directly on the card:
-- **📋 Copy Prompt**: Instantly copies the positive prompt text/graph to your clipboard (also available in right-click context menus).
+- **📋 Copy Prompt**: Instantly copies the positive prompt text/graph to your clipboard (also available in right-click context menus). Under Settings → `📋 Prompt Actions`, you can toggle **`Read Image Parameters Metadata`** (`COPY_PROMPT_CHECK_PARAMETERS`) and **`Read Workflow Prompt Graph`** (`COPY_PROMPT_CHECK_GRAPH`) independently (both on by default, with runtime `parameters` checked first).
 - **🔖 Save to Prompt Bookmarks**: One-click saves prompt text straight into your Prompt Bookmarks list with robust SVG bookmark iconography.
 
 ---

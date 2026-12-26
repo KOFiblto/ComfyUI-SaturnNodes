@@ -110,6 +110,8 @@ const BACKEND_SETTING_MAP = {
     "SaturnNodes.⏸️ Pause Controls.06b_EnableQueueCounterTray": "enable_queue_counter_tray",
     "SaturnNodes.⏸️ Pause Controls.07_AllowProcessManagement": "enable_process_management",
     "SaturnNodes.🔄 Prompt Iterator.01_ClearOnLaunch": "clear_prompt_iterator_on_launch",
+    "SaturnNodes.📋 Prompt Actions.03_CheckParametersMetadata": "copy_prompt_check_parameters",
+    "SaturnNodes.📋 Prompt Actions.04_CheckWorkflowPromptGraph": "copy_prompt_check_graph",
     "SaturnNodes.💾 Persistent Queue.01_EnablePersistentQueue": "enable_persistent_queue",
     "SaturnNodes.💾 Persistent Queue.02_RecoveryLaunchState": "persistent_queue_restored_state",
     "SaturnNodes.💾 Persistent Queue.03_MaxRestoreRetries": "persistent_queue_max_retries",
@@ -1771,6 +1773,34 @@ app.registerExtension({
             type: "boolean",
             defaultValue: true,
             tooltip: "Adds '📋 Copy Prompt' to node right-click context menus."
+        });
+
+        app.ui.settings.addSetting({
+            id: "SaturnNodes.📋 Prompt Actions.03_CheckParametersMetadata",
+            category: ["SaturnNodes", "📋 Prompt Actions", "Read Image Parameters Metadata"],
+            sortOrder: 5980,
+            name: "Read Image Parameters Metadata",
+            type: "boolean",
+            defaultValue: true,
+            tooltip: "When enabled, Copy Prompt checks runtime A1111 / Image Saver 'parameters' (and EXIF UserComment) metadata first. Recommended for batch/iterator workflows where Image Saver stores the exact prompt used.",
+            onChange(value, oldValue) {
+                if (oldValue === undefined || isHydratingBackend) return;
+                postSaturnNodesSettings({ copy_prompt_check_parameters: value ? "true" : "false" });
+            }
+        });
+
+        app.ui.settings.addSetting({
+            id: "SaturnNodes.📋 Prompt Actions.04_CheckWorkflowPromptGraph",
+            category: ["SaturnNodes", "📋 Prompt Actions", "Read Workflow Prompt Graph"],
+            sortOrder: 5970,
+            name: "Read Workflow Prompt Graph",
+            type: "boolean",
+            defaultValue: true,
+            tooltip: "When enabled, Copy Prompt falls back to tracing the embedded ComfyUI API prompt graph if no parameters metadata was found (or if reading parameters is disabled).",
+            onChange(value, oldValue) {
+                if (oldValue === undefined || isHydratingBackend) return;
+                postSaturnNodesSettings({ copy_prompt_check_graph: value ? "true" : "false" });
+            }
         });
 
         // =========================================================================

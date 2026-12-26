@@ -5,8 +5,17 @@ import os
 from PIL import Image, ImageOps
 import piexif
 import piexif.helper
+from .utils import get_env_setting, parse_env_bool
 
 MAX_EXTRACTED_PROMPT_CHARS = 16000
+
+
+def is_copy_prompt_check_parameters_enabled():
+    return parse_env_bool(get_env_setting("COPY_PROMPT_CHECK_PARAMETERS", "true"), default=True)
+
+
+def is_copy_prompt_check_graph_enabled():
+    return parse_env_bool(get_env_setting("COPY_PROMPT_CHECK_GRAPH", "true"), default=True)
 
 
 def decode_bytes_safely(raw_bytes):
@@ -127,12 +136,14 @@ def trace_positive_prompt_from_graph(prompt_data):
     return "\n".join(found_texts)[:MAX_EXTRACTED_PROMPT_CHARS] if found_texts else ""
 
 
-def extract_metadata_from_image(filepath):
+def extract_metadata_from_image(filepath, check_parameters=None, check_graph=None):
     """Returns (positive_prompt, width, height) opening the image once and honoring EXIF orientation."""
     positive_prompt = ""
     width, height = 0, 0
     if not filepath or not os.path.isfile(filepath):
         return positive_prompt, width, height
+    use_parameters = is_copy_prompt_check_parameters_enabled() if check_parameters is None else bool(check_parameters)
+    use_graph = is_copy_prompt_check_graph_enabled() if check_graph is None else bool(check_graph)
     try:
         with Image.open(filepath) as raw:
             info = raw.info or {}
@@ -149,13 +160,13 @@ def extract_metadata_from_image(filepath):
             # 1. Prefer runtime-evaluated A1111/Image Saver parameters first:
             #    they capture the exact single prompt used for this image even
             #    when the workflow uses PromptQueueIterator, wildcards, or replacers.
-            if "parameters" in info:
+            if use_parameters and "parameters" in info:
                 parameters = info.get("parameters", "")
                 if parameters:
                     positive_prompt = parse_positive_from_parameters(parameters)
 
             # 2. Check EXIF UserComment (JPEG / WebP A1111 parameters) before static graph.
-            if not positive_prompt and "exif" in info:
+            if use_parameters and not positive_prompt and "exif" in info:
                 exif_data = info.get("exif")
                 if exif_data:
                     try:
@@ -170,7 +181,7 @@ def extract_metadata_from_image(filepath):
                         pass
 
             # 3. Fall back to tracing the ComfyUI API prompt graph.
-            if not positive_prompt:
+            if use_graph and not positive_prompt:
                 prompt_str = info.get("prompt")
                 if prompt_str:
                     try:
