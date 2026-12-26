@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [2.8.0] - Unreleased
 
 ### Added
+- **Mobile Output Gallery & Queue Status PWA**: Opt-in, zero-dependency Progressive Web App (`ENABLE_MOBILE_GALLERY=false` by default) served at `/saturnnodes/mobile` with live queue/pause polling (pauses when hidden), infinite-scroll WebP thumbnail grid with generation-time badges, swipeable fullscreen lightbox with **Copy Prompt** and **Download**, iOS/Android *Add to Home Screen* manifest & icon, token pairing with `HttpOnly; SameSite=Lax` HMAC-signed cookies, strict `output/` path confinement, and a local-only pure-JS/SVG QR code pairing modal under Settings → `📱 Mobile Gallery` (with LAN exposure check and token regeneration).
 - **Stealth Queue Counter Tray Icon**: Optional second, independent OS system tray icon (`ENABLE_QUEUE_COUNTER_TRAY=false` by default) rendering only the live count of remaining tasks (`running + queued`) on a transparent background with no menu, click action, or ComfyUI-identifying tooltip.
 
 ### Fixed

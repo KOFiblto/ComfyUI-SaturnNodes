@@ -16,6 +16,7 @@ DOM_TESTS = [
     "test_batch_queue_restore_dom.mjs",
     "test_persistent_queue_claim_dom.mjs",
     "test_character_presets_dom.mjs",
+    "test_mobile_gallery_qr_dom.mjs",
 ]
 
 

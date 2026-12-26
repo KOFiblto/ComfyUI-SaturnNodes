@@ -34,6 +34,13 @@ Instead, please report security vulnerabilities directly to the maintainer via G
   - Workflows loaded from the internet or images dropped onto the canvas cannot execute local scripts without explicit manual authorization.
   - Execution requires an interactive user action on the canvas node via `[⚡ Authorize Run]`, which registers single-use authorization exclusively in server RAM with a 5-minute TTL.
 - **Filesystem Path Confinement**: Image loading, prompt metadata extraction, and thumbnail file streaming endpoints are strictly confined to standard ComfyUI `input`, `output`, `temp`, `models/loras`, and SaturnNodes user directories with path canonicalization and directory traversal guards.
+- **Mobile Output Gallery Pairing & Session Auth**:
+  - Disabled by default (`ENABLE_MOBILE_GALLERY=false`); all `/saturnnodes/mobile*` endpoints return `403 Forbidden` when disabled (except local CSRF-authenticated `/saturnnodes/mobile/pairing_info` reporting `enabled: false`).
+  - Uses a persistent 32-char random pairing token and separate 256-bit HMAC signing secret stored atomically in `ComfyUI/user/default/SaturnNodes/mobile_gallery_token.json`.
+  - Token verification uses `hmac.compare_digest`; successful pairing issues a signed `HttpOnly; SameSite=Lax` cookie (`saturn_mobile_session`, 30-day TTL) and immediately `302`-redirects to strip `?token=` from the URL bar.
+  - Thumbnail, image, and prompt endpoints strictly confine relative paths inside ComfyUI's `output/` directory via `is_safe_path` and `os.path.realpath`.
+  - Regenerating the token via `POST /saturnnodes/mobile/regenerate_token` (local + CSRF required) rotates both token and signing secret, immediately disconnecting all previously paired devices.
+  - QR code rendering is 100% local (pure JS/SVG) with zero external CDN or API calls.
 - **Opt-In Network Requests**: External metadata and preview scraping (Civitai / TMDB) are completely opt-in and disabled by default.
 - **No Dynamic Package Installation**: Runtime `pip` execution (`install.py` / `subprocess`) is eliminated; all dependencies are transparently listed in `requirements.txt`.
 - **Local Environment**: All API keys (Civitai / TMDB) are stored locally in `.env` and are strictly excluded from git tracking via `.gitignore`. Sensitive keys are masked in server log outputs.

@@ -117,6 +117,7 @@ const BACKEND_SETTING_MAP = {
     "SaturnNodes.🖼️ Assets Restore.02_RestoredAssetsCount": "restore_assets_count",
     "SaturnNodes.🖼️ Assets Restore.03_RestoreAssetsRecursive": "restore_assets_recursive",
     "SaturnNodes.🖼️ Assets Restore.04_ShowRestoredGenerationTime": "show_restored_generation_time",
+    "SaturnNodes.📱 Mobile Gallery.01_EnableMobileGallery": "enable_mobile_gallery",
     "SaturnNodes.🛡️ Security.01_AllowLocalFileExecution": "enable_local_file_execution",
     "SaturnNodes.🛡️ Security.02_MonitorRemoteConnections": "enable_remote_access_monitor",
     "SaturnNodes.🛡️ Security.03_NotifyRemoteConnections": "notify_remote_connections"
@@ -1915,7 +1916,40 @@ app.registerExtension({
         });
 
         // =========================================================================
-        // 10. GROUP: 🛡️ Security (sortOrder 3000..2900)
+        // 10. GROUP: 📱 Mobile Gallery (sortOrder 3500..3400)
+        // =========================================================================
+
+        app.ui.settings.addSetting({
+            id: "SaturnNodes.📱 Mobile Gallery.01_EnableMobileGallery",
+            category: ["SaturnNodes", "📱 Mobile Gallery", "Enable Mobile Gallery"],
+            sortOrder: 3500,
+            name: "Enable Mobile Gallery",
+            type: "boolean",
+            defaultValue: false,
+            tooltip: "Enables the self-contained Mobile Output Gallery & Queue Status PWA at /saturnnodes/mobile (disabled by default for security). Requires pairing via QR code or token link on non-localhost devices.",
+            onChange(value, oldValue) {
+                if (oldValue === undefined || isHydratingBackend) return;
+                postSaturnNodesSettings({ enable_mobile_gallery: value ? "true" : "false" });
+            }
+        });
+
+        const renderMobilePairingBtn = renderSettingButton("📱 Pair Phone (QR / Link)", "Opening...", null, () => {
+            window.dispatchEvent(new CustomEvent("saturnnodes:open-mobile-pairing"));
+            return false;
+        });
+
+        app.ui.settings.addSetting({
+            id: "SaturnNodes.📱 Mobile Gallery.02_MobilePairingModal",
+            category: ["SaturnNodes", "📱 Mobile Gallery", "Pair Phone (QR / Link)"],
+            sortOrder: 3490,
+            name: "Pair Phone (QR / Link)",
+            type: renderMobilePairingBtn,
+            defaultValue: "",
+            tooltip: "Opens the local-only QR code pairing modal with LAN exposure status, copyable pairing link, local preview, and token regeneration."
+        });
+
+        // =========================================================================
+        // 11. GROUP: 🛡️ Security (sortOrder 3000..2900)
         // =========================================================================
 
         app.ui.settings.addSetting({

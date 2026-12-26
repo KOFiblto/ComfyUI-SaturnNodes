@@ -38,6 +38,7 @@ from .nodes.prompt_counter import PromptCounter
 from .nodes.text_replacer import MultiTextReplacer
 from .nodes.text_split import SaturnTextSplit
 from .nodes.local_runner import RunLocalFileNode, setup_local_runner_routes
+from .nodes.mobile_gallery import setup_mobile_gallery_routes
 from .nodes.stereogram import SaturnStereo3D
 from .nodes.character_presets import CharacterPresetPicker, ApplyCharacterLoRAs
 from .nodes.network_monitor import install_network_monitor
@@ -172,6 +173,7 @@ server = getattr(PromptServer, "instance", None)
 if server is not None and hasattr(server, "routes"):
     setup_queue_control_routes(server)
     setup_local_runner_routes(server)
+    setup_mobile_gallery_routes(server)
     routes = server.routes
 else:
     routes = web.RouteTableDef()
@@ -335,6 +337,7 @@ _BOOL_SETTING_DEFAULTS = {
     "clear_prompt_iterator_on_launch": False,
     "enable_process_management": False,
     "enable_local_file_execution": False,
+    "enable_mobile_gallery": False,
     "enable_remote_access_monitor": True,
     "notify_remote_connections": True,
     "persist_pause_state": False,
@@ -371,6 +374,7 @@ _SETTINGS_SCHEMA = {
     "persistent_queue_restored_state": "PERSISTENT_QUEUE_RESTORED_STATE",
     "enable_process_management": "ALLOW_PROCESS_MANAGEMENT",
     "enable_local_file_execution": "ENABLE_LOCAL_FILE_EXECUTION",
+    "enable_mobile_gallery": "ENABLE_MOBILE_GALLERY",
     "enable_remote_access_monitor": "ENABLE_REMOTE_ACCESS_MONITOR",
     "notify_remote_connections": "NOTIFY_REMOTE_CONNECTIONS",
     "persistent_queue_max_retries": "PERSISTENT_QUEUE_MAX_RETRIES",
@@ -523,6 +527,7 @@ async def get_settings(request):
         "show_restored_generation_time": _env_bool("SHOW_RESTORED_GENERATION_TIME", True),
         "enable_process_management": _env_bool("ALLOW_PROCESS_MANAGEMENT", False),
         "enable_local_file_execution": _env_bool("ENABLE_LOCAL_FILE_EXECUTION", False),
+        "enable_mobile_gallery": _env_bool("ENABLE_MOBILE_GALLERY", False),
         "enable_remote_access_monitor": _env_bool("ENABLE_REMOTE_ACCESS_MONITOR", True),
         "notify_remote_connections": _env_bool("NOTIFY_REMOTE_CONNECTIONS", True),
         "clear_prompt_iterator_on_launch": _env_bool("CLEAR_PROMPT_ITERATOR_ON_LAUNCH", False),
@@ -799,6 +804,7 @@ async def export_debug_profile(request):
                 "persist_pause_state": get_env_setting("PERSIST_PAUSE_STATE", "false"),
                 "allow_process_management": get_env_setting("ALLOW_PROCESS_MANAGEMENT", "false"),
                 "enable_local_file_execution": get_env_setting("ENABLE_LOCAL_FILE_EXECUTION", "false"),
+                "enable_mobile_gallery": get_env_setting("ENABLE_MOBILE_GALLERY", "false"),
                 "enable_remote_access_monitor": get_env_setting("ENABLE_REMOTE_ACCESS_MONITOR", "true"),
                 "notify_remote_connections": get_env_setting("NOTIFY_REMOTE_CONNECTIONS", "true"),
                 "civitai_api_key_configured": bool(civitai_key),

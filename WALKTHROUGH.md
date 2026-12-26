@@ -140,5 +140,6 @@ Click the standard ComfyUI Settings gear ⚙️ and search for `SaturnNodes` to 
 - Adjust the default boot behavior for the Persistent Queue (e.g., forcing ComfyUI to always boot in a Paused state), retry limits for failed queue restores, and whether the last manual pause state survives a restart.
 - Restore nested output folders into legacy `PromptQueue.history` (automatically skipped when ComfyUI's native SQLite Assets DB is active), show recorded generation times on restored assets, and trigger **Restore Now** without restarting.
 - Enable the floating Live Latent dock, drag-resize the queue overlay, and disable/unregister individual SaturnNodes on next restart under **Node Management**.
+- Pair a phone to the opt-in **Mobile Gallery** PWA (Settings → `📱 Mobile Gallery`): enable the toggle, launch ComfyUI with `--listen 0.0.0.0` if accessing over LAN, scan the locally generated QR code, and tap *Add to Home Screen* on iOS Safari or Android Chrome for fullscreen live queue status, infinite-scroll output browsing, swipeable lightbox, prompt copying, and downloads.
 
 > **Cross-Platform Note**: All of the visual nodes, pause features, and OS notifications are fully compatible with Windows, macOS, and Linux, and seamlessly adapt to both the modern ComfyUI V2 interface and the classic LiteGraph UI!

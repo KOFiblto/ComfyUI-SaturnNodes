@@ -530,6 +530,16 @@ Configure options directly under ComfyUI Settings (⚙ gear icon):
 </details>
 
 <details>
+<summary><b>📱 Mobile Gallery</b></summary>
+
+- **`Enable Mobile Gallery`** (`boolean`, *Default: false*): Opt-in toggle for the self-contained Mobile Output Gallery & Queue Status PWA served at `/saturnnodes/mobile`. Disabled by default for security.
+- **`Pair Phone (QR / Link)`** (*Button: `📱 Pair Phone (QR / Link)`*): Opens a local-only pairing modal displaying:
+  - LAN exposure status (warns if ComfyUI is bound to `127.0.0.1` instead of `--listen 0.0.0.0`).
+  - A 100% locally generated SVG QR code (zero external CDNs or APIs) plus IP selector if multiple LAN IPv4 addresses exist.
+  - Copyable pairing URL, **Open Local Preview** button, and **Regenerate Token (Disconnect All Phones)** button (immediately revoking all previously paired devices).
+</details>
+
+<details>
 <summary><b>🛡️ Security</b></summary>
 
 - **`Allow Local File Execution`** (`boolean`, *Default: false*): Master toggle controlling whether the *Run Local File* node is permitted to execute local scripts or executables. Disabled by default for operator safety.
@@ -553,7 +563,8 @@ Configure options directly under ComfyUI Settings (⚙ gear icon):
 For the comprehensive engineering standard, threat model, and review precedents enforced by the ComfyUI-Manager maintainers, see the full **[ComfyUI Custom Node Security & Compliance Rulebook](SECURITY_AUDIT_PLAYBOOK.md)**.
 
 - **Local Runner Sandbox & Operator Authorization Gate:** The `Run Local File` node enforces single-use interactive operator authorization (`⚡ Authorize Run (5 min)`), strictly confines execution to `ComfyUI/scripts/`, never uses `shell=True`, terminates whole process trees on timeout or cancellation, and **never persists authorization inside workflow JSON or image metadata**.
-- **CSRF Defense & Fetch Metadata Validation:** All administrative endpoints (`/saturnnodes/settings`, `/saturnnodes/power/*`, `/saturnnodes/local_runner/*`, `/saturnnodes/scrapes/clear`, `/saturnnodes/pause_queue/*`, `/saturnnodes/persistent_queue/*`, `/saturnnodes/character_presets/*`, `/saturnnodes/folder_lora_loader/*`, `/saturnnodes/network/*`, `/saturnnodes/disabled_nodes`, `/saturnnodes/batch_queue/*`, `/saturnnodes/assets/*`, `/saturnnodes/prompt_iterator/*`, `/saturnnodes/auth/token`, `/saturnnodes/debug/export`) enforce loopback checks, `Sec-Fetch-Site` header checks (blocking cross-site requests from visited web pages), and cryptographic per-session `X-SaturnNodes-CSRF-Token` headers.
+- **CSRF Defense & Fetch Metadata Validation:** All administrative endpoints (`/saturnnodes/settings`, `/saturnnodes/power/*`, `/saturnnodes/local_runner/*`, `/saturnnodes/scrapes/clear`, `/saturnnodes/pause_queue/*`, `/saturnnodes/persistent_queue/*`, `/saturnnodes/character_presets/*`, `/saturnnodes/folder_lora_loader/*`, `/saturnnodes/network/*`, `/saturnnodes/mobile/pairing_info`, `/saturnnodes/mobile/regenerate_token`, `/saturnnodes/disabled_nodes`, `/saturnnodes/batch_queue/*`, `/saturnnodes/assets/*`, `/saturnnodes/prompt_iterator/*`, `/saturnnodes/auth/token`, `/saturnnodes/debug/export`) enforce loopback checks, `Sec-Fetch-Site` header checks (blocking cross-site requests from visited web pages), and cryptographic per-session `X-SaturnNodes-CSRF-Token` headers.
+- **Mobile Output Gallery Opt-In & Signed Sessions:** Disabled by default (`ENABLE_MOBILE_GALLERY=false`). Non-localhost devices must pair via a 32-char URL-safe token (`hmac.compare_digest`), which exchanges for an HMAC-SHA256 signed `HttpOnly; SameSite=Lax` cookie (`saturn_mobile_session`) and immediately redirects to strip the token from the URL bar. All thumbnail, image, and prompt routes are strictly confined to ComfyUI's `output/` directory. Rotating the token invalidates both the token and signing secret immediately.
 - **Two-Step Ephemeral Ticket Handshake for Power Actions:** Process restart and shutdown controls are disabled by default (`ALLOW_PROCESS_MANAGEMENT=false`), require CSRF authentication, and execute only after a single-use 30-second ephemeral ticket confirmation handshake.
 - **Universal Loopback Protection:** All administrative and queue endpoints strictly verify loopback origin (`127.0.0.1` / `::1`), rejecting external network requests with `403 Forbidden`.
 - **Directory Traversal Protection:** Image loading and thumbnail routes are strictly confined to ComfyUI `input`, `output`, and `temp` directories with traversal guards.
