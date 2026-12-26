@@ -1,6 +1,6 @@
 [project]
 name = "saturnnodes"
-description = "Workflow control and productivity suite for ComfyUI: mid-generation pause/continue, crash-safe persistent queue, batch queue visualizer, folder watchers, visual LoRA and image browsers, character preset cards, live latent previews, and stereogram tools."
+description = "Workflow control and productivity suite for ComfyUI: mid-generation pause/continue, crash-safe persistent queue, batch queue visualizer, folder watchers, visual LoRA browser, character preset cards, live latent previews, and stereogram tools."
 version = "2.7.0"
 readme = "README.md"
 license = { file = "LICENSE" }

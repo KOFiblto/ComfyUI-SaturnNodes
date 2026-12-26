@@ -5,7 +5,7 @@ All notable changes to `ComfyUI-SaturnNodes` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [2.7.0] - Unreleased
+## [2.7.0] - 2026-12-26
 
 ### Fixed
 - **Settings Overhaul & Boot Sync**: Eliminated the boot-time `onChange` overwrite storm (20+ concurrent POSTs, `.env` security-gate re-enabling, `pause_state.json` deletion, and `disabled_nodes.json` races) by passing static factory defaults, ignoring boot `oldValue === undefined` callbacks, hydrating backend values cleanly, and adding atomic `{node, enabled}` patching; added explicit `sortOrder` across all 12 categories and 18 Node Management items so settings no longer render upside-down in ComfyUI `1.61+`; fixed Settings Footer observer on category switch & non-English search; fixed Floating Dock per-monitor size being wiped on drag and page reload; fixed Pause button color syncing to `.env` and System Tray icon (with hex validation); fixed Cancel on `Restore Now`/`Export Debug Profile` flashing green success, removed leaky wrapper `attrs.onClick`, added confirmation before destructive `Reset Active Queues State`, and aligned `RestoredAssetsCount` (`1–1000`) and `MaxRestoreRetries` (`0–10`) bounds with server-side schema validation and `.env` key deduplication.
