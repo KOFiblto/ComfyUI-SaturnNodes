@@ -54,6 +54,7 @@ from .nodes.utils import (
     atomic_write_json,
     parse_env_bool,
     invalidate_env_settings_cache,
+    prune_state_file_on_disk,
 )
 
 NODE_CLASS_MAPPINGS = {
@@ -834,5 +835,29 @@ try:
     install_network_monitor(prompt_server=PromptServer.instance, tray_manager=tray_manager)
 except Exception as _netmon_err:
     print(f"[SaturnNodes Network] Could not initialize remote connection monitor: {_netmon_err}")
+
+
+def _run_startup_state_cleanup():
+    """Background startup sweep to prune stale/excess entries from cycle & iterator state files."""
+    try:
+        user_dir = get_saturnnodes_user_dir()
+        targets = (
+            ("character_cycle_state.json", 2),
+            ("lora_loader_state.json", 4),
+            ("prompt_iterator_state.json", 4),
+        )
+        total_removed = 0
+        for filename, indent in targets:
+            total_removed += prune_state_file_on_disk(
+                os.path.join(user_dir, filename),
+                indent=indent,
+            )
+        if total_removed > 0:
+            print(f"[SaturnNodes] Startup cleanup pruned {total_removed} stale state entries.")
+    except Exception:
+        pass
+
+
+threading.Thread(target=_run_startup_state_cleanup, daemon=True, name="saturnnodes_state_cleanup").start()
 
 

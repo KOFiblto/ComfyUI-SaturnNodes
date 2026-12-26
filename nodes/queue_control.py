@@ -31,6 +31,7 @@ PERSISTENT_FILE = os.path.join(USER_DIR, "persistent_queue.json")
 # entry shape changes and add a migration branch in
 # PersistentQueueManager._normalize_persisted_payload().
 PERSISTENT_QUEUE_SCHEMA_VERSION = 1
+PERSISTENT_QUEUE_STALE_SECONDS = 14 * 24 * 3600  # 14 days
 
 def is_persistent_queue_enabled():
     return parse_env_bool(get_env_setting("ENABLE_PERSISTENT_QUEUE", "true"), default=True)
@@ -330,15 +331,26 @@ class PersistentQueueManager:
         return entry
 
     @classmethod
-    def _normalize_items(cls, items):
-        """Repair entries and drop duplicate prompt ids, keeping the last one."""
+    def _normalize_items(cls, items, now=None):
+        """Repair entries, drop expired abandoned items (>14d), and deduplicate prompt ids."""
         normalized = {}
         changed = False
+        now_ts = float(time.time() if now is None else now)
+        cutoff = now_ts - float(PERSISTENT_QUEUE_STALE_SECONDS)
         for raw in items:
             entry = cls._normalize_entry(raw)
             if entry is None:
                 changed = True
                 continue
+            raw_ts = entry.get("persisted_at")
+            if raw_ts is not None:
+                try:
+                    ts_val = float(raw_ts)
+                    if 0.0 < ts_val < cutoff:
+                        changed = True
+                        continue
+                except (TypeError, ValueError):
+                    pass
             pid = entry["prompt_id"]
             if pid in normalized:
                 # add_item() replaces the old entry and appends the new one;
@@ -519,7 +531,8 @@ class PersistentQueueManager:
                 with self.lock:
                     entry = {
                         "prompt_id": pid_str,
-                        "item": item_list
+                        "item": item_list,
+                        "persisted_at": int(time.time()),
                     }
                     if pid_str in self.batch_meta:
                         entry["batch_info"] = self.batch_meta[pid_str]

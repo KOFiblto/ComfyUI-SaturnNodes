@@ -561,3 +561,83 @@ def format_lora_output_name(resolved_path, display_name, output_format="Parsed N
         if " - " in display_name:
             clean_name = display_name.split(" - ", 1)[1]
         return re.sub(r'\s+V\d+(\.\d+)?$', '', clean_name, flags=re.IGNORECASE).strip()
+
+
+DEFAULT_STATE_TTL_SECONDS = 30 * 24 * 3600  # 30 days
+DEFAULT_STATE_MAX_ENTRIES = 100
+
+
+def _state_entry_timestamp(entry):
+    if isinstance(entry, dict):
+        raw = entry.get("last_updated", entry.get("last_used", 0))
+        try:
+            return float(raw or 0)
+        except (TypeError, ValueError):
+            return 0.0
+    return 0.0
+
+
+def prune_timestamped_state(
+    state,
+    max_entries=DEFAULT_STATE_MAX_ENTRIES,
+    ttl_seconds=DEFAULT_STATE_TTL_SECONDS,
+    now=None,
+):
+    """Prune expired (TTL) and excess (LRU) entries from a dict state map in place.
+
+    Entries carrying a positive ``last_updated`` / ``last_used`` timestamp older
+    than ``ttl_seconds`` are evicted first. If more than ``max_entries`` remain,
+    only the ``max_entries`` most recently updated keys are retained.
+    Returns the number of removed keys.
+    """
+    if not isinstance(state, dict) or not state:
+        return 0
+    now_ts = float(time.time() if now is None else now)
+    removed = 0
+
+    if ttl_seconds is not None and ttl_seconds > 0:
+        cutoff = now_ts - float(ttl_seconds)
+        # Only expire real Unix epoch timestamps (>= 2001-09-09) so synthetic
+        # monotonic counters remain governed by the LRU cap alone.
+        expired = [k for k, v in state.items() if 1_000_000_000.0 <= _state_entry_timestamp(v) < cutoff]
+        for k in expired:
+            del state[k]
+            removed += 1
+
+    if max_entries is not None and max_entries > 0 and len(state) > max_entries:
+        keep = set(
+            sorted(state.keys(), key=lambda k: _state_entry_timestamp(state[k]), reverse=True)[:max_entries]
+        )
+        for k in [k for k in state.keys() if k not in keep]:
+            del state[k]
+            removed += 1
+
+    return removed
+
+
+def prune_state_file_on_disk(
+    path,
+    max_entries=DEFAULT_STATE_MAX_ENTRIES,
+    ttl_seconds=DEFAULT_STATE_TTL_SECONDS,
+    indent=2,
+    now=None,
+):
+    """Load a dict-shaped JSON state file, prune stale/excess keys, and rewrite only if changed."""
+    if not path or not os.path.isfile(path):
+        return 0
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        if not isinstance(data, dict):
+            return 0
+        removed = prune_timestamped_state(
+            data,
+            max_entries=max_entries,
+            ttl_seconds=ttl_seconds,
+            now=now,
+        )
+        if removed > 0:
+            atomic_write_json(path, data, indent=indent)
+        return removed
+    except Exception:
+        return 0

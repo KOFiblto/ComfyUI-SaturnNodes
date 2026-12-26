@@ -36,6 +36,7 @@ from .utils import (
     parse_env_bool,
     parse_pretty_name,
     parse_pretty_name_with_version,
+    prune_timestamped_state,
 )
 
 LORA_CATEGORY = "🪐 SaturnNodes/Loaders"
@@ -88,11 +89,8 @@ def save_lora_cycle_state(state):
     ensure_user_dir()
     with _LORA_STATE_LOCK:
         try:
-            # Global prune: keep the 100 most recently used node/selection entries.
-            if len(state) > 100:
-                keep = set(sorted(state.keys(), key=lambda k: _entry_timestamp(state[k]), reverse=True)[:100])
-                for k in [k for k in state.keys() if k not in keep]:
-                    del state[k]
+            # Evict entries untouched for >30 days and keep at most 100 newest keys.
+            prune_timestamped_state(state)
             atomic_write_json(LORA_STATE_FILE, state, indent=4)
         except Exception as e:
             print(f"[SaturnNodes] Error saving lora loader cycle state: {e}")

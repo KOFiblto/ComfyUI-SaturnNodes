@@ -17,6 +17,7 @@ from .utils import (
     get_saturnnodes_user_dir,
     is_authenticated_local_request,
     parse_env_bool,
+    prune_timestamped_state,
 )
 
 USER_DIR = get_saturnnodes_user_dir()
@@ -79,11 +80,8 @@ def save_state(state):
     ensure_user_dir()
     with _STATE_LOCK:
         try:
-            # Global prune: keep the 100 most recently touched node/text entries.
-            if len(state) > 100:
-                keep = set(sorted(state.keys(), key=lambda k: _entry_timestamp(state[k]), reverse=True)[:100])
-                for k in [k for k in state.keys() if k not in keep]:
-                    del state[k]
+            # Evict entries untouched for >30 days and keep at most 100 newest keys.
+            prune_timestamped_state(state)
             atomic_write_json(STATE_FILE, state, indent=4)
             _STATE_CACHE = copy.deepcopy(state)
             try:

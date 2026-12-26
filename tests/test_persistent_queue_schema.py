@@ -111,6 +111,23 @@ class TestPersistentQueueSchema(unittest.TestCase):
             queue_control.PERSISTENT_QUEUE_SCHEMA_VERSION,
         )
         self.assertEqual([x["prompt_id"] for x in payload["items"]], ["p4"])
+        self.assertIsInstance(payload["items"][0].get("persisted_at"), int)
+
+    def test_stale_abandoned_items_pruned_on_load(self):
+        import time
+        now = int(time.time())
+        stale_ts = now - queue_control.PERSISTENT_QUEUE_STALE_SECONDS - 3600
+        fresh_ts = now - 60
+        self.write_payload({
+            "schema_version": queue_control.PERSISTENT_QUEUE_SCHEMA_VERSION,
+            "items": [
+                {"prompt_id": "old", "item": [0, "old", {}, {}, {}], "persisted_at": stale_ts},
+                {"prompt_id": "fresh", "item": [1, "fresh", {}, {}, {}], "persisted_at": fresh_ts},
+                {"prompt_id": "legacy", "item": [2, "legacy", {}, {}, {}]},
+            ],
+        })
+        mgr = PersistentQueueManager()
+        self.assertEqual([x["prompt_id"] for x in mgr.persistent_items], ["fresh", "legacy"])
 
 
 if __name__ == "__main__":

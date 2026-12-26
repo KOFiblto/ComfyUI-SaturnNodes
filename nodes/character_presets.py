@@ -37,6 +37,7 @@ from .utils import (
     is_safe_path,
     is_same_origin_or_direct,
     parse_env_bool,
+    prune_timestamped_state,
 )
 
 try:  # Keep the applier independent if the LoRA loader module is unavailable.
@@ -1157,11 +1158,8 @@ def _load_cycle_state():
 def _save_cycle_state(state):
     try:
         os.makedirs(USER_DIR, exist_ok=True)
-        # Global LRU prune: keep the 100 most recently used entries (matching lora_loader.py).
-        if len(state) > 100:
-            keep = set(sorted(state.keys(), key=lambda k: _entry_timestamp(state[k]), reverse=True)[:100])
-            for k in [k for k in state.keys() if k not in keep]:
-                del state[k]
+        # Evict entries untouched for >30 days and keep at most 100 newest keys.
+        prune_timestamped_state(state)
         atomic_write_json(CYCLE_STATE_FILE, state, indent=2)
     except Exception as exc:
         print(f"[SaturnNodes] Error saving character cycle state: {exc}")
