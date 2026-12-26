@@ -39,6 +39,7 @@ def _load_root_module():
     server.PromptServer.instance.routes = _PassThroughRoutes()
     try:
         with patch("nodes.tray_icon.is_tray_icon_enabled", return_value=False), \
+             patch("nodes.tray_icon.is_queue_counter_tray_enabled", return_value=False), \
              patch("nodes.assets_restore.is_assets_restore_enabled", return_value=False):
             spec.loader.exec_module(module)
     finally:

@@ -77,7 +77,7 @@ async function postSaturnNodesSettings(bodyObj) {
 
 let isHydratingBackend = false;
 let _backendSettings = null;
-let _backendVersion = "2.7.0";
+let _backendVersion = "2.8.0";
 let _nativeAssetsEnabled = false;
 
 const _secretKeyState = {
@@ -107,6 +107,7 @@ const BACKEND_SETTING_MAP = {
     "SaturnNodes.⏸️ Pause Controls.04_ToolbarButtonUnpausedColor": "pause_button_unpaused_color",
     "SaturnNodes.⏸️ Pause Controls.05_ToolbarButtonPausedColor": "pause_button_paused_color",
     "SaturnNodes.⏸️ Pause Controls.06_EnableTrayIcon": "enable_tray_icon",
+    "SaturnNodes.⏸️ Pause Controls.06b_EnableQueueCounterTray": "enable_queue_counter_tray",
     "SaturnNodes.⏸️ Pause Controls.07_AllowProcessManagement": "enable_process_management",
     "SaturnNodes.🔄 Prompt Iterator.01_ClearOnLaunch": "clear_prompt_iterator_on_launch",
     "SaturnNodes.💾 Persistent Queue.01_EnablePersistentQueue": "enable_persistent_queue",
@@ -1638,15 +1639,29 @@ app.registerExtension({
 
         app.ui.settings.addSetting({
             id: "SaturnNodes.⏸️ Pause Controls.06_EnableTrayIcon",
-            category: ["SaturnNodes", "⏸️ Pause Controls", "Enable System Tray Icon"],
+            category: ["SaturnNodes", "⏸️ Pause Controls", "Enable System Tray Icon (Pause Controls)"],
             sortOrder: 8940,
-            name: "Enable System Tray Icon",
+            name: "Enable System Tray Icon (Pause Controls)",
             type: "boolean",
             defaultValue: false,
-            tooltip: "Displays an OS system tray icon with real-time queue status colors and outside-browser queue controls.",
+            tooltip: "Displays an OS system tray icon with real-time queue status colors and outside-browser Pause/Continue controls. Independent from the Stealth Queue Counter tray icon.",
             onChange(value, oldValue) {
                 if (oldValue === undefined || isHydratingBackend) return;
                 postSaturnNodesSettings({ enable_tray_icon: value ? "true" : "false" });
+            }
+        });
+
+        app.ui.settings.addSetting({
+            id: "SaturnNodes.⏸️ Pause Controls.06b_EnableQueueCounterTray",
+            category: ["SaturnNodes", "⏸️ Pause Controls", "Enable Stealth Queue Counter Tray Icon"],
+            sortOrder: 8935,
+            name: "Enable Stealth Queue Counter Tray Icon",
+            type: "boolean",
+            defaultValue: false,
+            tooltip: "Displays a separate, minimal OS system tray icon showing only the remaining task count (running + queued) on a transparent background. Clicking opens nothing and no tooltip or menu is shown. Independent from the Pause Controls tray icon.",
+            onChange(value, oldValue) {
+                if (oldValue === undefined || isHydratingBackend) return;
+                postSaturnNodesSettings({ enable_queue_counter_tray: value ? "true" : "false" });
             }
         });
 

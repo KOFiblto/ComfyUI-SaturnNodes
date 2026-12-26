@@ -489,7 +489,8 @@ Configure options directly under ComfyUI Settings (⚙ gear icon):
 - **`Enable Top Toolbar Button`** (`boolean`, *Default: true*): Toggle top action bar Pause & Continue button group ON/OFF.
 - **`Toolbar Button Unpaused Color`** (`color`, *Default: `#16a34a`*): Native color picker for the unpaused/running toolbar button and System Tray icon.
 - **`Toolbar Button Paused Color`** (`color`, *Default: `#ea580c`*): Native color picker for the paused toolbar button and System Tray icon.
-- **`Enable System Tray Icon`** (`boolean`, *Default: false*): Displays an OS system tray icon with real-time queue status colors and outside-browser controls.
+- **`Enable System Tray Icon (Pause Controls)`** (`boolean`, *Default: false*): Displays an OS system tray icon with real-time queue status colors and outside-browser Pause/Continue controls. On Windows 11, uses a fixed Win32 GUID so pinned taskbar placement persists across restarts. Independent from the Stealth Queue Counter tray icon.
+- **`Enable Stealth Queue Counter Tray Icon`** (`boolean`, *Default: false*): Displays a separate, minimal OS system tray icon showing only the live remaining task count (`running + queued`) on a transparent background with no menu, no click action, and no ComfyUI tooltip. Uses its own fixed Win32 GUID so it stays pinned independently on the Windows 11 taskbar.
 </details>
 
 <details>

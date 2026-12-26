@@ -18,9 +18,10 @@ jobs:
       id: ver
       run: |
         python - <<'PY'
-        import os, tomllib
-        with open("pyproject.toml", "rb") as handle:
-            version = tomllib.load(handle)["project"]["version"]
+        import os, re
+        with open("pyproject.toml", "r", encoding="utf-8") as handle:
+            match = re.search(r'^\s*version\s*=\s*"([^"]+)"', handle.read(), re.MULTILINE)
+        version = match.group(1) if match else ""
         is_pre = "true" if "-" in version else "false"
         print(f"Version: {version} (is_prerelease={is_pre})")
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
@@ -50,7 +51,6 @@ jobs:
         import os
         import re
         import sys
-        import tomllib
         import urllib.error
         import urllib.request
 
@@ -59,8 +59,9 @@ jobs:
         NODE = "saturnnodes"
         TOKEN = os.environ["REGISTRY_ACCESS_TOKEN"]
 
-        with open("pyproject.toml", "rb") as handle:
-            version = tomllib.load(handle)["project"]["version"]
+        with open("pyproject.toml", "r", encoding="utf-8") as handle:
+            ver_match = re.search(r'^\s*version\s*=\s*"([^"]+)"', handle.read(), re.MULTILINE)
+        version = ver_match.group(1) if ver_match else ""
 
         with open("CHANGELOG.md", encoding="utf-8") as handle:
             changelog = handle.read()

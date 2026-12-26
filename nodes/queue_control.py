@@ -7,7 +7,12 @@ import asyncio
 import atexit
 from aiohttp import web
 from server import PromptServer
-from .tray_icon import TrayIconManager, is_tray_icon_enabled
+from .tray_icon import (
+    TrayIconManager,
+    QueueCounterTrayManager,
+    is_tray_icon_enabled,
+    is_queue_counter_tray_enabled,
+)
 from .assets_restore import assets_restore_manager, is_assets_restore_enabled, is_restored_generation_time_enabled
 from .generation_times import patch_prompt_queue as patch_generation_times
 from .utils import (
@@ -123,6 +128,11 @@ class PauseQueueManager:
 
                 item = original_get(*args, **kwargs_copy)
                 if item is not None:
+                    try:
+                        if 'queue_counter_tray_manager' in globals() and queue_counter_tray_manager:
+                            queue_counter_tray_manager.notify_queue_changed()
+                    except Exception:
+                        pass
                     return item
 
                 # Honor a finite caller timeout. Returning None lets ComfyUI's main
@@ -573,6 +583,10 @@ class PersistentQueueManager:
         def patched_put(item, *args, **kwargs):
             res = original_put(item, *args, **kwargs)
             self.add_item(item)
+            try:
+                queue_counter_tray_manager.notify_queue_changed()
+            except Exception:
+                pass
             return res
         queue.put = patched_put
 
@@ -594,6 +608,10 @@ class PersistentQueueManager:
 
                 if prompt_id:
                     self.remove_item(prompt_id)
+                try:
+                    queue_counter_tray_manager.notify_queue_changed()
+                except Exception:
+                    pass
                 return res
             queue.task_done = patched_task_done
 
@@ -612,6 +630,10 @@ class PersistentQueueManager:
                 res = original_delete(_capturing_fn, *args, **kwargs)
                 if res and matched_pid:
                     self.remove_item(matched_pid[0])
+                try:
+                    queue_counter_tray_manager.notify_queue_changed()
+                except Exception:
+                    pass
                 return res
             queue.delete_queue_item = patched_delete
 
@@ -622,6 +644,10 @@ class PersistentQueueManager:
                 res = original_wipe(*args, **kwargs)
                 # Clear persistence only after ComfyUI accepted the wipe.
                 self.wipe_all()
+                try:
+                    queue_counter_tray_manager.notify_queue_changed()
+                except Exception:
+                    pass
                 return res
             queue.wipe_queue = patched_wipe
 
@@ -981,6 +1007,7 @@ persistent_manager = PersistentQueueManager()
 persistent_queue_manager = persistent_manager
 atexit.register(persistent_manager.flush)
 tray_manager = TrayIconManager(pause_manager)
+queue_counter_tray_manager = QueueCounterTrayManager()
 power_manager = PowerControlManager(pause_manager)
 
 def setup_queue_control_routes(server):
@@ -992,6 +1019,9 @@ def setup_queue_control_routes(server):
 
     if is_tray_icon_enabled():
         tray_manager.start()
+
+    if is_queue_counter_tray_enabled():
+        queue_counter_tray_manager.start()
 
     if is_assets_restore_enabled():
         threading.Thread(

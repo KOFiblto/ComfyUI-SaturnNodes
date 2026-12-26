@@ -17,15 +17,14 @@ You have two pause modes, accessible by clicking the small dropdown arrow next t
 1. **Pause (Finish)**: This will let your currently generating workflow finish completely, but it will intercept and hold any subsequent workflows in the queue until you click Continue.
 2. **Pause (Instant)**: This tells ComfyUI to freeze *immediately* before executing the next node in your active workflow. You can resume precisely from where you left off later without losing progress!
 
-### The System Tray Icon (Outside-Browser Queue Control)
-Want to check your queue status or pause/resume generations while working in other apps (Photoshop, Blender, games) without opening ComfyUI in your browser?
-1. Open ComfyUI Settings (⚙️ gear icon) and enable **`Enable System Tray Icon`** (search for `SaturnNodes` in the settings search box, or set `ENABLE_TRAY_ICON=true` in `ComfyUI/user/default/SaturnNodes/.env`).
-2. SaturnNodes will spawn an OS system tray icon in your Windows/macOS/Linux taskbar notification area:
+### The System Tray Icons (Outside-Browser Queue Control & Stealth Counter)
+Want to check your queue status or pause/resume generations while working in other apps (Photoshop, Blender, games) without opening ComfyUI in your browser? SaturnNodes provides two completely independent OS system tray icons (both off by default, and both pinned cleanly across Windows 11 restarts via fixed Win32 GUIDs):
+1. **Pause Controls Tray Icon**: Open ComfyUI Settings (⚙️ gear icon) and enable **`Enable System Tray Icon (Pause Controls)`** (or set `ENABLE_TRAY_ICON=true` in `ComfyUI/user/default/SaturnNodes/.env`):
    - **Green Icon (❚❚)**: Indicates ComfyUI queue is actively running.
    - **Orange Icon (▶)**: Indicates ComfyUI queue is paused and waiting for you to continue.
    - **Orange Icon (❚❚)**: Indicates ComfyUI is in the middle of a generation and will pause as soon as the active workflow/node finishes.
-3. Left-click the tray icon to quickly toggle between **Pause** and **Continue**.
-4. Right-click the tray icon to choose explicit actions: **Pause (Finish)**, **Pause (Instant)**, **Continue / Resume**, switch default pause modes, or quickly **Open ComfyUI in Browser**.
+   - Left-click to quickly toggle between **Pause** and **Continue**, or right-click for explicit actions (**Pause (Finish)**, **Pause (Instant)**, **Resume Queue**).
+2. **Stealth Queue Counter Tray Icon**: Enable **`Enable Stealth Queue Counter Tray Icon`** (or set `ENABLE_QUEUE_COUNTER_TRAY=true` in `.env`) to display only the remaining task count (`running + queued`, e.g. `4`) over a transparent background. Clicking or hovering opens nothing and reveals nothing about ComfyUI, and it can be enabled with or without the Pause Controls tray icon.
 
 ### The 1D Git-Graph Batch Queue Visualizer
 SaturnNodes automatically tracks which workflows are submitted together as a batch (whether through "Batch count" or sequential submission) and renders a clean, purely graphical 1D git-graph line directly to the left of your queued items in the queue list:

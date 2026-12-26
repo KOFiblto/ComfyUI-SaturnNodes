@@ -5,6 +5,14 @@ All notable changes to `ComfyUI-SaturnNodes` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.8.0] - Unreleased
+
+### Added
+- **Stealth Queue Counter Tray Icon**: Optional second, independent OS system tray icon (`ENABLE_QUEUE_COUNTER_TRAY=false` by default) rendering only the live count of remaining tasks (`running + queued`) on a transparent background with no menu, click action, or ComfyUI-identifying tooltip.
+
+### Fixed
+- **Windows 11 Tray Icon Taskbar Pinning**: Added deterministic Win32 `NIF_GUID` (`guidItem`) and fixed `uID` identifiers to `pystray` tray icons on Windows so Windows 11 remembers pinned taskbar positions permanently across ComfyUI restarts instead of resetting icons into the hidden overflow menu.
+
 ## [2.7.0] - 2026-12-26
 
 ### Fixed

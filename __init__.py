@@ -6,16 +6,17 @@ import threading
 from aiohttp import web
 from server import PromptServer
 
-__version__ = "2.7.0"
+__version__ = "2.8.0"
 
 from .nodes.queue_control import (
     setup_queue_control_routes,
     pause_manager,
     tray_manager,
+    queue_counter_tray_manager,
     persistent_queue_manager,
     is_persistent_queue_enabled
 )
-from .nodes.tray_icon import is_tray_icon_enabled
+from .nodes.tray_icon import is_tray_icon_enabled, is_queue_counter_tray_enabled
 from .nodes.assets_restore import (
     assets_restore_manager,
     is_assets_restore_enabled,
@@ -213,14 +214,19 @@ def print_startup_banner():
 
     # System status lines
     try:
+        tray_parts = []
         if is_tray_icon_enabled() and getattr(tray_manager, "_is_running", False):
-            tray_str = "System tray icon started."
-        elif not is_tray_icon_enabled():
-            tray_str = "System tray icon disabled in settings."
+            tray_parts.append("Pause tray started")
+        if is_queue_counter_tray_enabled() and getattr(queue_counter_tray_manager, "_is_running", False):
+            tray_parts.append("Stealth queue counter tray started")
+        if tray_parts:
+            tray_str = "System tray: " + ", ".join(tray_parts) + "."
+        elif not is_tray_icon_enabled() and not is_queue_counter_tray_enabled():
+            tray_str = "System tray icons disabled in settings."
         else:
             tray_str = "System tray icon not started."
     except Exception:
-        tray_str = "System tray icon disabled in settings."
+        tray_str = "System tray icons disabled in settings."
 
     try:
         if is_native_assets_db_enabled():
@@ -324,6 +330,7 @@ _BOOL_SETTING_DEFAULTS = {
     "enable_lora_usage": True,
     "enable_character_usage": True,
     "enable_tray_icon": False,
+    "enable_queue_counter_tray": False,
     "enable_assets_restore": True,
     "clear_prompt_iterator_on_launch": False,
     "enable_process_management": False,
@@ -357,6 +364,7 @@ _SETTINGS_SCHEMA = {
     "enable_lora_usage": "ENABLE_LORA_USAGE",
     "enable_character_usage": "ENABLE_CHARACTER_USAGE",
     "enable_tray_icon": "ENABLE_TRAY_ICON",
+    "enable_queue_counter_tray": "ENABLE_QUEUE_COUNTER_TRAY",
     "enable_assets_restore": "ENABLE_ASSETS_RESTORE",
     "restore_assets_count": "RESTORE_ASSETS_COUNT",
     "clear_prompt_iterator_on_launch": "CLEAR_PROMPT_ITERATOR_ON_LAUNCH",
@@ -508,6 +516,7 @@ async def get_settings(request):
         "pause_button_unpaused_color": _env_hex_color("PAUSE_BUTTON_UNPAUSED_COLOR", _DEFAULT_PAUSE_UNPAUSED_COLOR),
         "pause_button_paused_color": _env_hex_color("PAUSE_BUTTON_PAUSED_COLOR", _DEFAULT_PAUSE_PAUSED_COLOR),
         "enable_tray_icon": _env_bool("ENABLE_TRAY_ICON", False),
+        "enable_queue_counter_tray": _env_bool("ENABLE_QUEUE_COUNTER_TRAY", False),
         "enable_assets_restore": _env_bool("ENABLE_ASSETS_RESTORE", True),
         "restore_assets_count": _env_int("RESTORE_ASSETS_COUNT", 64, 1, 1000),
         "restore_assets_recursive": _env_bool("RESTORE_ASSETS_RECURSIVE", True),
@@ -609,6 +618,11 @@ async def save_settings(request):
 
         if "ENABLE_TRAY_ICON" in updates:
             tray_manager.set_enabled(parse_env_bool(updates["ENABLE_TRAY_ICON"], default=False))
+
+        if "ENABLE_QUEUE_COUNTER_TRAY" in updates:
+            queue_counter_tray_manager.set_enabled(
+                parse_env_bool(updates["ENABLE_QUEUE_COUNTER_TRAY"], default=False)
+            )
 
         if "PAUSE_BUTTON_UNPAUSED_COLOR" in updates or "PAUSE_BUTTON_PAUSED_COLOR" in updates:
             tray_manager.update_status()
@@ -769,6 +783,7 @@ async def export_debug_profile(request):
                 "enable_lora_usage": get_env_setting("ENABLE_LORA_USAGE", "true"),
                 "enable_character_usage": get_env_setting("ENABLE_CHARACTER_USAGE", "true"),
                 "enable_tray_icon": get_env_setting("ENABLE_TRAY_ICON", "false"),
+                "enable_queue_counter_tray": get_env_setting("ENABLE_QUEUE_COUNTER_TRAY", "false"),
                 "enable_assets_restore": get_env_setting("ENABLE_ASSETS_RESTORE", "true"),
                 "native_assets_enabled": is_native_assets_db_enabled(),
                 "restore_assets_count": str(_env_int("RESTORE_ASSETS_COUNT", 64, 1, 1000)),

@@ -1712,10 +1712,17 @@ def _save_card_with_rename(card_id, original_id, card, thumbnail=None, remove_th
     is_case_only_rename = bool(
         is_rename
         and orig_path
-        and os.path.normcase(orig_path) == os.path.normcase(target_path)
+        and orig_path.lower() == target_path.lower()
     )
 
-    if is_rename and not is_case_only_rename and os.path.exists(target_path):
+    same_physical_file = False
+    if is_rename and orig_path and os.path.exists(orig_path) and os.path.exists(target_path):
+        try:
+            same_physical_file = os.path.samefile(orig_path, target_path)
+        except OSError:
+            same_physical_file = os.path.normcase(orig_path) == os.path.normcase(target_path)
+
+    if is_rename and os.path.exists(target_path) and not same_physical_file:
         return 409, {"error": "A card with that name already exists"}
 
     if is_case_only_rename and orig_path and os.path.exists(orig_path):
