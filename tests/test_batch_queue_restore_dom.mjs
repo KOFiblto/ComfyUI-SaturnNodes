@@ -343,9 +343,18 @@ assert.match(
 // ---------------------------------------------------------------------------
 // Option 3J inline batch counter next to timestamp on multi-item batches.
 // ---------------------------------------------------------------------------
-function makeV2JobCard(promptId, { running = false, timestamp = "19:29:46" } = {}) {
+function makeV2JobCard(promptId, { running = false, queuedSpinner = false, timestamp = "19:29:46" } = {}) {
     const card = document.createElement("div");
     card.setAttribute("data-job-id", promptId);
+    if (queuedSpinner) {
+        // Real ComfyUI queued card has a spinner icon with text-muted-foreground BEFORE the text column!
+        const iconWrap = document.createElement("div");
+        iconWrap.className = "relative z-1 flex size-8 shrink-0 items-center justify-center overflow-hidden rounded-sm bg-secondary";
+        const spinner = document.createElement("i");
+        spinner.className = "icon-[lucide--loader-circle] animate-spin text-muted-foreground";
+        iconWrap.appendChild(spinner);
+        card.appendChild(iconWrap);
+    }
     const col = document.createElement("div");
     col.className = "flex min-w-0 flex-1 flex-col gap-1 text-xs leading-none";
     const titleRow = document.createElement("div");
@@ -369,7 +378,7 @@ registry.set("v2-multi-1", info("v2-multi-1", "batch-v2", "#3b82f6", 0, 18, 1000
 registry.set("v2-multi-2", info("v2-multi-2", "batch-v2", "#3b82f6", 1, 18, 10001));
 registry.set("v2-single", info("v2-single", "batch-v2-single", "#10b981", 0, 1, 10002));
 
-const multiPending = makeV2JobCard("v2-multi-2", { running: false, timestamp: "19:29:46" });
+const multiPending = makeV2JobCard("v2-multi-2", { running: false, queuedSpinner: true, timestamp: "19:29:46" });
 const multiRunning = makeV2JobCard("v2-multi-1", { running: true, timestamp: "19:29:46" });
 const singleCard = makeV2JobCard("v2-single", { running: false, timestamp: "19:29:47" });
 

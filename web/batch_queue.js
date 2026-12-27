@@ -348,21 +348,17 @@ function removeBatchLineFromElement(element) {
 function findBatchCounterHost(element) {
     if (!element || typeof element.querySelectorAll !== "function") {
         const direct = element?.querySelector?.(".text-muted-foreground");
-        if (direct) return direct;
+        if (direct && direct.tagName === "DIV") return direct;
         return null;
     }
 
-    // Fast path for ComfyUI v2 AssetsListItem timestamp row.
-    const mutedCandidates = element.querySelectorAll(".text-muted-foreground");
-    for (const cand of mutedCandidates) {
-        if (cand.closest?.(".saturnnodes-batch-line-wrap, .saturnnodes-batch-counter")) continue;
-        return cand;
-    }
-
-    // Fallback for active running AssetsListItem where Vue swaps
-    // text-muted-foreground to text-foreground while a progress bar is shown.
+    // Primary path for ComfyUI v2 AssetsListItem: locate the flex-col text column
+    // and return its 2nd child DIV (timestamp/duration row). This works uniformly
+    // for queued ("In queue..."), running (text-foreground progress), and completed
+    // rows, and avoids matching spinner <i> icons that also carry text-muted-foreground.
     const allDivs = element.querySelectorAll("div");
     for (const div of allDivs) {
+        if (div.closest?.(".saturnnodes-batch-line-wrap, .saturnnodes-batch-counter")) continue;
         const cls = typeof div.className === "string" ? div.className : "";
         if (cls.includes("flex-col") && div.children && div.children.length >= 2) {
             const secondRow = div.children[1];
@@ -370,6 +366,14 @@ function findBatchCounterHost(element) {
                 return secondRow;
             }
         }
+    }
+
+    // Fallback for simplified/custom card markup: only accept a DIV (never an icon <i>/<span>).
+    const mutedCandidates = element.querySelectorAll(".text-muted-foreground");
+    for (const cand of mutedCandidates) {
+        if (cand.tagName !== "DIV") continue;
+        if (cand.closest?.(".saturnnodes-batch-line-wrap, .saturnnodes-batch-counter")) continue;
+        return cand;
     }
 
     return null;
