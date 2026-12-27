@@ -1539,6 +1539,16 @@ app.registerExtension({
             }
         });
 
+        app.ui.settings.addSetting({
+            id: "SaturnNodes.👁️ Live Preview.04_ShowIntermediateDecodedImages",
+            category: ["SaturnNodes", "👁️ Live Preview", "Show Intermediate Decoded Images"],
+            sortOrder: 9960,
+            name: "Show Intermediate Decoded Images",
+            type: "boolean",
+            defaultValue: false,
+            tooltip: "Off (default): only display the final saved output image (matching the Assets pane) after the run completes, keeping live latents visible during multi-stage workflows and ignoring temporary PreviewImage nodes. On: also display intermediate decoded images on the dock as each stage finishes."
+        });
+
         // =========================================================================
         // 4. GROUP: ⏸️ Pause Controls (sortOrder 9000..8900)
         // =========================================================================

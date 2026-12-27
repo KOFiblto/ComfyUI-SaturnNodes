@@ -204,28 +204,6 @@ def _get_listen_info():
 def get_local_lan_ips():
     """Returns deduplicated non-loopback LAN IPv4 addresses without blocking DNS."""
     candidates = []
-    preferred = None
-
-    # Non-transmitting UDP route probe reveals the primary LAN interface IP
-    try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
-            sock.settimeout(0.2)
-            sock.connect(("10.255.255.255", 1))
-            ip_str = sock.getsockname()[0]
-            ip_obj = ipaddress.ip_address(ip_str)
-            if (
-                isinstance(ip_obj, ipaddress.IPv4Address)
-                and not ip_obj.is_loopback
-                and not ip_obj.is_link_local
-                and not ip_obj.is_unspecified
-            ):
-                preferred = str(ip_obj)
-                candidates.append(preferred)
-        finally:
-            sock.close()
-    except OSError:
-        pass
 
     # Enumerate local IPv4 addresses bound to hostname interfaces
     try:
@@ -250,12 +228,11 @@ def get_local_lan_ips():
         pass
 
     def _rank(ip_str):
-        is_pref = 0 if ip_str == preferred else 1
         try:
             is_priv = 0 if ipaddress.ip_address(ip_str).is_private else 1
         except ValueError:
             is_priv = 2
-        return (is_pref, is_priv, ip_str)
+        return (is_priv, ip_str)
 
     candidates.sort(key=_rank)
     return candidates
