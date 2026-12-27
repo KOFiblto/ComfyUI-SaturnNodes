@@ -3,6 +3,7 @@ import fs from "node:fs";
 import vm from "node:vm";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { apiUrl, getScreenProfileKey, getSettingValue } from "../web/js/graph_utils.js";
 import {
     FakeMutationObserver,
     createDocument,
@@ -30,6 +31,34 @@ const app = {
 let source = stripImports(fs.readFileSync(sourcePath, "utf8"));
 source += "\nglobalThis.__dockTest = { FloatingLatentDock };\n";
 
+const previewManagerPath = path.join(repoRoot, "web", "js", "preview_manager.js");
+let previewManagerSource = stripImports(fs.readFileSync(previewManagerPath, "utf8"))
+    .replace(/export const PreviewManager\s*=\s*new PreviewManagerClass\(\);/, "globalThis.__previewManagerTest = { PreviewManagerClass, PreviewManager: new PreviewManagerClass() };");
+
+const createdImages = [];
+class FakeImage {
+    constructor() {
+        this.onload = null;
+        this.onerror = null;
+        this.onabort = null;
+        this._src = "";
+        this.naturalWidth = 1024;
+        this.naturalHeight = 768;
+        this.width = 1024;
+        this.height = 768;
+        createdImages.push(this);
+    }
+    get src() { return this._src; }
+    set src(val) { this._src = String(val || ""); }
+}
+
+const revokedUrls = [];
+let blobSeq = 0;
+const fakeURL = {
+    createObjectURL: () => `blob:http://127.0.0.1:8188/fake-${++blobSeq}`,
+    revokeObjectURL: (u) => { revokedUrls.push(String(u)); },
+};
+
 let storageMap = new Map();
 const localStorageMock = {
     getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
@@ -42,8 +71,19 @@ const context = vm.createContext({
     document,
     window,
     app,
-    api: { addEventListener() {} },
+    api: {
+        addEventListener() {},
+        apiURL: (p) => (String(p).startsWith("/api") ? p : `/api${p}`),
+        fetchApi: async () => null,
+    },
+    apiUrl,
     getScreenProfileKey: () => "1920x1080",
+    getSettingValue,
+    Image: FakeImage,
+    URL: fakeURL,
+    URLSearchParams,
+    Blob: class FakeBlob {},
+    encodeURIComponent,
     localStorage: localStorageMock,
     MutationObserver: FakeMutationObserver,
     setTimeout,
@@ -66,6 +106,8 @@ const context = vm.createContext({
     isNaN,
     Infinity,
 });
+vm.runInContext(previewManagerSource, context, { filename: previewManagerPath });
+context.PreviewManager = context.__previewManagerTest.PreviewManager;
 vm.runInContext(source, context, { filename: sourcePath });
 
 assert.equal(typeof extension.setup, "function", "floating dock extension must register");
@@ -164,12 +206,33 @@ const makeModeDock = (mode) => {
             const key = Object.keys(settings).find(name => id.includes(name));
             return key ? settings[key] : fallback;
         },
+        canvasEl: document.createElement("canvas"),
+        titleTextEl: document.createElement("span"),
+        currentImg: null,
+        finalImageToken: 0,
+        currentPromptId: null,
+        runSawFinalImage: false,
+        runGotSavedOutput: false,
+        runLoadingFinalImage: false,
+        runLoadingIsSavedOutput: false,
+        historyFetchAttempted: false,
         updateVisibility: FloatingLatentDock.prototype.updateVisibility,
         requestPositionUpdate() {},
         updatePosition() {},
+        renderImageToDock(img) {
+            this.renderedImg = img;
+            return true;
+        },
         applyDockMode: FloatingLatentDock.prototype.applyDockMode,
         getDockMode: FloatingLatentDock.prototype.getDockMode,
+        pickBestOutputImage: FloatingLatentDock.prototype.pickBestOutputImage,
+        extractImagesFromHistoryOutputs: FloatingLatentDock.prototype.extractImagesFromHistoryOutputs,
         onExecuted: FloatingLatentDock.prototype.onExecuted,
+        onExecutionSuccess: FloatingLatentDock.prototype.onExecutionSuccess,
+        fetchFinalImageFromHistory: FloatingLatentDock.prototype.fetchFinalImageFromHistory,
+        _loadFinalImage: FloatingLatentDock.prototype._loadFinalImage,
+        buildViewUrl: FloatingLatentDock.prototype.buildViewUrl,
+        onNewPreview: FloatingLatentDock.prototype.onNewPreview,
     };
 };
 const registerHandlers = (target) => {
@@ -310,5 +373,122 @@ assert.equal(
     JSON.stringify({ maxW: 512, maxH: 384 }),
     "per-screen DockSize must survive async persistMaxSize()"
 );
+
+// 8. Item 3: View Image mode grabs final image from Image Saver / subgraph,
+//    normalizes Windows subfolder slashes, rejects temp downgrade & late latent,
+//    and falls back to /history/{prompt_id} on execution_success.
+createdImages.length = 0;
+const sgDock = makeModeDock("View Image");
+sgDock.applyDockMode();
+registerHandlers(sgDock);
+assert.equal(typeof apiHandlers.execution_success, "function", "execution_success handler must register");
+
+// 8a. Subgraph Image Saver ("5:34") with NO PreviewImage and NO prior latent
+apiHandlers.execution_start({ detail: { prompt_id: "p-sg-1" } });
+apiHandlers.executed({
+    detail: {
+        prompt_id: "p-sg-1",
+        node: "5:34",
+        display_node: "5:34",
+        output: {
+            images: [{ filename: "Krea2_001.png", subfolder: "krea2\\2026-12-27", type: "output" }],
+        },
+    },
+});
+assert.equal(createdImages.length, 1, "subgraph Image Saver output must start loading final image");
+assert.equal(
+    createdImages[0].src,
+    "/api/view?filename=Krea2_001.png&subfolder=krea2%2F2026-12-27&type=output",
+    "buildViewUrl must normalize backslashes and use /api prefix"
+);
+createdImages[0].onload();
+apiHandlers.status({ detail: { exec_info: { queue_remaining: 0 } } });
+assert.equal(sgDock.displayedFinalImage, true, "dock must mark final image displayed");
+assert.equal(sgDock.runSawFinalImage, true, "dock must mark current run final image received");
+assert.equal(sgDock.titleTextEl.textContent, "Final Image", "title must switch to Final Image");
+assert.ok(!sgDock.dockEl.classList.contains("saturn-dock-hidden"), "dock must appear even with no prior latent");
+
+// 8b. A subsequent temp preview from the same run must NOT overwrite saved output
+apiHandlers.executed({
+    detail: {
+        prompt_id: "p-sg-1",
+        node: "6",
+        output: { images: [{ filename: "ComfyUI_temp_001.png", subfolder: "", type: "temp" }] },
+    },
+});
+assert.equal(createdImages.length, 1, "temp preview must not overwrite saved output from same run");
+
+// 8c. A late-arriving latent preview after execution ended must NOT overwrite Final Image
+const staleLatent = { naturalWidth: 512, naturalHeight: 512, src: "blob:stale" };
+sgDock.onNewPreview(staleLatent, "25");
+assert.equal(sgDock.currentImg, createdImages[0], "late latent must not replace Final Image in View Image mode");
+assert.equal(sgDock.displayedFinalImage, true, "displayedFinalImage must remain true");
+
+// 8d. Run 2 starts while Run 1's image is still shown; executed has no images,
+//     so execution_success must fall back to /history/{prompt_id}.
+let historyRequestedPath = null;
+context.api.fetchApi = async (reqPath) => {
+    historyRequestedPath = reqPath;
+    return {
+        ok: true,
+        async json() {
+            return {
+                "p-sg-2": {
+                    outputs: {
+                        "6:34": {
+                            images: [{ filename: "Krea2_002.png", subfolder: "krea2/2026-12-27", type: "output" }],
+                        },
+                    },
+                },
+            };
+        },
+    };
+};
+createdImages.length = 0;
+apiHandlers.execution_start({ detail: { prompt_id: "p-sg-2" } });
+assert.equal(sgDock.runSawFinalImage, false, "new run must reset runSawFinalImage even while old final image stays visible");
+apiHandlers.executed({ detail: { prompt_id: "p-sg-2", node: "6:34", output: {} } });
+assert.equal(createdImages.length, 0, "empty executed output must not load an image");
+apiHandlers.execution_success({ detail: { prompt_id: "p-sg-2" } });
+await new Promise((r) => setTimeout(r, 10));
+assert.equal(historyRequestedPath, "/history/p-sg-2", "execution_success must query /history/{prompt_id} fallback");
+assert.equal(createdImages.length, 1, "history fallback must load subgraph output image");
+assert.ok(createdImages[0].src.includes("Krea2_002.png"), "history fallback must load Run 2 output image");
+createdImages[0].onload();
+assert.equal(sgDock.currentImg, createdImages[0], "Run 2 final image must replace Run 1 image");
+
+// 8e. execution_success with empty history clears pendingFinalImage cleanly
+context.api.fetchApi = async () => ({
+    ok: true,
+    async json() { return { "p-sg-3": { outputs: {} } }; },
+});
+apiHandlers.execution_start({ detail: { prompt_id: "p-sg-3" } });
+sgDock.pendingFinalImage = true;
+apiHandlers.execution_success({ detail: { prompt_id: "p-sg-3" } });
+await new Promise((r) => setTimeout(r, 10));
+assert.equal(sgDock.pendingFinalImage, false, "empty history must clear pendingFinalImage so dock does not stick");
+
+// 9. PreviewManager deferred URL.revokeObjectURL prevents ERR_FILE_NOT_FOUND race
+revokedUrls.length = 0;
+createdImages.length = 0;
+const pm = new context.__previewManagerTest.PreviewManagerClass();
+const fakeBlob = {};
+pm.processBlob(fakeBlob, "1");
+const firstImg = createdImages[0];
+const firstUrl = firstImg.src;
+firstImg.onload();
+assert.equal(revokedUrls.length, 0, "first blob URL must stay alive");
+
+pm.processBlob(fakeBlob, "1");
+const secondImg = createdImages[1];
+secondImg.onload();
+assert.equal(
+    revokedUrls.includes(firstUrl),
+    false,
+    "superseded blob URL must NOT be revoked synchronously on next frame"
+);
+assert.equal(pm._pendingRevokes.has(firstUrl), true, "superseded blob URL must be queued for deferred revocation");
+for (const timer of pm._pendingRevokes.values()) clearTimeout(timer);
+pm._pendingRevokes.clear();
 
 console.log("floating dock DOM regression test passed");

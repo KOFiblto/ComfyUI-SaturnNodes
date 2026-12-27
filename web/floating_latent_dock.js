@@ -1,7 +1,7 @@
 import { app } from "/scripts/app.js";
 import { api } from "/scripts/api.js";
 import { PreviewManager } from "./js/preview_manager.js";
-import { getScreenProfileKey } from "./js/graph_utils.js";
+import { apiUrl, getScreenProfileKey, getSettingValue } from "./js/graph_utils.js";
 
 /**
  * 🪐 SaturnNodes — Floating Live Latent Preview Dock
@@ -76,6 +76,12 @@ class FloatingLatentDock {
         this.displayedFinalImage = false;
         this.pendingFinalImage = false;
         this.finalImageToken = 0;
+        this.currentPromptId = null;
+        this.runSawFinalImage = false;
+        this.runGotSavedOutput = false;
+        this.runLoadingFinalImage = false;
+        this.runLoadingIsSavedOutput = false;
+        this.historyFetchAttempted = false;
 
         // Inspecting Lightbox state (matching ComfyUI core MediaLightbox)
         this.lightboxEl = null;
@@ -120,11 +126,7 @@ class FloatingLatentDock {
     }
 
     getSetting(id, defaultVal) {
-        if (app?.ui?.settings) {
-            const val = app.ui.settings.getSettingValue(id);
-            if (val !== undefined && val !== null) return val;
-        }
-        return defaultVal;
+        return getSettingValue(app, id, defaultVal);
     }
 
     getDockMode() {
@@ -1016,10 +1018,16 @@ class FloatingLatentDock {
     setupExecutionListeners() {
         if (!api) return;
 
-        api.addEventListener("execution_start", () => {
+        api.addEventListener("execution_start", (event) => {
             this.isGenerating = true;
             this.runSawLatent = false;
             this.pendingFinalImage = false;
+            this.runSawFinalImage = false;
+            this.runGotSavedOutput = false;
+            this.runLoadingFinalImage = false;
+            this.runLoadingIsSavedOutput = false;
+            this.historyFetchAttempted = false;
+            this.currentPromptId = event?.detail?.prompt_id ? String(event.detail.prompt_id) : null;
             // Cancel any still-pending output load from the previous run, but
             // keep an already displayed final image on screen until this run's
             // first latent replaces it.
@@ -1043,10 +1051,11 @@ class FloatingLatentDock {
                 this.idleHidden = true;
             } else if (mode === DOCK_MODE_VIEW_IMAGE) {
                 // Stay visible with the last latent until the decoded output
-                // image replaces it. If nothing was drawn this run, keep the
-                // previous final image (or stay hidden if there is none).
-                this.pendingFinalImage = (this.runSawLatent || wasGenerating) && !this.displayedFinalImage;
-                this.idleHidden = !this.runSawLatent && !this.displayedFinalImage;
+                // image replaces it. Track per-run final image receipt so a
+                // second run still waits/fetches its own output even while the
+                // previous run's image is still shown.
+                this.pendingFinalImage = (this.runSawLatent || wasGenerating || this.runLoadingFinalImage) && !this.runSawFinalImage;
+                this.idleHidden = !this.runSawLatent && !this.displayedFinalImage && !this.runLoadingFinalImage;
             }
             this.updateVisibility();
             if (this.lightboxEl) {
@@ -1055,6 +1064,7 @@ class FloatingLatentDock {
         };
 
         api.addEventListener("executed", (event) => this.onExecuted(event));
+        api.addEventListener("execution_success", (event) => this.onExecutionSuccess(event));
 
         api.addEventListener("status", (e) => {
             const queueRemaining = e.detail?.exec_info?.queue_remaining ?? 0;
@@ -1067,24 +1077,110 @@ class FloatingLatentDock {
         api.addEventListener("execution_error", handleExecutionEnd);
     }
 
+    pickBestOutputImage(images) {
+        if (!Array.isArray(images) || !images.length) return null;
+        const valid = images.filter((item) => item && typeof item === "object" && item.filename);
+        if (!valid.length) return null;
+        // Prefer saved output images over temporary previews.
+        const saved = [...valid].reverse().find((item) => item.type === "output" || !item.type);
+        if (saved) return { image: saved, isSavedOutput: true };
+        return { image: valid[valid.length - 1], isSavedOutput: false };
+    }
+
+    extractImagesFromHistoryOutputs(outputs) {
+        if (!outputs || typeof outputs !== "object") return [];
+        const collected = [];
+        // Scan all output nodes regardless of class type or subgraph ID (e.g. "5:34").
+        for (const nodeOutput of Object.values(outputs)) {
+            if (!nodeOutput || typeof nodeOutput !== "object") continue;
+            if (Array.isArray(nodeOutput.images)) {
+                for (const item of nodeOutput.images) {
+                    if (item && typeof item === "object" && item.filename) {
+                        collected.push(item);
+                    }
+                }
+            }
+        }
+        return collected;
+    }
+
     // View Image mode: once the final output is decoded, swap the dock canvas
     // over to it and keep it there until the next run's first latent.
     onExecuted(event) {
+        if (event?.detail?.prompt_id) {
+            this.currentPromptId = String(event.detail.prompt_id);
+        }
         if (this.getDockMode() !== DOCK_MODE_VIEW_IMAGE) return;
         const output = event?.detail?.output;
-        const images = Array.isArray(output?.images) ? output.images : [];
-        if (!images.length) return;
-        // Prefer saved output images over temporary previews.
-        const chosen =
-            [...images].reverse().find((item) => item && item.filename && (item.type === "output" || !item.type)) ||
-            [...images].reverse().find((item) => item && item.filename);
-        if (!chosen) return;
+        const picked = this.pickBestOutputImage(output?.images);
+        if (!picked) return;
+        this._loadFinalImage(picked.image, { isSavedOutput: picked.isSavedOutput });
+    }
 
-        const token = ++this.finalImageToken;
+    onExecutionSuccess(event) {
+        const promptId = event?.detail?.prompt_id ? String(event.detail.prompt_id) : this.currentPromptId;
+        if (promptId) this.currentPromptId = promptId;
+        if (this.getDockMode() !== DOCK_MODE_VIEW_IMAGE) return;
+        if (this.runSawFinalImage || this.runLoadingFinalImage || this.historyFetchAttempted) return;
+        if (!promptId) return;
+        this.historyFetchAttempted = true;
+        this.fetchFinalImageFromHistory(promptId);
+    }
+
+    async fetchFinalImageFromHistory(promptId) {
+        if (!promptId) return;
+        const token = this.finalImageToken || 0;
+        const path = `/history/${encodeURIComponent(String(promptId))}`;
+        try {
+            const res = (api && typeof api.fetchApi === "function")
+                ? await api.fetchApi(path, { cache: "no-store" })
+                : (typeof fetch === "function" ? await fetch(apiUrl(api, path), { cache: "no-store" }) : null);
+            if (!res || !res.ok) {
+                if (token === (this.finalImageToken || 0) && !this.runSawFinalImage && !this.runLoadingFinalImage) {
+                    this.pendingFinalImage = false;
+                    if (this.lightboxEl) this.updateLightbox();
+                }
+                return;
+            }
+            const data = await res.json();
+            if (token !== (this.finalImageToken || 0) || this.runSawFinalImage || this.runLoadingFinalImage) return;
+            const entry = data?.[promptId] || data;
+            const images = this.extractImagesFromHistoryOutputs(entry?.outputs);
+            const picked = this.pickBestOutputImage(images);
+            if (picked) {
+                this._loadFinalImage(picked.image, { isSavedOutput: picked.isSavedOutput });
+            } else {
+                this.pendingFinalImage = false;
+                if (this.lightboxEl) this.updateLightbox();
+            }
+        } catch (_) {
+            if (token === (this.finalImageToken || 0) && !this.runSawFinalImage && !this.runLoadingFinalImage) {
+                this.pendingFinalImage = false;
+                if (this.lightboxEl) this.updateLightbox();
+            }
+        }
+    }
+
+    _loadFinalImage(chosen, { isSavedOutput = false } = {}) {
+        if (!chosen || !chosen.filename) return;
+        // Never let a temp preview overwrite (or supersede) a saved output
+        // image from the same run.
+        if (!isSavedOutput && (this.runGotSavedOutput || (this.runLoadingFinalImage && this.runLoadingIsSavedOutput))) {
+            return;
+        }
+
+        const token = (this.finalImageToken = (this.finalImageToken || 0) + 1);
+        this.runLoadingFinalImage = true;
+        this.runLoadingIsSavedOutput = Boolean(isSavedOutput);
+        this.pendingFinalImage = true;
         const img = new Image();
         img.onload = () => {
             if (token !== this.finalImageToken) return;
             this.displayedFinalImage = true;
+            this.runSawFinalImage = true;
+            this.runGotSavedOutput = Boolean(this.runGotSavedOutput || isSavedOutput);
+            this.runLoadingFinalImage = false;
+            this.runLoadingIsSavedOutput = false;
             this.pendingFinalImage = false;
             this.idleHidden = false;
             this.currentImg = img;
@@ -1095,6 +1191,8 @@ class FloatingLatentDock {
         };
         img.onerror = () => {
             if (token !== this.finalImageToken) return;
+            this.runLoadingFinalImage = false;
+            this.runLoadingIsSavedOutput = false;
             this.pendingFinalImage = false;
             if (this.lightboxEl) this.updateLightbox();
         };
@@ -1102,20 +1200,22 @@ class FloatingLatentDock {
     }
 
     buildViewUrl(image) {
+        const normalizedSubfolder = String(image.subfolder || "").replace(/\\/g, "/");
         const params = new URLSearchParams({
             filename: image.filename || "",
-            subfolder: image.subfolder || "",
+            subfolder: normalizedSubfolder,
             type: image.type || "output",
         });
-        const path = `/view?${params.toString()}`;
-        try {
-            if (api?.apiURL) return api.apiURL(path);
-        } catch (_) {}
-        return path;
+        return apiUrl(api, `/view?${params.toString()}`);
     }
 
     onNewPreview(img, samplerId) {
         if (!img || !this.canvasEl) return;
+        // Ignore late-arriving latent preview frames once this run's final
+        // decoded output is already displayed in View Image mode.
+        if (this.getDockMode() === DOCK_MODE_VIEW_IMAGE && !this.isGenerating && this.runSawFinalImage) {
+            return;
+        }
         this.currentImg = img;
         this.latestSamplerId = samplerId;
         if (!this.renderImageToDock(img)) return;

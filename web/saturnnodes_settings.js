@@ -1748,7 +1748,17 @@ app.registerExtension({
             name: "Tab-Safe Click-Time Batch Submission",
             type: "boolean",
             defaultValue: false,
-            tooltip: "Snapshots the workflow once the instant you click Run for multi-item batches (x10, x100) and submits all items directly from that frozen snapshot (stepping randomize/increment/decrement seeds per item). Lets you switch workflow tabs or edit the canvas immediately without ComfyUI aborting the remaining items."
+            tooltip: "Snapshots the workflow once the instant you click Run for multi-item batches (x10, x100) and submits all items directly from that frozen snapshot (stepping randomize/increment/decrement seeds per item, including inside subgraphs). Lets you switch workflow tabs or edit the canvas immediately without ComfyUI aborting the remaining items."
+        });
+
+        app.ui.settings.addSetting({
+            id: "SaturnNodes.🎨 Batch Queue.04_LockWorkflowSwitchDuringBatch",
+            category: ["SaturnNodes", "🧬 Batch Queue", "Block Tab Switch While Queuing Non-Tab-Safe Batch"],
+            sortOrder: 6970,
+            name: "Block Tab Switch While Queuing Non-Tab-Safe Batch",
+            type: "boolean",
+            defaultValue: false,
+            tooltip: "When Tab-Safe Click-Time Batch Submission is disabled and a multi-item batch is actively being queued, blocks clicks on workflow tabs and shows a warning toast until submission completes so ComfyUI cannot abort the remaining items."
         });
 
         // =========================================================================

@@ -12,6 +12,7 @@ CLAUDE.md
 GEMINI.md
 CONTRIBUTING.md
 LORA_LOADER_AUDIT.md
+SECURITY_AUDIT_PLAYBOOK.md
 
 # Local models, runtime state & stray directories
 models/
