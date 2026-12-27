@@ -220,6 +220,52 @@ function injectBatchStyles() {
         #saturnnodes-batch-progress-pill.saturnnodes-pill-error .saturnnodes-pill-dot {
             background: #f43f5e;
         }
+
+        /* Option 3J: Inline Batch Counter (Color Dot + Split Weight) */
+        .saturnnodes-has-batch-counter {
+            display: flex !important;
+            align-items: center !important;
+            gap: 6px !important;
+            min-width: 0 !important;
+        }
+
+        .saturnnodes-has-batch-counter > :first-child {
+            flex: 0 1 auto !important;
+            min-width: 0 !important;
+        }
+
+        .saturnnodes-batch-counter {
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            flex-shrink: 0;
+            font-size: 11px;
+            line-height: 1;
+            font-variant-numeric: tabular-nums;
+            white-space: nowrap;
+            pointer-events: none;
+            user-select: none;
+        }
+
+        .saturnnodes-batch-counter-dot {
+            width: 4px;
+            height: 4px;
+            border-radius: 9999px;
+            flex-shrink: 0;
+            opacity: 0.92;
+        }
+
+        .saturnnodes-batch-counter-index {
+            font-weight: 600;
+            color: var(--fg-color, var(--foreground, #d0dae6));
+            opacity: 0.92;
+        }
+
+        .saturnnodes-batch-counter-total {
+            font-weight: 400;
+            color: var(--muted-foreground, var(--descrip-text, #808a96));
+            opacity: 0.85;
+        }
     `;
     document.head.appendChild(style);
 }
@@ -297,6 +343,131 @@ function removeBatchLineFromElement(element) {
     if (wrap) {
         wrap.remove();
     }
+}
+
+function findBatchCounterHost(element) {
+    if (!element || typeof element.querySelectorAll !== "function") {
+        const direct = element?.querySelector?.(".text-muted-foreground");
+        if (direct) return direct;
+        return null;
+    }
+
+    // Fast path for ComfyUI v2 AssetsListItem timestamp row.
+    const mutedCandidates = element.querySelectorAll(".text-muted-foreground");
+    for (const cand of mutedCandidates) {
+        if (cand.closest?.(".saturnnodes-batch-line-wrap, .saturnnodes-batch-counter")) continue;
+        return cand;
+    }
+
+    // Fallback for active running AssetsListItem where Vue swaps
+    // text-muted-foreground to text-foreground while a progress bar is shown.
+    const allDivs = element.querySelectorAll("div");
+    for (const div of allDivs) {
+        const cls = typeof div.className === "string" ? div.className : "";
+        if (cls.includes("flex-col") && div.children && div.children.length >= 2) {
+            const secondRow = div.children[1];
+            if (secondRow && secondRow.tagName === "DIV") {
+                return secondRow;
+            }
+        }
+    }
+
+    return null;
+}
+
+function removeBatchCounterFromElement(element) {
+    if (!element) return;
+    const counters = typeof element.querySelectorAll === "function"
+        ? Array.from(element.querySelectorAll(".saturnnodes-batch-counter"))
+        : [];
+    if (!counters.length) {
+        const single = element.querySelector?.(".saturnnodes-batch-counter");
+        if (single) counters.push(single);
+    }
+    for (const counter of counters) {
+        const parent = counter.parentNode;
+        counter.remove();
+        if (parent && parent.classList?.contains?.("saturnnodes-has-batch-counter")) {
+            parent.classList.remove("saturnnodes-has-batch-counter");
+        }
+    }
+    if (typeof element.querySelectorAll === "function") {
+        for (const host of element.querySelectorAll(".saturnnodes-has-batch-counter")) {
+            host.classList?.remove?.("saturnnodes-has-batch-counter");
+        }
+    }
+}
+
+function renderBatchCounterOnElement(element, itemIndex, batchCount, color) {
+    if (!element) return;
+    const safeCount = Math.max(1, Number(batchCount) || 1);
+    if (safeCount <= 1) {
+        removeBatchCounterFromElement(element);
+        return;
+    }
+
+    const host = findBatchCounterHost(element);
+    if (!host) {
+        removeBatchCounterFromElement(element);
+        return;
+    }
+
+    const safeIndex = Math.min(Math.max(0, Number.isInteger(itemIndex) ? itemIndex : 0), safeCount - 1);
+    const displayIndex = safeIndex + 1;
+    const safeColor = normalizeBatchColor(color);
+    const signature = `${displayIndex}|${safeCount}|${safeColor}`;
+
+    // Remove any stray counter attached to a different host inside this card.
+    if (typeof element.querySelectorAll === "function") {
+        for (const existing of Array.from(element.querySelectorAll(".saturnnodes-batch-counter"))) {
+            if (existing.parentNode !== host) {
+                const oldParent = existing.parentNode;
+                existing.remove();
+                oldParent?.classList?.remove?.("saturnnodes-has-batch-counter");
+            }
+        }
+    }
+
+    let counter = host.querySelector?.(".saturnnodes-batch-counter") || null;
+    if (
+        counter &&
+        counter.dataset?.saturnnodesBatchCounter === signature &&
+        host.classList?.contains?.("saturnnodes-has-batch-counter")
+    ) {
+        return;
+    }
+
+    let dotEl;
+    let indexEl;
+    let totalEl;
+    if (!counter) {
+        counter = document.createElement("span");
+        counter.className = "saturnnodes-batch-counter";
+        dotEl = document.createElement("span");
+        dotEl.className = "saturnnodes-batch-counter-dot";
+        indexEl = document.createElement("span");
+        indexEl.className = "saturnnodes-batch-counter-index";
+        totalEl = document.createElement("span");
+        totalEl.className = "saturnnodes-batch-counter-total";
+        counter.appendChild(dotEl);
+        counter.appendChild(indexEl);
+        counter.appendChild(totalEl);
+        host.appendChild(counter);
+    } else {
+        dotEl = counter.querySelector?.(".saturnnodes-batch-counter-dot") || counter.children?.[0];
+        indexEl = counter.querySelector?.(".saturnnodes-batch-counter-index") || counter.children?.[1];
+        totalEl = counter.querySelector?.(".saturnnodes-batch-counter-total") || counter.children?.[2];
+    }
+
+    if (!counter.dataset) counter.dataset = {};
+    counter.dataset.saturnnodesBatchCounter = signature;
+    counter.title = `Batch item ${displayIndex} of ${safeCount}`;
+    if (dotEl && dotEl.style) {
+        dotEl.style.backgroundColor = safeColor;
+    }
+    if (indexEl) indexEl.textContent = String(displayIndex);
+    if (totalEl) totalEl.textContent = `/${safeCount}`;
+    host.classList?.add?.("saturnnodes-has-batch-counter");
 }
 
 // Check if SaturnNodes Batch Queue is enabled in settings
@@ -666,6 +837,11 @@ function scheduleBatchVisualRefresh(durationMs = 1200) {
 function updateQueueBatchVisuals() {
     if (!isBatchQueueEnabled()) {
         document.querySelectorAll(".saturnnodes-batch-line-wrap").forEach(el => el.remove());
+        document.querySelectorAll(".saturnnodes-batch-counter").forEach(el => {
+            const parent = el.parentNode;
+            el.remove();
+            parent?.classList?.remove?.("saturnnodes-has-batch-counter");
+        });
         return;
     }
 
@@ -694,6 +870,7 @@ function updateQueueBatchVisuals() {
     if (!visiblePromptIds.length) return;
     for (const el of duplicateElements) {
         removeBatchLineFromElement(el);
+        removeBatchCounterFromElement(el);
     }
 
     // Group visible prompts by batch once (O(n)) instead of filtering the whole
@@ -718,6 +895,7 @@ function updateQueueBatchVisuals() {
         const info = batchRegistry.get(pid);
         if (!info || !info.batchId) {
             removeBatchLineFromElement(el);
+            removeBatchCounterFromElement(el);
             continue;
         }
 
@@ -728,6 +906,9 @@ function updateQueueBatchVisuals() {
         // Corrupt metadata must not produce a "middle" segment for an index
         // outside the batch (e.g. -1 or 99 in a 3-item batch).
         const itemIndex = Math.min(Math.max(0, rawItemIndex), batchCount - 1);
+
+        // Update inline Option 3J batch counter next to timestamp on multi-item batches
+        renderBatchCounterOnElement(el, itemIndex, batchCount, color);
 
         // All visible items of this batch in top-to-bottom visual order
         const occurrencesOnScreen = batchGroups.get(batchId) || [];

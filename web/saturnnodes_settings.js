@@ -1738,7 +1738,7 @@ app.registerExtension({
             name: "Show Batch Queue 1D Lines",
             type: "boolean",
             defaultValue: true,
-            tooltip: "Renders 1D git-graph style colored lines indicating batch groupings and contiguous segments on queued items."
+            tooltip: "Renders 1D git-graph style colored lines and a compact inline batch counter (● i/N) next to timestamps on multi-item queued batches."
         });
 
         app.ui.settings.addSetting({
