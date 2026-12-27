@@ -116,6 +116,31 @@ class TestPromptMetadata(unittest.TestCase):
         with patch("nodes.prompt_metadata.get_env_setting", side_effect=fake_env):
             self.assertEqual(extract_metadata_from_image(png_path)[0], "from graph")
 
+    def test_large_webp_exif_over_64kb_extracts_parameters_and_graph(self):
+        webp_path = os.path.join(self.temp_dir, "large_workflow.webp")
+        graph = {
+            "1": {"class_type": "CLIPTextEncode", "inputs": {"text": "webp graph prompt"}},
+            "2": {"class_type": "KSampler", "inputs": {"positive": ["1", 0]}},
+        }
+        # >80KB workflow string forces ExifIFD offset past 65535 (where piexif.load fails)
+        huge_workflow = "workflow:" + json.dumps({"padding": "x" * 80000})
+        exif = Image.Exif()
+        exif[0x010F] = huge_workflow
+        exif[0x0110] = "prompt:" + json.dumps(graph)
+        exif.get_ifd(0x8769)[0x9286] = b"UNICODE\x00" + "webp runtime prompt\nSteps: 8".encode("utf-16be")
+        Image.new("RGB", (64, 48), color=(10, 20, 30)).save(
+            webp_path, format="WEBP", lossless=True, exif=exif.tobytes()
+        )
+
+        # Parameters priority via Pillow ExifIFD
+        prompt, w, h = extract_metadata_from_image(webp_path, check_parameters=True, check_graph=True)
+        self.assertEqual(prompt, "webp runtime prompt")
+        self.assertEqual((w, h), (64, 48))
+
+        # Graph fallback via Pillow EXIF 0x0110 ("prompt:...")
+        prompt_g, _, _ = extract_metadata_from_image(webp_path, check_parameters=False, check_graph=True)
+        self.assertEqual(prompt_g, "webp graph prompt")
+
 
 if __name__ == "__main__":
     unittest.main()

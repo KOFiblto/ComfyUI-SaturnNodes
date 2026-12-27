@@ -166,23 +166,48 @@ def extract_metadata_from_image(filepath, check_parameters=None, check_graph=Non
                     positive_prompt = parse_positive_from_parameters(parameters)
 
             # 2. Check EXIF UserComment (JPEG / WebP A1111 parameters) before static graph.
-            if use_parameters and not positive_prompt and "exif" in info:
-                exif_data = info.get("exif")
-                if exif_data:
+            #    Use Pillow's Image.Exif first because piexif.load() fails on large (>64KB)
+            #    WebP EXIF chunks containing embedded ComfyUI workflows.
+            if use_parameters and not positive_prompt:
+                user_comment = None
+                try:
+                    if exif_obj:
+                        exif_ifd = exif_obj.get_ifd(0x8769)
+                        if exif_ifd:
+                            user_comment = exif_ifd.get(0x9286)
+                        if not user_comment:
+                            user_comment = exif_obj.get(0x9286)
+                except Exception:
+                    user_comment = None
+
+                if not user_comment and "exif" in info and info.get("exif"):
                     try:
-                        exif_dict = piexif.load(exif_data)
+                        exif_dict = piexif.load(info.get("exif"))
                         user_comment = exif_dict.get("Exif", {}).get(piexif.ExifIFD.UserComment)
-                        if user_comment:
-                            parameters = piexif.helper.UserComment.load(user_comment)
-                            if isinstance(parameters, bytes):
-                                parameters = parameters.decode("utf-8", errors="ignore")
-                            positive_prompt = parse_positive_from_parameters(parameters)
+                    except Exception:
+                        user_comment = None
+
+                if user_comment:
+                    try:
+                        if isinstance(user_comment, (bytes, bytearray)):
+                            parameters = piexif.helper.UserComment.load(bytes(user_comment))
+                        else:
+                            parameters = str(user_comment)
+                        if isinstance(parameters, bytes):
+                            parameters = parameters.decode("utf-8", errors="ignore")
+                        positive_prompt = parse_positive_from_parameters(parameters)
                     except Exception:
                         pass
 
-            # 3. Fall back to tracing the ComfyUI API prompt graph.
+            # 3. Fall back to tracing the ComfyUI API prompt graph (PNG tEXt or WebP EXIF 0x0110).
             if use_graph and not positive_prompt:
                 prompt_str = info.get("prompt")
+                if not prompt_str and exif_obj:
+                    for tag_id in (0x0110, 0x010F, 0x010E):
+                        raw_tag = exif_obj.get(tag_id)
+                        if isinstance(raw_tag, str) and raw_tag.startswith("prompt:"):
+                            prompt_str = raw_tag[len("prompt:"):]
+                            break
                 if prompt_str:
                     try:
                         prompt_data = json.loads(prompt_str) if isinstance(prompt_str, str) else prompt_str
