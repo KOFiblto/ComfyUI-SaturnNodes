@@ -7,7 +7,12 @@ import asyncio
 import atexit
 from aiohttp import web
 from server import PromptServer
-from .tray_icon import TrayIconManager, is_tray_icon_enabled
+from .tray_icon import (
+    TrayIconManager,
+    QueueCounterTrayManager,
+    is_tray_icon_enabled,
+    is_queue_counter_tray_enabled,
+)
 from .assets_restore import assets_restore_manager, is_assets_restore_enabled, is_restored_generation_time_enabled
 from .generation_times import patch_prompt_queue as patch_generation_times
 from .utils import (
@@ -26,6 +31,7 @@ PERSISTENT_FILE = os.path.join(USER_DIR, "persistent_queue.json")
 # entry shape changes and add a migration branch in
 # PersistentQueueManager._normalize_persisted_payload().
 PERSISTENT_QUEUE_SCHEMA_VERSION = 1
+PERSISTENT_QUEUE_STALE_SECONDS = 14 * 24 * 3600  # 14 days
 
 def is_persistent_queue_enabled():
     return parse_env_bool(get_env_setting("ENABLE_PERSISTENT_QUEUE", "true"), default=True)
@@ -123,6 +129,11 @@ class PauseQueueManager:
 
                 item = original_get(*args, **kwargs_copy)
                 if item is not None:
+                    try:
+                        if 'queue_counter_tray_manager' in globals() and queue_counter_tray_manager:
+                            queue_counter_tray_manager.notify_queue_changed()
+                    except Exception:
+                        pass
                     return item
 
                 # Honor a finite caller timeout. Returning None lets ComfyUI's main
@@ -320,15 +331,26 @@ class PersistentQueueManager:
         return entry
 
     @classmethod
-    def _normalize_items(cls, items):
-        """Repair entries and drop duplicate prompt ids, keeping the last one."""
+    def _normalize_items(cls, items, now=None):
+        """Repair entries, drop expired abandoned items (>14d), and deduplicate prompt ids."""
         normalized = {}
         changed = False
+        now_ts = float(time.time() if now is None else now)
+        cutoff = now_ts - float(PERSISTENT_QUEUE_STALE_SECONDS)
         for raw in items:
             entry = cls._normalize_entry(raw)
             if entry is None:
                 changed = True
                 continue
+            raw_ts = entry.get("persisted_at")
+            if raw_ts is not None:
+                try:
+                    ts_val = float(raw_ts)
+                    if 0.0 < ts_val < cutoff:
+                        changed = True
+                        continue
+                except (TypeError, ValueError):
+                    pass
             pid = entry["prompt_id"]
             if pid in normalized:
                 # add_item() replaces the old entry and appends the new one;
@@ -509,7 +531,8 @@ class PersistentQueueManager:
                 with self.lock:
                     entry = {
                         "prompt_id": pid_str,
-                        "item": item_list
+                        "item": item_list,
+                        "persisted_at": int(time.time()),
                     }
                     if pid_str in self.batch_meta:
                         entry["batch_info"] = self.batch_meta[pid_str]
@@ -573,6 +596,10 @@ class PersistentQueueManager:
         def patched_put(item, *args, **kwargs):
             res = original_put(item, *args, **kwargs)
             self.add_item(item)
+            try:
+                queue_counter_tray_manager.notify_queue_changed()
+            except Exception:
+                pass
             return res
         queue.put = patched_put
 
@@ -594,6 +621,10 @@ class PersistentQueueManager:
 
                 if prompt_id:
                     self.remove_item(prompt_id)
+                try:
+                    queue_counter_tray_manager.notify_queue_changed()
+                except Exception:
+                    pass
                 return res
             queue.task_done = patched_task_done
 
@@ -612,6 +643,10 @@ class PersistentQueueManager:
                 res = original_delete(_capturing_fn, *args, **kwargs)
                 if res and matched_pid:
                     self.remove_item(matched_pid[0])
+                try:
+                    queue_counter_tray_manager.notify_queue_changed()
+                except Exception:
+                    pass
                 return res
             queue.delete_queue_item = patched_delete
 
@@ -622,6 +657,10 @@ class PersistentQueueManager:
                 res = original_wipe(*args, **kwargs)
                 # Clear persistence only after ComfyUI accepted the wipe.
                 self.wipe_all()
+                try:
+                    queue_counter_tray_manager.notify_queue_changed()
+                except Exception:
+                    pass
                 return res
             queue.wipe_queue = patched_wipe
 
@@ -981,6 +1020,7 @@ persistent_manager = PersistentQueueManager()
 persistent_queue_manager = persistent_manager
 atexit.register(persistent_manager.flush)
 tray_manager = TrayIconManager(pause_manager)
+queue_counter_tray_manager = QueueCounterTrayManager()
 power_manager = PowerControlManager(pause_manager)
 
 def setup_queue_control_routes(server):
@@ -992,6 +1032,9 @@ def setup_queue_control_routes(server):
 
     if is_tray_icon_enabled():
         tray_manager.start()
+
+    if is_queue_counter_tray_enabled():
+        queue_counter_tray_manager.start()
 
     if is_assets_restore_enabled():
         threading.Thread(

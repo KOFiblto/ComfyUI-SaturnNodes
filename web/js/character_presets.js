@@ -1921,7 +1921,15 @@ class CharacterPickerUI {
 
     hasTextLink() {
         const inputs = this.node?.inputs || [];
-        const slot = inputs.find((s) => s && s.name === "text");
+        const slotIndex = inputs.findIndex((s) => s && s.name === "text");
+        if (slotIndex < 0) return false;
+        if (typeof this.node?.isInputConnected === "function") {
+            return Boolean(this.node.isInputConnected(slotIndex));
+        }
+        if (typeof this.node?.getInputLink === "function") {
+            return Boolean(this.node.getInputLink(slotIndex));
+        }
+        const slot = inputs[slotIndex];
         return Boolean(slot && slot.link !== null && slot.link !== undefined);
     }
 

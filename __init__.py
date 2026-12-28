@@ -6,16 +6,17 @@ import threading
 from aiohttp import web
 from server import PromptServer
 
-__version__ = "2.7.0"
+__version__ = "2.8.0"
 
 from .nodes.queue_control import (
     setup_queue_control_routes,
     pause_manager,
     tray_manager,
+    queue_counter_tray_manager,
     persistent_queue_manager,
     is_persistent_queue_enabled
 )
-from .nodes.tray_icon import is_tray_icon_enabled
+from .nodes.tray_icon import is_tray_icon_enabled, is_queue_counter_tray_enabled
 from .nodes.assets_restore import (
     assets_restore_manager,
     is_assets_restore_enabled,
@@ -37,6 +38,7 @@ from .nodes.prompt_counter import PromptCounter
 from .nodes.text_replacer import MultiTextReplacer
 from .nodes.text_split import SaturnTextSplit
 from .nodes.local_runner import RunLocalFileNode, setup_local_runner_routes
+from .nodes.mobile_gallery import setup_mobile_gallery_routes
 from .nodes.stereogram import SaturnStereo3D
 from .nodes.character_presets import CharacterPresetPicker, ApplyCharacterLoRAs
 from .nodes.network_monitor import install_network_monitor
@@ -52,6 +54,7 @@ from .nodes.utils import (
     atomic_write_json,
     parse_env_bool,
     invalidate_env_settings_cache,
+    prune_state_file_on_disk,
 )
 
 NODE_CLASS_MAPPINGS = {
@@ -171,6 +174,7 @@ server = getattr(PromptServer, "instance", None)
 if server is not None and hasattr(server, "routes"):
     setup_queue_control_routes(server)
     setup_local_runner_routes(server)
+    setup_mobile_gallery_routes(server)
     routes = server.routes
 else:
     routes = web.RouteTableDef()
@@ -213,14 +217,19 @@ def print_startup_banner():
 
     # System status lines
     try:
+        tray_parts = []
         if is_tray_icon_enabled() and getattr(tray_manager, "_is_running", False):
-            tray_str = "System tray icon started."
-        elif not is_tray_icon_enabled():
-            tray_str = "System tray icon disabled in settings."
+            tray_parts.append("Pause tray started")
+        if is_queue_counter_tray_enabled() and getattr(queue_counter_tray_manager, "_is_running", False):
+            tray_parts.append("Stealth queue counter tray started")
+        if tray_parts:
+            tray_str = "System tray: " + ", ".join(tray_parts) + "."
+        elif not is_tray_icon_enabled() and not is_queue_counter_tray_enabled():
+            tray_str = "System tray icons disabled in settings."
         else:
             tray_str = "System tray icon not started."
     except Exception:
-        tray_str = "System tray icon disabled in settings."
+        tray_str = "System tray icons disabled in settings."
 
     try:
         if is_native_assets_db_enabled():
@@ -324,15 +333,19 @@ _BOOL_SETTING_DEFAULTS = {
     "enable_lora_usage": True,
     "enable_character_usage": True,
     "enable_tray_icon": False,
+    "enable_queue_counter_tray": False,
     "enable_assets_restore": True,
     "clear_prompt_iterator_on_launch": False,
     "enable_process_management": False,
     "enable_local_file_execution": False,
+    "enable_mobile_gallery": False,
     "enable_remote_access_monitor": True,
     "notify_remote_connections": True,
     "persist_pause_state": False,
     "restore_assets_recursive": True,
     "show_restored_generation_time": True,
+    "copy_prompt_check_parameters": True,
+    "copy_prompt_check_graph": True,
 }
 
 _INT_SETTING_BOUNDS = {
@@ -357,12 +370,14 @@ _SETTINGS_SCHEMA = {
     "enable_lora_usage": "ENABLE_LORA_USAGE",
     "enable_character_usage": "ENABLE_CHARACTER_USAGE",
     "enable_tray_icon": "ENABLE_TRAY_ICON",
+    "enable_queue_counter_tray": "ENABLE_QUEUE_COUNTER_TRAY",
     "enable_assets_restore": "ENABLE_ASSETS_RESTORE",
     "restore_assets_count": "RESTORE_ASSETS_COUNT",
     "clear_prompt_iterator_on_launch": "CLEAR_PROMPT_ITERATOR_ON_LAUNCH",
     "persistent_queue_restored_state": "PERSISTENT_QUEUE_RESTORED_STATE",
     "enable_process_management": "ALLOW_PROCESS_MANAGEMENT",
     "enable_local_file_execution": "ENABLE_LOCAL_FILE_EXECUTION",
+    "enable_mobile_gallery": "ENABLE_MOBILE_GALLERY",
     "enable_remote_access_monitor": "ENABLE_REMOTE_ACCESS_MONITOR",
     "notify_remote_connections": "NOTIFY_REMOTE_CONNECTIONS",
     "persistent_queue_max_retries": "PERSISTENT_QUEUE_MAX_RETRIES",
@@ -371,6 +386,8 @@ _SETTINGS_SCHEMA = {
     "show_restored_generation_time": "SHOW_RESTORED_GENERATION_TIME",
     "pause_button_unpaused_color": "PAUSE_BUTTON_UNPAUSED_COLOR",
     "pause_button_paused_color": "PAUSE_BUTTON_PAUSED_COLOR",
+    "copy_prompt_check_parameters": "COPY_PROMPT_CHECK_PARAMETERS",
+    "copy_prompt_check_graph": "COPY_PROMPT_CHECK_GRAPH",
 }
 
 def _clean_env_val(v):
@@ -508,15 +525,19 @@ async def get_settings(request):
         "pause_button_unpaused_color": _env_hex_color("PAUSE_BUTTON_UNPAUSED_COLOR", _DEFAULT_PAUSE_UNPAUSED_COLOR),
         "pause_button_paused_color": _env_hex_color("PAUSE_BUTTON_PAUSED_COLOR", _DEFAULT_PAUSE_PAUSED_COLOR),
         "enable_tray_icon": _env_bool("ENABLE_TRAY_ICON", False),
+        "enable_queue_counter_tray": _env_bool("ENABLE_QUEUE_COUNTER_TRAY", False),
         "enable_assets_restore": _env_bool("ENABLE_ASSETS_RESTORE", True),
         "restore_assets_count": _env_int("RESTORE_ASSETS_COUNT", 64, 1, 1000),
         "restore_assets_recursive": _env_bool("RESTORE_ASSETS_RECURSIVE", True),
         "show_restored_generation_time": _env_bool("SHOW_RESTORED_GENERATION_TIME", True),
         "enable_process_management": _env_bool("ALLOW_PROCESS_MANAGEMENT", False),
         "enable_local_file_execution": _env_bool("ENABLE_LOCAL_FILE_EXECUTION", False),
+        "enable_mobile_gallery": _env_bool("ENABLE_MOBILE_GALLERY", False),
         "enable_remote_access_monitor": _env_bool("ENABLE_REMOTE_ACCESS_MONITOR", True),
         "notify_remote_connections": _env_bool("NOTIFY_REMOTE_CONNECTIONS", True),
         "clear_prompt_iterator_on_launch": _env_bool("CLEAR_PROMPT_ITERATOR_ON_LAUNCH", False),
+        "copy_prompt_check_parameters": _env_bool("COPY_PROMPT_CHECK_PARAMETERS", True),
+        "copy_prompt_check_graph": _env_bool("COPY_PROMPT_CHECK_GRAPH", True),
     })
 
 @routes.post("/saturnnodes/settings/reveal_key")
@@ -609,6 +630,11 @@ async def save_settings(request):
 
         if "ENABLE_TRAY_ICON" in updates:
             tray_manager.set_enabled(parse_env_bool(updates["ENABLE_TRAY_ICON"], default=False))
+
+        if "ENABLE_QUEUE_COUNTER_TRAY" in updates:
+            queue_counter_tray_manager.set_enabled(
+                parse_env_bool(updates["ENABLE_QUEUE_COUNTER_TRAY"], default=False)
+            )
 
         if "PAUSE_BUTTON_UNPAUSED_COLOR" in updates or "PAUSE_BUTTON_PAUSED_COLOR" in updates:
             tray_manager.update_status()
@@ -769,12 +795,15 @@ async def export_debug_profile(request):
                 "enable_lora_usage": get_env_setting("ENABLE_LORA_USAGE", "true"),
                 "enable_character_usage": get_env_setting("ENABLE_CHARACTER_USAGE", "true"),
                 "enable_tray_icon": get_env_setting("ENABLE_TRAY_ICON", "false"),
+                "enable_queue_counter_tray": get_env_setting("ENABLE_QUEUE_COUNTER_TRAY", "false"),
                 "enable_assets_restore": get_env_setting("ENABLE_ASSETS_RESTORE", "true"),
                 "native_assets_enabled": is_native_assets_db_enabled(),
                 "restore_assets_count": str(_env_int("RESTORE_ASSETS_COUNT", 64, 1, 1000)),
                 "restore_assets_recursive": get_env_setting("RESTORE_ASSETS_RECURSIVE", "true"),
                 "show_restored_generation_time": get_env_setting("SHOW_RESTORED_GENERATION_TIME", "true"),
                 "clear_prompt_iterator_on_launch": get_env_setting("CLEAR_PROMPT_ITERATOR_ON_LAUNCH", "false"),
+                "copy_prompt_check_parameters": get_env_setting("COPY_PROMPT_CHECK_PARAMETERS", "true"),
+                "copy_prompt_check_graph": get_env_setting("COPY_PROMPT_CHECK_GRAPH", "true"),
                 "persistent_queue_restored_state": _env_enum(
                     "PERSISTENT_QUEUE_RESTORED_STATE",
                     _PERSISTENT_QUEUE_RESTORED_STATES,
@@ -784,6 +813,7 @@ async def export_debug_profile(request):
                 "persist_pause_state": get_env_setting("PERSIST_PAUSE_STATE", "false"),
                 "allow_process_management": get_env_setting("ALLOW_PROCESS_MANAGEMENT", "false"),
                 "enable_local_file_execution": get_env_setting("ENABLE_LOCAL_FILE_EXECUTION", "false"),
+                "enable_mobile_gallery": get_env_setting("ENABLE_MOBILE_GALLERY", "false"),
                 "enable_remote_access_monitor": get_env_setting("ENABLE_REMOTE_ACCESS_MONITOR", "true"),
                 "notify_remote_connections": get_env_setting("NOTIFY_REMOTE_CONNECTIONS", "true"),
                 "civitai_api_key_configured": bool(civitai_key),
@@ -813,5 +843,29 @@ try:
     install_network_monitor(prompt_server=PromptServer.instance, tray_manager=tray_manager)
 except Exception as _netmon_err:
     print(f"[SaturnNodes Network] Could not initialize remote connection monitor: {_netmon_err}")
+
+
+def _run_startup_state_cleanup():
+    """Background startup sweep to prune stale/excess entries from cycle & iterator state files."""
+    try:
+        user_dir = get_saturnnodes_user_dir()
+        targets = (
+            ("character_cycle_state.json", 2),
+            ("lora_loader_state.json", 4),
+            ("prompt_iterator_state.json", 4),
+        )
+        total_removed = 0
+        for filename, indent in targets:
+            total_removed += prune_state_file_on_disk(
+                os.path.join(user_dir, filename),
+                indent=indent,
+            )
+        if total_removed > 0:
+            print(f"[SaturnNodes] Startup cleanup pruned {total_removed} stale state entries.")
+    except Exception:
+        pass
+
+
+threading.Thread(target=_run_startup_state_cleanup, daemon=True, name="saturnnodes_state_cleanup").start()
 
 

@@ -153,7 +153,7 @@ class TestLocalRunner(unittest.TestCase):
             self.assertTrue(any("value with spaces" in x for x in cmd))
             self.assertIn("42", cmd)
         else:
-            self.assertIn("/bin/bash", cmd)
+            self.assertTrue(any(os.path.basename(x) == "bash" for x in cmd))
             self.assertIn("--arg1", cmd)
             self.assertIn("value with spaces", cmd)
 

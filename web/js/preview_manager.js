@@ -11,6 +11,7 @@ class PreviewManagerClass {
         this.seenDomPreviewSrcs = new Set();
         this.currentExecutingNodeId = null;
         this.previousUrl = null;
+        this._pendingRevokes = new Map();
         this._frameSeq = 0;
         this._latestAppliedSeq = 0;
     }
@@ -200,6 +201,17 @@ class PreviewManagerClass {
         });
     }
 
+    _scheduleRevoke(url, delayMs = 5000) {
+        if (!url || url === this.previousUrl) return;
+        if (this._pendingRevokes.has(url)) return;
+        const timer = setTimeout(() => {
+            this._pendingRevokes.delete(url);
+            if (url === this.previousUrl) return;
+            try { URL.revokeObjectURL(url); } catch (_) {}
+        }, delayMs);
+        this._pendingRevokes.set(url, timer);
+    }
+
     processBlob(blob, samplerId) {
         const seq = ++this._frameSeq;
         const url = URL.createObjectURL(blob);
@@ -213,13 +225,18 @@ class PreviewManagerClass {
                 return;
             }
             this._latestAppliedSeq = seq;
-            if (this.previousUrl) {
-                try { URL.revokeObjectURL(this.previousUrl); } catch (_) {}
-            }
+            const oldUrl = this.previousUrl;
             this.previousUrl = url;
 
             const id = samplerId !== null && samplerId !== undefined ? String(samplerId) : null;
             this.updatePreview(img, id);
+
+            // Defer revoking the superseded blob URL so async <img> consumers
+            // (PreviewLatentLive, Lightbox, etc.) finish rendering without
+            // hitting net::ERR_FILE_NOT_FOUND.
+            if (oldUrl && oldUrl !== url) {
+                this._scheduleRevoke(oldUrl);
+            }
         };
         img.onerror = cleanupUrl;
         img.onabort = cleanupUrl;

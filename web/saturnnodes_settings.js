@@ -77,7 +77,7 @@ async function postSaturnNodesSettings(bodyObj) {
 
 let isHydratingBackend = false;
 let _backendSettings = null;
-let _backendVersion = "2.7.0";
+let _backendVersion = "2.8.0";
 let _nativeAssetsEnabled = false;
 
 const _secretKeyState = {
@@ -107,8 +107,11 @@ const BACKEND_SETTING_MAP = {
     "SaturnNodes.⏸️ Pause Controls.04_ToolbarButtonUnpausedColor": "pause_button_unpaused_color",
     "SaturnNodes.⏸️ Pause Controls.05_ToolbarButtonPausedColor": "pause_button_paused_color",
     "SaturnNodes.⏸️ Pause Controls.06_EnableTrayIcon": "enable_tray_icon",
+    "SaturnNodes.⏸️ Pause Controls.06b_EnableQueueCounterTray": "enable_queue_counter_tray",
     "SaturnNodes.⏸️ Pause Controls.07_AllowProcessManagement": "enable_process_management",
     "SaturnNodes.🔄 Prompt Iterator.01_ClearOnLaunch": "clear_prompt_iterator_on_launch",
+    "SaturnNodes.📋 Prompt Actions.03_CheckParametersMetadata": "copy_prompt_check_parameters",
+    "SaturnNodes.📋 Prompt Actions.04_CheckWorkflowPromptGraph": "copy_prompt_check_graph",
     "SaturnNodes.💾 Persistent Queue.01_EnablePersistentQueue": "enable_persistent_queue",
     "SaturnNodes.💾 Persistent Queue.02_RecoveryLaunchState": "persistent_queue_restored_state",
     "SaturnNodes.💾 Persistent Queue.03_MaxRestoreRetries": "persistent_queue_max_retries",
@@ -116,6 +119,7 @@ const BACKEND_SETTING_MAP = {
     "SaturnNodes.🖼️ Assets Restore.02_RestoredAssetsCount": "restore_assets_count",
     "SaturnNodes.🖼️ Assets Restore.03_RestoreAssetsRecursive": "restore_assets_recursive",
     "SaturnNodes.🖼️ Assets Restore.04_ShowRestoredGenerationTime": "show_restored_generation_time",
+    "SaturnNodes.📱 Mobile Gallery.01_EnableMobileGallery": "enable_mobile_gallery",
     "SaturnNodes.🛡️ Security.01_AllowLocalFileExecution": "enable_local_file_execution",
     "SaturnNodes.🛡️ Security.02_MonitorRemoteConnections": "enable_remote_access_monitor",
     "SaturnNodes.🛡️ Security.03_NotifyRemoteConnections": "notify_remote_connections"
@@ -1535,6 +1539,16 @@ app.registerExtension({
             }
         });
 
+        app.ui.settings.addSetting({
+            id: "SaturnNodes.👁️ Live Preview.04_ShowIntermediateDecodedImages",
+            category: ["SaturnNodes", "👁️ Live Preview", "Show Intermediate Decoded Images"],
+            sortOrder: 9960,
+            name: "Show Intermediate Decoded Images",
+            type: "boolean",
+            defaultValue: false,
+            tooltip: "Off (default): only display the final saved output image (matching the Assets pane) after the run completes, keeping live latents visible during multi-stage workflows and ignoring temporary PreviewImage nodes. On: also display intermediate decoded images on the dock as each stage finishes."
+        });
+
         // =========================================================================
         // 4. GROUP: ⏸️ Pause Controls (sortOrder 9000..8900)
         // =========================================================================
@@ -1638,15 +1652,29 @@ app.registerExtension({
 
         app.ui.settings.addSetting({
             id: "SaturnNodes.⏸️ Pause Controls.06_EnableTrayIcon",
-            category: ["SaturnNodes", "⏸️ Pause Controls", "Enable System Tray Icon"],
+            category: ["SaturnNodes", "⏸️ Pause Controls", "Enable System Tray Icon (Pause Controls)"],
             sortOrder: 8940,
-            name: "Enable System Tray Icon",
+            name: "Enable System Tray Icon (Pause Controls)",
             type: "boolean",
             defaultValue: false,
-            tooltip: "Displays an OS system tray icon with real-time queue status colors and outside-browser queue controls.",
+            tooltip: "Displays an OS system tray icon with real-time queue status colors and outside-browser Pause/Continue controls. Independent from the Stealth Queue Counter tray icon.",
             onChange(value, oldValue) {
                 if (oldValue === undefined || isHydratingBackend) return;
                 postSaturnNodesSettings({ enable_tray_icon: value ? "true" : "false" });
+            }
+        });
+
+        app.ui.settings.addSetting({
+            id: "SaturnNodes.⏸️ Pause Controls.06b_EnableQueueCounterTray",
+            category: ["SaturnNodes", "⏸️ Pause Controls", "Enable Stealth Queue Counter Tray Icon"],
+            sortOrder: 8935,
+            name: "Enable Stealth Queue Counter Tray Icon",
+            type: "boolean",
+            defaultValue: false,
+            tooltip: "Displays a separate, minimal OS system tray icon showing only the remaining task count (running + queued) on a transparent background. Clicking opens nothing and no tooltip or menu is shown. Independent from the Pause Controls tray icon.",
+            onChange(value, oldValue) {
+                if (oldValue === undefined || isHydratingBackend) return;
+                postSaturnNodesSettings({ enable_queue_counter_tray: value ? "true" : "false" });
             }
         });
 
@@ -1710,7 +1738,23 @@ app.registerExtension({
             name: "Show Batch Queue 1D Lines",
             type: "boolean",
             defaultValue: true,
-            tooltip: "Renders 1D git-graph style colored lines indicating batch groupings and contiguous segments on queued items."
+            tooltip: "Renders 1D git-graph style colored lines along multi-item queued batches.",
+            onChange() {
+                window.dispatchEvent(new CustomEvent("saturnnodes_batch_settings_changed"));
+            }
+        });
+
+        app.ui.settings.addSetting({
+            id: "SaturnNodes.🎨 Batch Queue.01b_ShowBatchCounter",
+            category: ["SaturnNodes", "🧬 Batch Queue", "Show Batch Queue Item Counter"],
+            sortOrder: 6995,
+            name: "Show Batch Queue Item Counter",
+            type: "boolean",
+            defaultValue: true,
+            tooltip: "Displays a compact inline batch counter (● i/N) next to timestamps on multi-item queued and completed batches.",
+            onChange() {
+                window.dispatchEvent(new CustomEvent("saturnnodes_batch_settings_changed"));
+            }
         });
 
         app.ui.settings.addSetting({
@@ -1730,7 +1774,17 @@ app.registerExtension({
             name: "Tab-Safe Click-Time Batch Submission",
             type: "boolean",
             defaultValue: false,
-            tooltip: "Snapshots the workflow once the instant you click Run for multi-item batches (x10, x100) and submits all items directly from that frozen snapshot (stepping randomize/increment/decrement seeds per item). Lets you switch workflow tabs or edit the canvas immediately without ComfyUI aborting the remaining items."
+            tooltip: "Snapshots the workflow once the instant you click Run for multi-item batches (x10, x100) and submits all items directly from that frozen snapshot (stepping randomize/increment/decrement seeds per item, including inside subgraphs). Lets you switch workflow tabs or edit the canvas immediately without ComfyUI aborting the remaining items."
+        });
+
+        app.ui.settings.addSetting({
+            id: "SaturnNodes.🎨 Batch Queue.04_LockWorkflowSwitchDuringBatch",
+            category: ["SaturnNodes", "🧬 Batch Queue", "Block Tab Switch While Queuing Non-Tab-Safe Batch"],
+            sortOrder: 6970,
+            name: "Block Tab Switch While Queuing Non-Tab-Safe Batch",
+            type: "boolean",
+            defaultValue: false,
+            tooltip: "When Tab-Safe Click-Time Batch Submission is disabled and a multi-item batch is actively being queued, blocks clicks on workflow tabs and shows a warning toast until submission completes so ComfyUI cannot abort the remaining items."
         });
 
         // =========================================================================
@@ -1755,6 +1809,34 @@ app.registerExtension({
             type: "boolean",
             defaultValue: true,
             tooltip: "Adds '📋 Copy Prompt' to node right-click context menus."
+        });
+
+        app.ui.settings.addSetting({
+            id: "SaturnNodes.📋 Prompt Actions.03_CheckParametersMetadata",
+            category: ["SaturnNodes", "📋 Prompt Actions", "Read Image Parameters Metadata"],
+            sortOrder: 5980,
+            name: "Read Image Parameters Metadata",
+            type: "boolean",
+            defaultValue: true,
+            tooltip: "When enabled, Copy Prompt checks runtime A1111 / Image Saver 'parameters' (and EXIF UserComment) metadata first. Recommended for batch/iterator workflows where Image Saver stores the exact prompt used.",
+            onChange(value, oldValue) {
+                if (oldValue === undefined || isHydratingBackend) return;
+                postSaturnNodesSettings({ copy_prompt_check_parameters: value ? "true" : "false" });
+            }
+        });
+
+        app.ui.settings.addSetting({
+            id: "SaturnNodes.📋 Prompt Actions.04_CheckWorkflowPromptGraph",
+            category: ["SaturnNodes", "📋 Prompt Actions", "Read Workflow Prompt Graph"],
+            sortOrder: 5970,
+            name: "Read Workflow Prompt Graph",
+            type: "boolean",
+            defaultValue: true,
+            tooltip: "When enabled, Copy Prompt falls back to tracing the embedded ComfyUI API prompt graph if no parameters metadata was found (or if reading parameters is disabled).",
+            onChange(value, oldValue) {
+                if (oldValue === undefined || isHydratingBackend) return;
+                postSaturnNodesSettings({ copy_prompt_check_graph: value ? "true" : "false" });
+            }
         });
 
         // =========================================================================
@@ -1900,7 +1982,40 @@ app.registerExtension({
         });
 
         // =========================================================================
-        // 10. GROUP: 🛡️ Security (sortOrder 3000..2900)
+        // 10. GROUP: 📱 Mobile Gallery (sortOrder 3500..3400)
+        // =========================================================================
+
+        app.ui.settings.addSetting({
+            id: "SaturnNodes.📱 Mobile Gallery.01_EnableMobileGallery",
+            category: ["SaturnNodes", "📱 Mobile Gallery", "Enable Mobile Gallery"],
+            sortOrder: 3500,
+            name: "Enable Mobile Gallery",
+            type: "boolean",
+            defaultValue: false,
+            tooltip: "Enables the self-contained Mobile Output Gallery & Queue Status PWA at /saturnnodes/mobile (disabled by default for security). Requires pairing via QR code or token link on non-localhost devices.",
+            onChange(value, oldValue) {
+                if (oldValue === undefined || isHydratingBackend) return;
+                postSaturnNodesSettings({ enable_mobile_gallery: value ? "true" : "false" });
+            }
+        });
+
+        const renderMobilePairingBtn = renderSettingButton("📱 Pair Phone (QR / Link)", "Opening...", null, () => {
+            window.dispatchEvent(new CustomEvent("saturnnodes:open-mobile-pairing"));
+            return false;
+        });
+
+        app.ui.settings.addSetting({
+            id: "SaturnNodes.📱 Mobile Gallery.02_MobilePairingModal",
+            category: ["SaturnNodes", "📱 Mobile Gallery", "Pair Phone (QR / Link)"],
+            sortOrder: 3490,
+            name: "Pair Phone (QR / Link)",
+            type: renderMobilePairingBtn,
+            defaultValue: "",
+            tooltip: "Opens the local-only QR code pairing modal with LAN exposure status, copyable pairing link, local preview, and token regeneration."
+        });
+
+        // =========================================================================
+        // 11. GROUP: 🛡️ Security (sortOrder 3000..2900)
         // =========================================================================
 
         app.ui.settings.addSetting({

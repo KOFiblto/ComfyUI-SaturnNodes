@@ -17,15 +17,14 @@ You have two pause modes, accessible by clicking the small dropdown arrow next t
 1. **Pause (Finish)**: This will let your currently generating workflow finish completely, but it will intercept and hold any subsequent workflows in the queue until you click Continue.
 2. **Pause (Instant)**: This tells ComfyUI to freeze *immediately* before executing the next node in your active workflow. You can resume precisely from where you left off later without losing progress!
 
-### The System Tray Icon (Outside-Browser Queue Control)
-Want to check your queue status or pause/resume generations while working in other apps (Photoshop, Blender, games) without opening ComfyUI in your browser?
-1. Open ComfyUI Settings (⚙️ gear icon) and enable **`Enable System Tray Icon`** (search for `SaturnNodes` in the settings search box, or set `ENABLE_TRAY_ICON=true` in `ComfyUI/user/default/SaturnNodes/.env`).
-2. SaturnNodes will spawn an OS system tray icon in your Windows/macOS/Linux taskbar notification area:
+### The System Tray Icons (Outside-Browser Queue Control & Stealth Counter)
+Want to check your queue status or pause/resume generations while working in other apps (Photoshop, Blender, games) without opening ComfyUI in your browser? SaturnNodes provides two completely independent OS system tray icons (both off by default, and both pinned cleanly across Windows 11 restarts via fixed Win32 GUIDs):
+1. **Pause Controls Tray Icon**: Open ComfyUI Settings (⚙️ gear icon) and enable **`Enable System Tray Icon (Pause Controls)`** (or set `ENABLE_TRAY_ICON=true` in `ComfyUI/user/default/SaturnNodes/.env`):
    - **Green Icon (❚❚)**: Indicates ComfyUI queue is actively running.
    - **Orange Icon (▶)**: Indicates ComfyUI queue is paused and waiting for you to continue.
    - **Orange Icon (❚❚)**: Indicates ComfyUI is in the middle of a generation and will pause as soon as the active workflow/node finishes.
-3. Left-click the tray icon to quickly toggle between **Pause** and **Continue**.
-4. Right-click the tray icon to choose explicit actions: **Pause (Finish)**, **Pause (Instant)**, **Continue / Resume**, switch default pause modes, or quickly **Open ComfyUI in Browser**.
+   - Left-click to quickly toggle between **Pause** and **Continue**, or right-click for explicit actions (**Pause (Finish)**, **Pause (Instant)**, **Resume Queue**).
+2. **Stealth Queue Counter Tray Icon**: Enable **`Enable Stealth Queue Counter Tray Icon`** (or set `ENABLE_QUEUE_COUNTER_TRAY=true` in `.env`) to display only the remaining task count (`running + queued`, e.g. `4`) over a transparent background. Clicking or hovering opens nothing and reveals nothing about ComfyUI, and it can be enabled with or without the Pause Controls tray icon.
 
 ### The 1D Git-Graph Batch Queue Visualizer
 SaturnNodes automatically tracks which workflows are submitted together as a batch (whether through "Batch count" or sequential submission) and renders a clean, purely graphical 1D git-graph line directly to the left of your queued items in the queue list:
@@ -57,7 +56,7 @@ In ComfyUI installs without the native SQLite Assets DB enabled (e.g. standard g
 
 ### Image Overlay Actions & Prompt Bookmarks
 Hovering over any image in the ComfyUI Assets / History pane or preview nodes provides quick actions directly on the card:
-- **📋 Copy Prompt**: Instantly copies the positive prompt text/graph to your clipboard (also available in right-click context menus).
+- **📋 Copy Prompt**: Instantly copies the positive prompt text/graph to your clipboard (also available in right-click context menus). Under Settings → `📋 Prompt Actions`, you can toggle **`Read Image Parameters Metadata`** (`COPY_PROMPT_CHECK_PARAMETERS`) and **`Read Workflow Prompt Graph`** (`COPY_PROMPT_CHECK_GRAPH`) independently (both on by default, with runtime `parameters` checked first).
 - **🔖 Save to Prompt Bookmarks**: One-click saves prompt text straight into your Prompt Bookmarks list with robust SVG bookmark iconography.
 
 ---
@@ -141,5 +140,6 @@ Click the standard ComfyUI Settings gear ⚙️ and search for `SaturnNodes` to 
 - Adjust the default boot behavior for the Persistent Queue (e.g., forcing ComfyUI to always boot in a Paused state), retry limits for failed queue restores, and whether the last manual pause state survives a restart.
 - Restore nested output folders into legacy `PromptQueue.history` (automatically skipped when ComfyUI's native SQLite Assets DB is active), show recorded generation times on restored assets, and trigger **Restore Now** without restarting.
 - Enable the floating Live Latent dock, drag-resize the queue overlay, and disable/unregister individual SaturnNodes on next restart under **Node Management**.
+- Pair a phone to the opt-in **Mobile Gallery** PWA (Settings → `📱 Mobile Gallery`): enable the toggle, launch ComfyUI with `--listen 0.0.0.0` if accessing over LAN, scan the locally generated QR code, and tap *Add to Home Screen* on iOS Safari or Android Chrome for fullscreen live queue status, infinite-scroll output browsing, swipeable lightbox, prompt copying, and downloads.
 
 > **Cross-Platform Note**: All of the visual nodes, pause features, and OS notifications are fully compatible with Windows, macOS, and Linux, and seamlessly adapt to both the modern ComfyUI V2 interface and the classic LiteGraph UI!

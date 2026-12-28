@@ -464,6 +464,7 @@ Configure options directly under ComfyUI Settings (⚙ gear icon):
 - **`Floating Dock Max Width`** (`slider`, *Default: 280*, 1px steps): Maximum dock width box in pixels (100–2000). Drag the dock's top-left corner to set a free-form width×height box; the dragged dimensions are saved back into this setting, and the dock then snaps to the exact latent aspect ratio without distortion.
 - **`Floating Dock Max Height`** (`slider`, *Default: 280*, 1px steps): Maximum dock height box in pixels (100–2000). Drag the dock's top-left corner to set a free-form width×height box; the dragged dimensions are saved back into this setting, and the dock then snaps to the exact latent aspect ratio without distortion.
 - **`Dock Mode when Idle`** (`combo`, *Default: `Auto-Hide`*): Chooses what the floating dock does between runs. `Auto-Hide` hides it while idle and reveals it on the first fresh latent. `Keep Dock Visible` leaves it on screen at all times. `View Image` keeps the last latent visible, then swaps to the decoded final output image once it is written and keeps showing it until the next run's first latent. At startup both `Auto-Hide` and `View Image` keep the dock hidden until the first latent arrives.
+- **`Show Intermediate Decoded Images`** (`boolean`, *Default: false*): Off (default) only displays the final saved output image (matching the Assets pane) after the run completes, keeping live latents visible during multi-stage workflows and ignoring temporary `PreviewImage` nodes. On also displays intermediate decoded images on the dock as each stage finishes.
 </details>
 
 <details>
@@ -478,6 +479,8 @@ Configure options directly under ComfyUI Settings (⚙ gear icon):
 
 - **`Show "Copy Prompt" Button on Images`** (`boolean`, *Default: true*): Shows the 📋 "Copy Prompt" overlay action button when hovering over generated images in the Assets / History pane and preview nodes.
 - **`Show Right-Click "Copy Prompt" Menu Action`** (`boolean`, *Default: true*): Adds "📋 Copy Prompt" to node right-click context menus.
+- **`Read Image Parameters Metadata`** (`boolean`, *Default: true*, `.env: COPY_PROMPT_CHECK_PARAMETERS`): Reads runtime A1111 / Image Saver `parameters` (and EXIF `UserComment`) metadata first — ideal for batch/iterator workflows where `Image Saver` records the exact single prompt generated.
+- **`Read Workflow Prompt Graph`** (`boolean`, *Default: true*, `.env: COPY_PROMPT_CHECK_GRAPH`): Falls back to tracing the embedded ComfyUI API `prompt` graph when no parameters metadata is present (or when reading parameters is disabled).
 </details>
 
 <details>
@@ -489,7 +492,8 @@ Configure options directly under ComfyUI Settings (⚙ gear icon):
 - **`Enable Top Toolbar Button`** (`boolean`, *Default: true*): Toggle top action bar Pause & Continue button group ON/OFF.
 - **`Toolbar Button Unpaused Color`** (`color`, *Default: `#16a34a`*): Native color picker for the unpaused/running toolbar button and System Tray icon.
 - **`Toolbar Button Paused Color`** (`color`, *Default: `#ea580c`*): Native color picker for the paused toolbar button and System Tray icon.
-- **`Enable System Tray Icon`** (`boolean`, *Default: false*): Displays an OS system tray icon with real-time queue status colors and outside-browser controls.
+- **`Enable System Tray Icon (Pause Controls)`** (`boolean`, *Default: false*): Displays an OS system tray icon with real-time queue status colors and outside-browser Pause/Continue controls. On Windows 11, uses a fixed Win32 GUID so pinned taskbar placement persists across restarts. Independent from the Stealth Queue Counter tray icon.
+- **`Enable Stealth Queue Counter Tray Icon`** (`boolean`, *Default: false*): Displays a separate, minimal OS system tray icon showing only the live remaining task count (`running + queued`) on a transparent background with no menu, no click action, and no ComfyUI tooltip. Uses its own fixed Win32 GUID so it stays pinned independently on the Windows 11 taskbar.
 </details>
 
 <details>
@@ -519,13 +523,24 @@ Configure options directly under ComfyUI Settings (⚙ gear icon):
 <details>
 <summary><b>🧬 Batch Queue</b></summary>
 
-- **`Show Batch Queue 1D Lines`** (`boolean`, *Default: true*): Renders a 1D git-graph style colored line on the left side of queued items in the queue list.
+- **`Show Batch Queue 1D Lines`** (`boolean`, *Default: true*): Renders a 1D git-graph style colored line on the left side of queued items in the queue list and a compact inline batch counter (`● i/N`, color dot + split-weight index/total) next to timestamps on multi-item batches.
   - **36 Cycling Colors:** Every queued batch is assigned a vibrant, high-contrast color from a 36-color sequence.
   - **Clean 1D Line:** The first item starts with a top curve (`┌`), middle items are straight lines (`│`), and the last item ends with a bottom curve (`└`). Standalone 1-item batches are rounded at both ends (`(`).
   - **In-between Infiltration Detection:** If a different prompt is queued in-between items of a batch, the interrupted batch maintains its open line ends without false curves, while the inserted item is highlighted with its own bracket.
   - **Works Standalone or with PersistentQueue:** Operates client-side via `localStorage` when standalone, and syncs with `PersistentQueue` to retain batch relationships after server restarts.
 - **`Batch Graph Snapshot Guard`** (`boolean`, *Default: true*): Snapshots prompt text, LoRA selections and node inputs when you click Queue (including batches queued behind an in-flight submission), ensuring later canvas edits do not mutate queued prompts. Random seeds continue to randomize.
-- **`Tab-Safe Click-Time Batch Submission`** (`boolean`, *Default: false*): Snapshots the workflow once the instant you click Run for multi-item batches (`×10`, `×100`) and submits every item directly from that frozen snapshot (stepping `randomize`/`increment`/`decrement` seeds per item), so you can switch workflow tabs or edit the canvas immediately without ComfyUI aborting the remaining items.
+- **`Tab-Safe Click-Time Batch Submission`** (`boolean`, *Default: false*): Snapshots the workflow once the instant you click Run for multi-item batches (`×10`, `×100`) and submits every item directly from that frozen snapshot (stepping `randomize`/`increment`/`decrement` seeds per item, including inside subgraphs), so you can switch workflow tabs or edit the canvas immediately without ComfyUI aborting the remaining items.
+- **`Block Tab Switch While Queuing Non-Tab-Safe Batch`** (`boolean`, *Default: false*): When Tab-Safe submission is disabled and a multi-item batch is actively submitting, blocks workflow tab clicks with a warning toast until submission finishes. A live floating progress pill (`Queuing batch X / Y`) always shows when it is safe to switch tabs.
+</details>
+
+<details>
+<summary><b>📱 Mobile Gallery</b></summary>
+
+- **`Enable Mobile Gallery`** (`boolean`, *Default: false*): Opt-in toggle for the self-contained Mobile Output Gallery & Queue Status PWA served at `/saturnnodes/mobile`. Disabled by default for security.
+- **`Pair Phone (QR / Link)`** (*Button: `📱 Pair Phone (QR / Link)`*): Opens a local-only pairing modal displaying:
+  - LAN exposure status (warns if ComfyUI is bound to `127.0.0.1` instead of `--listen 0.0.0.0`).
+  - A 100% locally generated SVG QR code (zero external CDNs or APIs) plus IP selector if multiple LAN IPv4 addresses exist.
+  - Copyable pairing URL, **Open Local Preview** button, and **Regenerate Token (Disconnect All Phones)** button (immediately revoking all previously paired devices).
 </details>
 
 <details>
@@ -552,7 +567,8 @@ Configure options directly under ComfyUI Settings (⚙ gear icon):
 For the comprehensive engineering standard, threat model, and review precedents enforced by the ComfyUI-Manager maintainers, see the full **[ComfyUI Custom Node Security & Compliance Rulebook](SECURITY_AUDIT_PLAYBOOK.md)**.
 
 - **Local Runner Sandbox & Operator Authorization Gate:** The `Run Local File` node enforces single-use interactive operator authorization (`⚡ Authorize Run (5 min)`), strictly confines execution to `ComfyUI/scripts/`, never uses `shell=True`, terminates whole process trees on timeout or cancellation, and **never persists authorization inside workflow JSON or image metadata**.
-- **CSRF Defense & Fetch Metadata Validation:** All administrative endpoints (`/saturnnodes/settings`, `/saturnnodes/power/*`, `/saturnnodes/local_runner/*`, `/saturnnodes/scrapes/clear`, `/saturnnodes/pause_queue/*`, `/saturnnodes/persistent_queue/*`, `/saturnnodes/character_presets/*`, `/saturnnodes/folder_lora_loader/*`, `/saturnnodes/network/*`, `/saturnnodes/disabled_nodes`, `/saturnnodes/batch_queue/*`, `/saturnnodes/assets/*`, `/saturnnodes/prompt_iterator/*`, `/saturnnodes/auth/token`, `/saturnnodes/debug/export`) enforce loopback checks, `Sec-Fetch-Site` header checks (blocking cross-site requests from visited web pages), and cryptographic per-session `X-SaturnNodes-CSRF-Token` headers.
+- **CSRF Defense & Fetch Metadata Validation:** All administrative endpoints (`/saturnnodes/settings`, `/saturnnodes/power/*`, `/saturnnodes/local_runner/*`, `/saturnnodes/scrapes/clear`, `/saturnnodes/pause_queue/*`, `/saturnnodes/persistent_queue/*`, `/saturnnodes/character_presets/*`, `/saturnnodes/folder_lora_loader/*`, `/saturnnodes/network/*`, `/saturnnodes/mobile/pairing_info`, `/saturnnodes/mobile/regenerate_token`, `/saturnnodes/disabled_nodes`, `/saturnnodes/batch_queue/*`, `/saturnnodes/assets/*`, `/saturnnodes/prompt_iterator/*`, `/saturnnodes/auth/token`, `/saturnnodes/debug/export`) enforce loopback checks, `Sec-Fetch-Site` header checks (blocking cross-site requests from visited web pages), and cryptographic per-session `X-SaturnNodes-CSRF-Token` headers.
+- **Mobile Output Gallery Opt-In & Signed Sessions:** Disabled by default (`ENABLE_MOBILE_GALLERY=false`). Non-localhost devices must pair via a 32-char URL-safe token (`hmac.compare_digest`), which exchanges for an HMAC-SHA256 signed `HttpOnly; SameSite=Lax` cookie (`saturn_mobile_session`) and immediately redirects to strip the token from the URL bar. All thumbnail, image, and prompt routes are strictly confined to ComfyUI's `output/` directory. Rotating the token invalidates both the token and signing secret immediately.
 - **Two-Step Ephemeral Ticket Handshake for Power Actions:** Process restart and shutdown controls are disabled by default (`ALLOW_PROCESS_MANAGEMENT=false`), require CSRF authentication, and execute only after a single-use 30-second ephemeral ticket confirmation handshake.
 - **Universal Loopback Protection:** All administrative and queue endpoints strictly verify loopback origin (`127.0.0.1` / `::1`), rejecting external network requests with `403 Forbidden`.
 - **Directory Traversal Protection:** Image loading and thumbnail routes are strictly confined to ComfyUI `input`, `output`, and `temp` directories with traversal guards.

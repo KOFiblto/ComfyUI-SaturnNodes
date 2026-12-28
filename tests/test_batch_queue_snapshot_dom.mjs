@@ -25,14 +25,30 @@ class FakeStyleElement {
     constructor() {
         this.textContent = "";
         this.id = "";
+        this.className = "";
         this.children = [];
+        this._classes = new Set();
+        this._attrs = new Map();
     }
+    get classList() {
+        const el = this;
+        return {
+            add(...names) { names.forEach(n => n && el._classes.add(String(n))); el.className = [...el._classes].join(" "); },
+            remove(...names) { names.forEach(n => el._classes.delete(String(n))); el.className = [...el._classes].join(" "); },
+            contains(name) { return el._classes.has(String(name)); },
+        };
+    }
+    setAttribute(k, v) { this._attrs.set(String(k), String(v)); }
+    getAttribute(k) { return this._attrs.get(String(k)) ?? null; }
     remove() {}
     appendChild(child) {
         this.children.push(child);
         return child;
     }
-    querySelector() {
+    querySelector(sel) {
+        if (sel === ".saturnnodes-pill-text") {
+            return this.children.find(c => c.className === "saturnnodes-pill-text") || null;
+        }
         return null;
     }
     querySelectorAll() {
@@ -40,11 +56,20 @@ class FakeStyleElement {
     }
 }
 
+const docListeners = new Map();
 const document = {
     body: new FakeStyleElement(),
     head: new FakeStyleElement(),
-    getElementById() {
-        return null;
+    getElementById(id) {
+        const search = (node) => {
+            if (node.id === id) return node;
+            for (const c of node.children || []) {
+                const found = search(c);
+                if (found) return found;
+            }
+            return null;
+        };
+        return search(this.head) || search(this.body);
     },
     createElement() {
         return new FakeStyleElement();
@@ -54,6 +79,15 @@ const document = {
     },
     querySelectorAll() {
         return [];
+    },
+    addEventListener(type, fn, capture) {
+        if (!docListeners.has(type)) docListeners.set(type, []);
+        docListeners.get(type).push({ fn, capture: Boolean(capture) });
+    },
+    dispatchEvent(event) {
+        for (const entry of docListeners.get(event.type) || []) {
+            entry.fn(event);
+        }
     },
 };
 
@@ -101,6 +135,8 @@ async function graphToPrompt() {
 }
 
 let tabSafeEnabled = false;
+let lockSwitchEnabled = false;
+const toastCalls = [];
 let origQueuePromptCalls = 0;
 const apiQueuePromptArgs = [];
 async function apiQueuePrompt(number, prompt, options) {
@@ -144,11 +180,17 @@ const app = {
                 if (id === "SaturnNodes.🎨 Batch Queue.03_TabSafeBatchSubmission") {
                     return tabSafeEnabled;
                 }
+                if (id === "SaturnNodes.🎨 Batch Queue.04_LockWorkflowSwitchDuringBatch") {
+                    return lockSwitchEnabled;
+                }
                 if (id === "SaturnNodes.🎨 Batch Queue.01_ShowBatchLines" || id === "SaturnNodes.🎨 Batch Queue.02_SnapshotGuard") {
                     return true;
                 }
                 return undefined;
             },
+        },
+        toast: {
+            add: (msg) => toastCalls.push(msg),
         },
     },
     registerExtension(candidate) {
@@ -362,5 +404,133 @@ await resolveNext();
 await resolveNext();
 await partialRun;
 assert.equal(origQueuePromptCalls, 1, "partial queueNodeIds must delegate to native queuePrompt");
+
+// --- Scenario 6: Live Batch Progress Pill & Tab-Switch Guard ----------------
+const getPillText = () => {
+    const pill = document.getElementById("saturnnodes-batch-progress-pill");
+    return pill?.querySelector(".saturnnodes-pill-text")?.textContent || "";
+};
+const getPill = () => document.getElementById("saturnnodes-batch-progress-pill");
+
+// 6a. Tab-safe mode shows live progress and marks safe to switch
+tabSafeEnabled = true;
+lockSwitchEnabled = true;
+submissions.length = 0;
+toastCalls.length = 0;
+const tsProgressRun = app.queuePrompt(0, 2, { intent: "run" });
+await flush();
+assert.ok(getPillText().includes("0 / 2"), `expected initial progress, got: ${getPillText()}`);
+assert.ok(getPillText().includes("tab-safe"), `expected tab-safe label, got: ${getPillText()}`);
+
+// Tab clicks must NOT be blocked when tab-safe mode is active
+let tsPrevented = false;
+document.dispatchEvent({
+    type: "click",
+    target: { closest: (sel) => sel.includes("workflow-tab") ? {} : null },
+    preventDefault() { tsPrevented = true; },
+    stopPropagation() {},
+    stopImmediatePropagation() {},
+});
+assert.equal(tsPrevented, false, "tab click must NOT be blocked during tab-safe batch");
+
+await resolveNext();
+assert.ok(getPillText().includes("1 / 2"), `expected 1 / 2 progress, got: ${getPillText()}`);
+await resolveNext();
+await tsProgressRun;
+await flush();
+assert.ok(getPillText().includes("Batch queued (2/2)"), `expected completion text, got: ${getPillText()}`);
+assert.ok(getPillText().includes("safe to switch"), `expected safe-to-switch text, got: ${getPillText()}`);
+assert.ok(getPill().classList.contains("saturnnodes-pill-safe"), "completed pill should use safe style");
+
+// 6b. Native mode (Tab-Safe OFF) warns "wait before switching" & optional lock blocks tab click
+tabSafeEnabled = false;
+lockSwitchEnabled = true;
+submissions.length = 0;
+toastCalls.length = 0;
+const nativeProgressRun = app.queuePrompt(0, 2, { intent: "run" });
+await flush();
+assert.ok(getPillText().includes("wait before switching"), `expected native warning text, got: ${getPillText()}`);
+assert.ok(getPill().classList.contains("saturnnodes-pill-warn"), "active native pill should use warn style");
+
+let nativePrevented = false;
+document.dispatchEvent({
+    type: "click",
+    target: { closest: (sel) => sel.includes("workflow-tab") ? {} : null },
+    preventDefault() { nativePrevented = true; },
+    stopPropagation() {},
+    stopImmediatePropagation() {},
+});
+assert.equal(nativePrevented, true, "tab click must be blocked when LockWorkflowSwitchDuringBatch is enabled during native batch");
+assert.equal(toastCalls.length, 1, "blocked tab click must show a warning toast");
+
+await resolveNext();
+assert.ok(getPillText().includes("1 / 2"), `expected native 1 / 2 progress, got: ${getPillText()}`);
+await resolveNext();
+await nativeProgressRun;
+await flush();
+assert.ok(getPillText().includes("Batch queued (2/2) — safe to switch"), `expected native done text, got: ${getPillText()}`);
+
+// Once idle, tab clicks must NOT be blocked
+let idlePrevented = false;
+document.dispatchEvent({
+    type: "click",
+    target: { closest: (sel) => sel.includes("workflow-tab") ? {} : null },
+    preventDefault() { idlePrevented = true; },
+    stopPropagation() {},
+    stopImmediatePropagation() {},
+});
+assert.equal(idlePrevented, false, "tab click must NOT be blocked when idle");
+
+// 6c. Subgraph Map-based seed stepping in Tab-Safe mode
+tabSafeEnabled = true;
+submissions.length = 0;
+const sgUuid = "sg-uuid-sampler";
+const origGraph = app.graph;
+const origGraphToPrompt = app.graphToPrompt;
+app.graph = {
+    _nodes: [{ id: 5, type: sgUuid, widgets: [] }],
+    subgraphs: new Map([
+        [sgUuid, {
+            _nodes: [{
+                id: 34,
+                type: "KSampler",
+                widgets: [
+                    { name: "seed", value: 100 },
+                    { name: "control_after_generate", value: "increment" },
+                ],
+            }],
+        }],
+    ]),
+    getNodeById: () => null,
+};
+app.graphToPrompt = async () => ({
+    output: {
+        "5:34": { inputs: { seed: 100 } },
+    },
+    workflow: { nodes: [] },
+});
+const sgBatch = app.queuePrompt(0, 3, { intent: "run" });
+await flush();
+await resolveNext();
+await resolveNext();
+await resolveNext();
+await sgBatch;
+await flush();
+assert.equal(submissions[0].output["5:34"].inputs.seed, 100, "subgraph seed step 0 must stay 100");
+assert.equal(submissions[1].output["5:34"].inputs.seed, 101, "subgraph seed step 1 must increment to 101");
+assert.equal(submissions[2].output["5:34"].inputs.seed, 102, "subgraph seed step 2 must increment to 102");
+app.graph = origGraph;
+app.graphToPrompt = origGraphToPrompt;
+
+// 6d. Error path updates pill to stopped state
+const origApiQP = api.queuePrompt;
+api.queuePrompt = async () => { throw new Error("Server busy"); };
+const errRun = app.queuePrompt(0, 2, { intent: "run" });
+await flush();
+await errRun;
+await flush();
+assert.ok(getPillText().includes("Batch stopped (0/2)"), `expected stopped pill text, got: ${getPillText()}`);
+assert.ok(getPill().classList.contains("saturnnodes-pill-error"), "error pill should use error style");
+api.queuePrompt = origApiQP;
 
 console.log("batch queue click-time snapshot DOM test passed");

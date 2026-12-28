@@ -57,6 +57,7 @@ ComfyUI-SaturnNodes/
 │   ├── local_runner.py        # Confined local script execution node & authorization routes
 │   ├── lora_finder.py         # Text-based prompt LoRA scanner & patcher
 │   ├── lora_loader.py         # Folder & visual LoRA loaders + Civitai/TMDB scrapers
+│   ├── mobile_gallery.py      # Opt-in Mobile Output Gallery & Queue Status PWA backend
 │   ├── network_monitor.py     # Non-localhost connection logger & loopback-only alert middleware
 │   ├── preview_latent.py      # Live latent WebSocket preview node
 │   ├── prompt_counter.py      # Multiline prompt counter node
@@ -88,6 +89,7 @@ ComfyUI-SaturnNodes/
 │       ├── graph_utils.js     # Shared node-class, subgraph lookup, screen key & settings helpers
 │       ├── live_dom.js        # Safe DOM element lookup helpers
 │       ├── local_runner.js
+│       ├── mobile_gallery_qr.js # Local pure-JS QR code encoder & mobile pairing modal
 │       ├── network_monitor.js # Remote connections alert toast & log viewer modal
 │       ├── power_sidebar.js
 │       ├── preview_aspect_ratio.js

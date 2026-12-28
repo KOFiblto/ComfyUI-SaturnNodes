@@ -340,4 +340,132 @@ assert.match(
     "reused card must repaint with the new job's safe batch color"
 );
 
+// ---------------------------------------------------------------------------
+// Option 3J inline batch counter next to timestamp on multi-item batches.
+// ---------------------------------------------------------------------------
+function makeV2JobCard(promptId, { running = false, queuedSpinner = false, timestamp = "19:29:46" } = {}) {
+    const card = document.createElement("div");
+    card.setAttribute("data-job-id", promptId);
+    if (queuedSpinner) {
+        // Real ComfyUI queued card has a spinner icon with text-muted-foreground BEFORE the text column!
+        const iconWrap = document.createElement("div");
+        iconWrap.className = "relative z-1 flex size-8 shrink-0 items-center justify-center overflow-hidden rounded-sm bg-secondary";
+        const spinner = document.createElement("i");
+        spinner.className = "icon-[lucide--loader-circle] animate-spin text-muted-foreground";
+        iconWrap.appendChild(spinner);
+        card.appendChild(iconWrap);
+    }
+    const col = document.createElement("div");
+    col.className = "flex min-w-0 flex-1 flex-col gap-1 text-xs leading-none";
+    const titleRow = document.createElement("div");
+    titleRow.className = "min-w-0 text-foreground";
+    const titleSpan = document.createElement("span");
+    titleSpan.textContent = "In queue...";
+    titleRow.appendChild(titleSpan);
+    const tsRow = document.createElement("div");
+    tsRow.className = running ? "min-w-0 text-foreground" : "min-w-0 text-muted-foreground";
+    const tsSpan = document.createElement("span");
+    tsSpan.textContent = timestamp;
+    tsRow.appendChild(tsSpan);
+    col.appendChild(titleRow);
+    col.appendChild(tsRow);
+    card.appendChild(col);
+    queueRoot.appendChild(card);
+    return { card, tsRow, tsSpan };
+}
+
+registry.set("v2-multi-1", info("v2-multi-1", "batch-v2", "#3b82f6", 0, 18, 10000));
+registry.set("v2-multi-2", info("v2-multi-2", "batch-v2", "#3b82f6", 1, 18, 10001));
+registry.set("v2-single", info("v2-single", "batch-v2-single", "#10b981", 0, 1, 10002));
+
+const multiPending = makeV2JobCard("v2-multi-2", { running: false, queuedSpinner: true, timestamp: "19:29:46" });
+const multiRunning = makeV2JobCard("v2-multi-1", { running: true, timestamp: "19:29:46" });
+const singleCard = makeV2JobCard("v2-single", { running: false, timestamp: "19:29:47" });
+
+await batchTest.updateQueueBatchVisuals();
+
+// Pending multi-item card (text-muted-foreground fast path)
+const pendingCounter = multiPending.tsRow.querySelector(".saturnnodes-batch-counter");
+assert.ok(pendingCounter, "multi-item pending card must render 3J batch counter");
+assert.ok(
+    multiPending.tsRow.classList.contains("saturnnodes-has-batch-counter"),
+    "timestamp row must receive saturnnodes-has-batch-counter class"
+);
+assert.equal(multiPending.tsSpan.textContent, "19:29:46", "Vue timestamp span text must stay untouched");
+assert.equal(
+    pendingCounter.querySelector(".saturnnodes-batch-counter-dot").style.backgroundColor,
+    "#3b82f6",
+    "3J dot must match batch hex color"
+);
+assert.equal(
+    pendingCounter.querySelector(".saturnnodes-batch-counter-index").textContent,
+    "2",
+    "3J index must be 1-based item index"
+);
+assert.equal(
+    pendingCounter.querySelector(".saturnnodes-batch-counter-total").textContent,
+    "/18",
+    "3J total must render /batchCount"
+);
+assert.equal(pendingCounter.title, "Batch item 2 of 18");
+
+// Running multi-item card (text-foreground fallback via .flex-col)
+const runningCounter = multiRunning.tsRow.querySelector(".saturnnodes-batch-counter");
+assert.ok(runningCounter, "active running card must still render 3J counter via .flex-col fallback");
+assert.equal(runningCounter.querySelector(".saturnnodes-batch-counter-index").textContent, "1");
+assert.equal(runningCounter.querySelector(".saturnnodes-batch-counter-total").textContent, "/18");
+
+// Single-item batch must NOT show a counter
+assert.equal(
+    singleCard.card.querySelector(".saturnnodes-batch-counter"),
+    null,
+    "single-item batch must not render 3J counter"
+);
+
+// Reused card switching from multi-item batch -> single-item batch removes counter cleanly
+multiPending.card.setAttribute("data-job-id", "v2-single");
+await batchTest.updateQueueBatchVisuals();
+assert.equal(
+    multiPending.card.querySelector(".saturnnodes-batch-counter"),
+    null,
+    "reused card switching to single-item batch must remove 3J counter"
+);
+assert.equal(
+    multiPending.tsRow.classList.contains("saturnnodes-has-batch-counter"),
+    false,
+    "reused card must remove saturnnodes-has-batch-counter class"
+);
+
+// Reused card switching from multi-item batch -> unbatched job removes counter cleanly
+multiRunning.card.setAttribute("data-job-id", "unbatched-job");
+await batchTest.updateQueueBatchVisuals();
+assert.equal(
+    multiRunning.card.querySelector(".saturnnodes-batch-counter"),
+    null,
+    "reused card switching to unbatched job must remove 3J counter"
+);
+assert.equal(
+    multiRunning.tsRow.classList.contains("saturnnodes-has-batch-counter"),
+    false,
+    "unbatched reused card must remove saturnnodes-has-batch-counter class"
+);
+
+// Disabling Show Batch Queue 1D Lines removes all lines and counters
+const reAdded = makeV2JobCard("v2-multi-1", { running: false, timestamp: "19:30:00" });
+await batchTest.updateQueueBatchVisuals();
+assert.ok(reAdded.card.querySelector(".saturnnodes-batch-counter"), "counter must render while setting enabled");
+app.extensionManager.setting.get = () => false;
+await batchTest.updateQueueBatchVisuals();
+assert.equal(
+    document.querySelectorAll(".saturnnodes-batch-counter").length,
+    0,
+    "disabling Show Batch Queue 1D Lines must remove all 3J counters"
+);
+assert.equal(
+    reAdded.tsRow.classList.contains("saturnnodes-has-batch-counter"),
+    false,
+    "disabling Show Batch Queue 1D Lines must clean host class"
+);
+app.extensionManager.setting.get = () => true;
+
 console.log("batch queue restore DOM regression test passed");

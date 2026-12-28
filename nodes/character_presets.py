@@ -37,6 +37,7 @@ from .utils import (
     is_safe_path,
     is_same_origin_or_direct,
     parse_env_bool,
+    prune_timestamped_state,
 )
 
 try:  # Keep the applier independent if the LoRA loader module is unavailable.
@@ -1157,11 +1158,8 @@ def _load_cycle_state():
 def _save_cycle_state(state):
     try:
         os.makedirs(USER_DIR, exist_ok=True)
-        # Global LRU prune: keep the 100 most recently used entries (matching lora_loader.py).
-        if len(state) > 100:
-            keep = set(sorted(state.keys(), key=lambda k: _entry_timestamp(state[k]), reverse=True)[:100])
-            for k in [k for k in state.keys() if k not in keep]:
-                del state[k]
+        # Evict entries untouched for >30 days and keep at most 100 newest keys.
+        prune_timestamped_state(state)
         atomic_write_json(CYCLE_STATE_FILE, state, indent=2)
     except Exception as exc:
         print(f"[SaturnNodes] Error saving character cycle state: {exc}")
@@ -1712,10 +1710,17 @@ def _save_card_with_rename(card_id, original_id, card, thumbnail=None, remove_th
     is_case_only_rename = bool(
         is_rename
         and orig_path
-        and os.path.normcase(orig_path) == os.path.normcase(target_path)
+        and orig_path.lower() == target_path.lower()
     )
 
-    if is_rename and not is_case_only_rename and os.path.exists(target_path):
+    same_physical_file = False
+    if is_rename and orig_path and os.path.exists(orig_path) and os.path.exists(target_path):
+        try:
+            same_physical_file = os.path.samefile(orig_path, target_path)
+        except OSError:
+            same_physical_file = os.path.normcase(orig_path) == os.path.normcase(target_path)
+
+    if is_rename and os.path.exists(target_path) and not same_physical_file:
         return 409, {"error": "A card with that name already exists"}
 
     if is_case_only_rename and orig_path and os.path.exists(orig_path):

@@ -253,5 +253,38 @@ class TestUtils(unittest.TestCase):
             invalidate_env_settings_cache()
             shutil.rmtree(temp_dir, ignore_errors=True)
 
+    def test_prune_timestamped_state_ttl_and_lru(self):
+        from nodes.utils import prune_timestamped_state, prune_state_file_on_disk
+        now = 1_800_000_000
+        day = 24 * 3600
+        state = {
+            "expired_old": {"last_updated": now - 40 * day},
+            "fresh_1": {"last_updated": now - 2 * day},
+            "fresh_2": {"last_updated": now - 1 * day},
+            "fresh_3": {"last_updated": now - 5 * day},
+            "legacy_no_ts": {"index": 3},
+        }
+        removed = prune_timestamped_state(state, max_entries=3, ttl_seconds=30 * day, now=now)
+        self.assertEqual(removed, 2)
+        self.assertNotIn("expired_old", state)
+        self.assertNotIn("legacy_no_ts", state)
+        self.assertEqual(set(state.keys()), {"fresh_1", "fresh_2", "fresh_3"})
+
+        temp_dir = tempfile.mkdtemp()
+        state_file = os.path.join(temp_dir, "cycle.json")
+        try:
+            atomic_write_json(state_file, {
+                "stale": {"last_updated": now - 45 * day},
+                "active": {"last_updated": now - 10},
+            })
+            self.assertEqual(prune_state_file_on_disk(state_file, max_entries=100, ttl_seconds=30 * day, now=now), 1)
+            # Second pass is a no-op
+            self.assertEqual(prune_state_file_on_disk(state_file, max_entries=100, ttl_seconds=30 * day, now=now), 0)
+            import json
+            with open(state_file, "r", encoding="utf-8") as fh:
+                self.assertEqual(list(json.load(fh).keys()), ["active"])
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
 if __name__ == "__main__":
     unittest.main()
