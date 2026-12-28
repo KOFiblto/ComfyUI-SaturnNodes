@@ -5,7 +5,7 @@ All notable changes to `ComfyUI-SaturnNodes` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [2.8.0] - Unreleased
+## [2.8.0] - 2026-12-28
 
 ### Added
 - **Queue Inline Batch Counter (Option 3J)**: Added a compact, uniform `● i/N` batch indicator (4px batch-color dot + bold index + dimmed `/total` with tabular numerals) inline next to timestamps on multi-item queued and completed batches in `web/batch_queue.js`, independently toggleable via **`Show Batch Queue Item Counter`** (`SaturnNodes.🎨 Batch Queue.01b_ShowBatchCounter`, default `true`; zero `innerHTML`, handles queued spinners, active progress rows, and reused virtual cards cleanly).
