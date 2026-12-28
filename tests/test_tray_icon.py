@@ -88,11 +88,25 @@ class TestTrayIcon(unittest.TestCase):
             self.assertGreater(alpha_extrema[1], 100)
 
     def test_counter_reads_running_plus_pending_from_prompt_queue(self):
+        mgr = QueueCounterTrayManager()
+
+        # Prefer O(1) get_tasks_remaining() without invoking slow deepcopy get_current_queue()
+        def _boom():
+            raise AssertionError("get_current_queue must not be called when get_tasks_remaining exists")
+
+        fast_queue = SimpleNamespace(
+            get_tasks_remaining=lambda: 52,
+            get_current_queue=_boom,
+        )
+        fake_server_fast = SimpleNamespace(prompt_queue=fast_queue)
+        with patch("server.PromptServer.instance", fake_server_fast):
+            self.assertEqual(mgr.get_remaining_count(), 52)
+
+        # Fallback when only get_current_queue is present
         fake_queue = SimpleNamespace(
             get_current_queue=lambda: (["running_1"], ["pending_1", "pending_2", "pending_3"])
         )
         fake_server = SimpleNamespace(prompt_queue=fake_queue)
-        mgr = QueueCounterTrayManager()
         with patch("server.PromptServer.instance", fake_server):
             self.assertEqual(mgr.get_remaining_count(), 4)
 

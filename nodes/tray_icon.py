@@ -439,6 +439,30 @@ class QueueCounterTrayManager:
             queue = getattr(server, "prompt_queue", None) if server is not None else None
             if queue is None:
                 return 0
+            # Prefer O(1) lock-protected counts over get_current_queue(), which
+            # deep-copies every queued workflow graph on every poll and can
+            # stall or abort Python under large batches.
+            get_remaining = getattr(queue, "get_tasks_remaining", None)
+            if callable(get_remaining):
+                return max(0, int(get_remaining()))
+            get_volatile = getattr(queue, "get_current_queue_volatile", None)
+            if callable(get_volatile):
+                res = get_volatile()
+                if isinstance(res, tuple) and len(res) >= 2:
+                    running, pending = res[0], res[1]
+                    r_len = len(running) if hasattr(running, "__len__") else 0
+                    p_len = len(pending) if hasattr(pending, "__len__") else 0
+                    return max(0, r_len + p_len)
+            mutex = getattr(queue, "mutex", None)
+            if mutex is not None and (hasattr(queue, "currently_running") or hasattr(queue, "queue")):
+                with mutex:
+                    r_len = len(getattr(queue, "currently_running", {}) or {})
+                    p_len = len(getattr(queue, "queue", []) or [])
+                    return max(0, r_len + p_len)
+            if hasattr(queue, "currently_running") or hasattr(queue, "queue"):
+                r_len = len(getattr(queue, "currently_running", {}) or {})
+                p_len = len(getattr(queue, "queue", []) or [])
+                return max(0, r_len + p_len)
             get_current = getattr(queue, "get_current_queue", None)
             if callable(get_current):
                 res = get_current()
@@ -447,15 +471,7 @@ class QueueCounterTrayManager:
                     r_len = len(running) if hasattr(running, "__len__") else 0
                     p_len = len(pending) if hasattr(pending, "__len__") else 0
                     return max(0, r_len + p_len)
-            mutex = getattr(queue, "mutex", None)
-            if mutex is not None:
-                with mutex:
-                    r_len = len(getattr(queue, "currently_running", {}) or {})
-                    p_len = len(getattr(queue, "queue", []) or [])
-                    return max(0, r_len + p_len)
-            r_len = len(getattr(queue, "currently_running", {}) or {})
-            p_len = len(getattr(queue, "queue", []) or [])
-            return max(0, r_len + p_len)
+            return 0
         except Exception:
             return 0
 

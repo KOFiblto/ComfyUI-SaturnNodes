@@ -242,8 +242,20 @@ def get_current_prompt_id(prompt_server=None):
             if isinstance(pid, str) and pid:
                 return pid
             pq = getattr(prompt_server, "prompt_queue", None)
-            if pq is not None and hasattr(pq, "get_current_queue"):
-                running, _ = pq.get_current_queue()
+            if pq is not None:
+                running = None
+                get_volatile = getattr(pq, "get_current_queue_volatile", None)
+                if callable(get_volatile):
+                    running, _ = get_volatile()
+                elif hasattr(pq, "currently_running"):
+                    mutex = getattr(pq, "mutex", None)
+                    if mutex is not None:
+                        with mutex:
+                            running = list((getattr(pq, "currently_running", {}) or {}).values())
+                    else:
+                        running = list((getattr(pq, "currently_running", {}) or {}).values())
+                elif hasattr(pq, "get_current_queue"):
+                    running, _ = pq.get_current_queue()
                 if running and len(running) > 0 and len(running[0]) > 1:
                     return str(running[0][1])
     except Exception:

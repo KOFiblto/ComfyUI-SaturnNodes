@@ -1738,7 +1738,23 @@ app.registerExtension({
             name: "Show Batch Queue 1D Lines",
             type: "boolean",
             defaultValue: true,
-            tooltip: "Renders 1D git-graph style colored lines and a compact inline batch counter (● i/N) next to timestamps on multi-item queued batches."
+            tooltip: "Renders 1D git-graph style colored lines along multi-item queued batches.",
+            onChange() {
+                window.dispatchEvent(new CustomEvent("saturnnodes_batch_settings_changed"));
+            }
+        });
+
+        app.ui.settings.addSetting({
+            id: "SaturnNodes.🎨 Batch Queue.01b_ShowBatchCounter",
+            category: ["SaturnNodes", "🧬 Batch Queue", "Show Batch Queue Item Counter"],
+            sortOrder: 6995,
+            name: "Show Batch Queue Item Counter",
+            type: "boolean",
+            defaultValue: true,
+            tooltip: "Displays a compact inline batch counter (● i/N) next to timestamps on multi-item queued and completed batches.",
+            onChange() {
+                window.dispatchEvent(new CustomEvent("saturnnodes_batch_settings_changed"));
+            }
         });
 
         app.ui.settings.addSetting({

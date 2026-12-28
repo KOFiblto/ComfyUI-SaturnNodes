@@ -46,6 +46,7 @@ const BATCH_COLORS = [
 const STORAGE_KEY = "saturnnodes_batch_queue_meta";
 const BATCH_COUNTER_KEY = "saturnnodes_batch_counter";
 const SETTING_ID = "SaturnNodes.🎨 Batch Queue.01_ShowBatchLines";
+const SETTING_SHOW_BATCH_COUNTER = "SaturnNodes.🎨 Batch Queue.01b_ShowBatchCounter";
 const SETTING_SNAPSHOT_GUARD = "SaturnNodes.🎨 Batch Queue.02_SnapshotGuard";
 const SETTING_TAB_SAFE_BATCH = "SaturnNodes.🎨 Batch Queue.03_TabSafeBatchSubmission";
 const SETTING_LOCK_SWITCH_DURING_BATCH = "SaturnNodes.🎨 Batch Queue.04_LockWorkflowSwitchDuringBatch";
@@ -479,6 +480,10 @@ function isBatchQueueEnabled() {
     return getBoolSetting(app, SETTING_ID, true);
 }
 
+function isBatchCounterEnabled() {
+    return getBoolSetting(app, SETTING_SHOW_BATCH_COUNTER, true);
+}
+
 function isSnapshotGuardEnabled() {
     return getBoolSetting(app, SETTING_SNAPSHOT_GUARD, true);
 }
@@ -839,13 +844,20 @@ function scheduleBatchVisualRefresh(durationMs = 1200) {
 
 // Refresh visual lines in DOM for both v1 and v2
 function updateQueueBatchVisuals() {
-    if (!isBatchQueueEnabled()) {
+    const showLines = isBatchQueueEnabled();
+    const showCounter = isBatchCounterEnabled();
+
+    if (!showLines) {
         document.querySelectorAll(".saturnnodes-batch-line-wrap").forEach(el => el.remove());
+    }
+    if (!showCounter) {
         document.querySelectorAll(".saturnnodes-batch-counter").forEach(el => {
             const parent = el.parentNode;
             el.remove();
             parent?.classList?.remove?.("saturnnodes-has-batch-counter");
         });
+    }
+    if (!showLines && !showCounter) {
         return;
     }
 
@@ -912,7 +924,16 @@ function updateQueueBatchVisuals() {
         const itemIndex = Math.min(Math.max(0, rawItemIndex), batchCount - 1);
 
         // Update inline Option 3J batch counter next to timestamp on multi-item batches
-        renderBatchCounterOnElement(el, itemIndex, batchCount, color);
+        if (showCounter) {
+            renderBatchCounterOnElement(el, itemIndex, batchCount, color);
+        } else {
+            removeBatchCounterFromElement(el);
+        }
+
+        if (!showLines) {
+            removeBatchLineFromElement(el);
+            continue;
+        }
 
         // All visible items of this batch in top-to-bottom visual order
         const occurrencesOnScreen = batchGroups.get(batchId) || [];
@@ -1347,6 +1368,12 @@ app.registerExtension({
             api.addEventListener("execution_success", refreshAfterQueueEvent);
             api.addEventListener("execution_error", refreshAfterQueueEvent);
             api.addEventListener("execution_interrupted", refreshAfterQueueEvent);
+        }
+
+        if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+            window.addEventListener("saturnnodes_batch_settings_changed", () => {
+                updateQueueBatchVisuals();
+            });
         }
 
         // Set up MutationObserver on body to detect queue sidebar rendering.

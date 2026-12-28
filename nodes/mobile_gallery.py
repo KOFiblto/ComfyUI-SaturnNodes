@@ -403,13 +403,15 @@ def _get_queue_and_pause_status(prompt_server=None, pause_mgr=None):
             prompt_server = getattr(PromptServer, "instance", None)
         queue = getattr(prompt_server, "prompt_queue", None) if prompt_server is not None else None
         if queue is not None:
-            get_current = getattr(queue, "get_current_queue", None)
-            if callable(get_current):
-                res = get_current()
+            # Avoid get_current_queue() whenever possible because it deep-copies
+            # every queued workflow dict under queue.mutex.
+            get_volatile = getattr(queue, "get_current_queue_volatile", None)
+            if callable(get_volatile):
+                res = get_volatile()
                 if isinstance(res, tuple) and len(res) >= 2:
                     running_count = len(res[0]) if hasattr(res[0], "__len__") else 0
                     pending_count = len(res[1]) if hasattr(res[1], "__len__") else 0
-            else:
+            elif hasattr(queue, "currently_running") or hasattr(queue, "queue"):
                 mutex = getattr(queue, "mutex", None)
                 if mutex is not None:
                     with mutex:
@@ -418,6 +420,13 @@ def _get_queue_and_pause_status(prompt_server=None, pause_mgr=None):
                 else:
                     running_count = len(getattr(queue, "currently_running", {}) or {})
                     pending_count = len(getattr(queue, "queue", []) or [])
+            else:
+                get_current = getattr(queue, "get_current_queue", None)
+                if callable(get_current):
+                    res = get_current()
+                    if isinstance(res, tuple) and len(res) >= 2:
+                        running_count = len(res[0]) if hasattr(res[0], "__len__") else 0
+                        pending_count = len(res[1]) if hasattr(res[1], "__len__") else 0
     except Exception:
         running_count = 0
         pending_count = 0
