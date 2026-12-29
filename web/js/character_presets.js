@@ -2015,21 +2015,33 @@ class CharacterPickerUI {
             else if (status === "no-selection") this.setStatus("No card selected, nothing was applied.", "warn");
             return;
         }
-        // Refresh first so the flash lands on the freshly rendered tiles
-        // (usage counters changed during the run).
-        await this.refresh();
+        // Flash existing rendered tiles in place without wiping/re-fetching the full catalog on every run (AUD-041).
         if (this.destroyed || !this.grid) return;
         const names = [];
+        const tilesToFlash = [];
         cardIds.forEach((cardId) => {
             const tile = this.grid.querySelector(`.saturn-char-tile[data-card-id="${CSS.escape(cardId)}"]`);
             const card = this.cards.find((item) => item.id === cardId);
             if (card) names.push(card.name);
-            if (!tile) return;
-            tile.classList.remove("used");
-            void tile.offsetWidth;
-            tile.classList.add("used");
-            setTimeout(() => tile.classList.remove("used"), 3600);
+            if (tile) {
+                tile.classList.remove("used");
+                tilesToFlash.push(tile);
+            }
         });
+        if (tilesToFlash.length) {
+            const applyFlash = () => {
+                if (this.destroyed) return;
+                for (const tile of tilesToFlash) {
+                    tile.classList.add("used");
+                    setTimeout(() => tile.classList.remove("used"), 3600);
+                }
+            };
+            if (typeof requestAnimationFrame === "function") {
+                requestAnimationFrame(applyFlash);
+            } else {
+                applyFlash();
+            }
+        }
         this.setStatus(`Used: ${names.join(", ") || cardIds.join(", ")}`, "ok");
     }
 

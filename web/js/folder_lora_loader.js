@@ -1467,22 +1467,33 @@ app.registerExtension({
                 }
             };
 
+            let fetchAbortController = null;
+            let configureTimer = null;
+            let nodeRemoved = false;
+
             const updateVisualGrid = async () => {
+                if (nodeRemoved) return;
                 const folder = folderWidget.value || "";
                 const scrapeOnNew = getHiddenScrapeWidget().value;
                 const currentRequest = Symbol();
                 activeRequest = currentRequest;
+                if (fetchAbortController) {
+                    try { fetchAbortController.abort(); } catch (_) {}
+                }
+                fetchAbortController = typeof AbortController !== "undefined" ? new AbortController() : null;
 
                 try {
-                    const response = await api.fetchApi(`/saturnnodes/folder_lora_loader/get_loras?folder=${encodeURIComponent(folder)}&pretty=true&scrape_on_new=${encodeURIComponent(scrapeOnNew)}`);
-                    if (activeRequest !== currentRequest) return;
+                    const fetchOpts = fetchAbortController ? { signal: fetchAbortController.signal } : undefined;
+                    const response = await api.fetchApi(`/saturnnodes/folder_lora_loader/get_loras?folder=${encodeURIComponent(folder)}&pretty=true&scrape_on_new=${encodeURIComponent(scrapeOnNew)}`, fetchOpts);
+                    if (nodeRemoved || activeRequest !== currentRequest) return;
                     if (!response || !response.ok) return;
                     const data = await response.json();
-                    if (activeRequest !== currentRequest) return;
+                    if (nodeRemoved || activeRequest !== currentRequest) return;
                     if (!data || typeof data !== "object") return;
                     lastLoraData = data;
                     renderVisualGrid(data);
                 } catch (e) {
+                    if (e && e.name === "AbortError") return;
                     console.error("Failed to build visual picker v2", e);
                 }
             };
@@ -1569,7 +1580,11 @@ app.registerExtension({
                 syncModeToggleUI();
                 syncScrapeToggleUI();
                 updateLoraCountDisplay();
-                setTimeout(() => updateVisualGrid(), 100);
+                clearTimeout(configureTimer);
+                configureTimer = setTimeout(() => {
+                    configureTimer = null;
+                    updateVisualGrid();
+                }, 100);
             };
 
             const originalOnSerialize = node.onSerialize;
@@ -1640,8 +1655,14 @@ app.registerExtension({
 
             const origOnRemoved = node.onRemoved;
             node.onRemoved = function() {
+                nodeRemoved = true;
                 clearTimeout(debounceTimer);
                 clearTimeout(sizeUpdateTimer);
+                clearTimeout(configureTimer);
+                if (fetchAbortController) {
+                    try { fetchAbortController.abort(); } catch (_) {}
+                    fetchAbortController = null;
+                }
                 activeRequest = null;
                 if (currentImageObserver) {
                     try { currentImageObserver.disconnect(); } catch (_) {}

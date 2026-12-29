@@ -83,26 +83,45 @@ function loadStorage() {
     }
 }
 
-function saveStorage() {
+let _saveStorageTimer = null;
+
+function _flushSaveStorage() {
+    _saveStorageTimer = null;
     try {
-        // Prune entries to the 250 most recently queued items. Map insertion
-        // order is not a reliable recency order when metadata for an existing
-        // prompt is updated in place.
+        // Prune entries to the 250 most recently queued items and cap in-memory Map (AUD-038).
         const allEntries = Array.from(batchRegistry.values());
-        const pruned = allEntries
+        const sorted = allEntries
             .map((entry, index) => ({ entry, index }))
             .sort((a, b) => {
                 const aTime = Number(a.entry && a.entry.queuedAt) || 0;
                 const bTime = Number(b.entry && b.entry.queuedAt) || 0;
                 return aTime - bTime || a.index - b.index;
-            })
-            .slice(-250)
-            .map(item => item.entry);
+            });
+        const pruned = sorted.slice(-250).map(item => item.entry);
+        if (batchRegistry.size > 500) {
+            const keepIds = new Set(sorted.slice(-400).map(item => item.entry?.promptId).filter(Boolean));
+            for (const key of Array.from(batchRegistry.keys())) {
+                if (!keepIds.has(key)) batchRegistry.delete(key);
+            }
+        }
         localStorage.setItem(STORAGE_KEY, JSON.stringify(pruned));
         localStorage.setItem(BATCH_COUNTER_KEY, String(batchCounter));
     } catch (e) {
         // Storage full or private mode
     }
+}
+
+function saveStorage(immediate = false) {
+    if (immediate || typeof requestAnimationFrame !== "function") {
+        if (_saveStorageTimer) {
+            clearTimeout(_saveStorageTimer);
+            _saveStorageTimer = null;
+        }
+        _flushSaveStorage();
+        return;
+    }
+    if (_saveStorageTimer) return;
+    _saveStorageTimer = setTimeout(_flushSaveStorage, 150);
 }
 
 function getNextBatch(batchCount = 1) {

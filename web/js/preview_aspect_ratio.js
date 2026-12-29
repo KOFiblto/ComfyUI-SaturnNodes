@@ -178,8 +178,9 @@ app.registerExtension({
                     if (this.flags?.collapsed) return;
 
                     // HIGH-PERFORMANCE OPTIMIZATION:
-                    // If HTML DOM widget is active in document (Vue UI / V2), skip duplicate canvas drawing!
-                    if (viewContainer && viewContainer.isConnected && viewContainer.offsetParent !== null) {
+                    // If HTML DOM widget is active in document (Vue UI / V2), skip duplicate canvas drawing
+                    // without calling offsetParent (which forces synchronous layout reflow at 60-165 Hz) (AUD-050).
+                    if (viewContainer && viewContainer.isConnected) {
                         return;
                     }
 
