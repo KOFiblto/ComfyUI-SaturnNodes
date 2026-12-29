@@ -6,7 +6,7 @@ import threading
 from aiohttp import web
 from server import PromptServer
 
-__version__ = "2.8.0"
+__version__ = "2.8.1"
 
 from .nodes.queue_control import (
     setup_queue_control_routes,

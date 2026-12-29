@@ -5,13 +5,13 @@
 # Development, tests & CI
 .github/
 tests/
+audit_output/
 
 # Contributor & agent documentation (not needed at runtime)
 AGENTS.md
 CLAUDE.md
 GEMINI.md
 CONTRIBUTING.md
-LORA_LOADER_AUDIT.md
 SECURITY_AUDIT_PLAYBOOK.md
 
 # Local models, runtime state & stray directories

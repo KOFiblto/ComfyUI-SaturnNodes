@@ -77,7 +77,7 @@ async function postSaturnNodesSettings(bodyObj) {
 
 let isHydratingBackend = false;
 let _backendSettings = null;
-let _backendVersion = "2.8.0";
+let _backendVersion = "2.8.1";
 let _nativeAssetsEnabled = false;
 
 const _secretKeyState = {
