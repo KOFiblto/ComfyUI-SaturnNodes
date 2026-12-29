@@ -144,18 +144,17 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
         if not unique_id:
             return (False,)
 
-        # Notify frontend
+        # Register wait BEFORE notifying frontend to eliminate click-before-register TOCTOU (AUD-087)
         server = getattr(PromptServer, "instance", None)
         prompt_id = get_current_prompt_id(server)
+        event = threading.Event()
+        DecisionManager.register_wait(unique_id, event, prompt_id=prompt_id)
+
         if server is not None and hasattr(server, "send_sync"):
             server.send_sync("saturnnodes_decision_waiting", {"node_id": unique_id, "prompt_id": prompt_id})
 
         if send_os_notification:
             self.send_notification("ComfyUI SaturnNodes", "Workflow paused! Waiting for your decision.")
-
-        # Wait for user input
-        event = threading.Event()
-        DecisionManager.register_wait(unique_id, event, prompt_id=prompt_id)
 
         import time
         try:
@@ -174,7 +173,8 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
                 while not event.is_set():
                     comfy.model_management.throw_exception_if_processing_interrupted()
                     event.wait(0.5)
-        except Exception:
+        except BaseException:
+            # Must catch BaseException so InterruptProcessingException(BaseException) cleans up UI & wait (AUD-008)
             DecisionManager.unregister_wait(unique_id, prompt_id=prompt_id)
             if server is not None and hasattr(server, "send_sync"):
                 server.send_sync("saturnnodes_decision_resolved", {"node_id": unique_id, "prompt_id": prompt_id})

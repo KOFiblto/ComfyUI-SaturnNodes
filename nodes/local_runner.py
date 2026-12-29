@@ -454,7 +454,8 @@ class RunLocalFileNode:
             while True:
                 try:
                     comfy.model_management.throw_exception_if_processing_interrupted()
-                except Exception:
+                except BaseException:
+                    # Catch BaseException so InterruptProcessingException(BaseException) kills child tree (AUD-009)
                     _kill_tree()
                     print(f"[SaturnNodes LocalRunner] Execution of '{os.path.basename(resolved_path)}' interrupted by user.")
                     raise

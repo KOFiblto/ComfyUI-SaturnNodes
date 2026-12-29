@@ -1680,7 +1680,14 @@ class ApplyCharacterLoRAs:
                 # A character card counts as LoRA usage too, so the Visual LoRA
                 # Loader badges stay in sync with character-driven renders.
                 increment_lora_usage(resolved)
-            except Exception as exc:
+            except BaseException as exc:
+                if comfy is not None and hasattr(comfy, "model_management"):
+                    interrupt_cls = getattr(comfy.model_management, "InterruptProcessingException", None)
+                    oom_cls = getattr(comfy.model_management, "OOM_EXCEPTION", None)
+                    if (interrupt_cls and isinstance(exc, interrupt_cls)) or (oom_cls and isinstance(exc, oom_cls)):
+                        raise
+                if not isinstance(exc, Exception):
+                    raise
                 print(f"[SaturnNodes] Apply Character LoRAs: failed to load '{resolved}': {exc}")
 
         return (current_model, current_clip)
