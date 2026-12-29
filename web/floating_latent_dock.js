@@ -227,10 +227,8 @@ class FloatingLatentDock {
             if (this.currentImg) {
                 this.renderImageToDock(this.currentImg);
             } else if (this.placeholderEl && this.dockEl) {
-                const mw = this.getMaxWidth();
-                const mh = this.getMaxHeight();
-                const pw = Math.max(140, Math.min(mw, 320));
-                const ph = Math.max(100, Math.min(mh, 220));
+                const pw = this.getMaxWidth();
+                const ph = this.getMaxHeight();
                 this.dockEl.style.minWidth = "";
                 this.dockEl.style.maxWidth = "";
                 this.dockEl.style.minHeight = "";
@@ -247,10 +245,8 @@ class FloatingLatentDock {
                 if (this.currentImg) {
                     this.renderImageToDock(this.currentImg);
                 } else if (this.placeholderEl && this.dockEl) {
-                    const mw = this.getMaxWidth();
-                    const mh = this.getMaxHeight();
-                    const pw = Math.max(140, Math.min(mw, 320));
-                    const ph = Math.max(100, Math.min(mh, 220));
+                    const pw = this.getMaxWidth();
+                    const ph = this.getMaxHeight();
                     this.dockEl.style.minWidth = "";
                     this.dockEl.style.maxWidth = "";
                     this.dockEl.style.minHeight = "";
@@ -627,9 +623,9 @@ class FloatingLatentDock {
         this.setupDockResizeHandle(resizeHandle);
         this.dockEl.appendChild(resizeHandle);
 
-        // Set initial placeholder dimensions so the dock never collapses to 2px×2px before first image (AUD-061)
-        const initW = Math.max(140, Math.min(this.getMaxWidth(), 320));
-        const initH = Math.max(100, Math.min(this.getMaxHeight(), 220));
+        // Set initial placeholder dimensions matching configured maxW x maxH (never shrinking to 320x220)
+        const initW = this.getMaxWidth();
+        const initH = this.getMaxHeight();
         this.dockEl.style.width = `${initW}px`;
         this.dockEl.style.height = `${initH}px`;
 

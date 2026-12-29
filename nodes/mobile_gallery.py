@@ -237,10 +237,21 @@ def get_local_lan_ips():
 
     def _rank(ip_str):
         try:
-            is_priv = 0 if ipaddress.ip_address(ip_str).is_private else 1
+            ip_obj = ipaddress.ip_address(ip_str)
+            if ip_obj.is_private:
+                # Prefer typical home/office LAN ranges (192.168.x.x, then 10.x.x.x)
+                # over 172.16-31.x.x where WSL / Hyper-V / Docker virtual adapters live.
+                if ip_str.startswith("192.168."):
+                    tier = 0
+                elif ip_str.startswith("10."):
+                    tier = 1
+                else:
+                    tier = 2
+            else:
+                tier = 3
         except ValueError:
-            is_priv = 2
-        return (is_priv, ip_str)
+            tier = 4
+        return (tier, ip_str)
 
     candidates.sort(key=_rank)
     return candidates

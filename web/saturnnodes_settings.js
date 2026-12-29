@@ -1791,6 +1791,35 @@ app.registerExtension({
             }
         });
 
+        const applyBatchColorIntensity = (rawVal) => {
+            const pct = Math.max(5, Math.min(100, Number(rawVal) || 50));
+            const scale = pct / 50; // 50% = baseline (14% bg), 25% = half as intense (7% bg), 100% = 2x (28% bg)
+            const root = document.documentElement?.style;
+            if (!root) return;
+            root.setProperty("--saturn-batch-bg-pct", `${Math.round(14 * scale)}%`);
+            root.setProperty("--saturn-batch-bg-hover-pct", `${Math.round(20 * scale)}%`);
+            root.setProperty("--saturn-batch-border-pct", `${Math.min(100, Math.round(34 * scale))}%`);
+            root.setProperty("--saturn-batch-border-hover-pct", `${Math.min(100, Math.round(48 * scale))}%`);
+            root.setProperty("--saturn-batch-bar-pct", `${Math.min(100, Math.round(72 * Math.max(0.45, scale)))}%`);
+            root.setProperty("--saturn-batch-media-pct", `${Math.round(12 * scale)}%`);
+            root.setProperty("--saturn-batch-media-hover-pct", `${Math.round(16 * scale)}%`);
+        };
+
+        app.ui.settings.addSetting({
+            id: "SaturnNodes.🎨 Batch Queue.01c_BatchColorIntensity",
+            category: ["SaturnNodes", "🧬 Batch Queue", "Batch Color Intensity (%)"],
+            sortOrder: 6994,
+            name: "Batch Color Intensity (%)",
+            type: "slider",
+            attrs: { min: 5, max: 100, step: 5 },
+            defaultValue: 50,
+            tooltip: "Controls how strong the Colored Background tint is in Queue History and Media Assets (5% = very subtle, 50% = default, 100% = vivid).",
+            onChange(value) {
+                applyBatchColorIntensity(value);
+            }
+        });
+        applyBatchColorIntensity(readComfySetting("SaturnNodes.🎨 Batch Queue.01c_BatchColorIntensity") ?? 50);
+
         app.ui.settings.addSetting({
             id: "SaturnNodes.🎨 Batch Queue.01b_BatchCounterLocation",
             category: ["SaturnNodes", "🧬 Batch Queue", "Batch Item Counter (● i/N)"],

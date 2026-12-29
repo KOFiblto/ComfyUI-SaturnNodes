@@ -290,17 +290,17 @@ function injectBatchStyles() {
             opacity: 0.85;
         }
 
-        /* Lightly Colored Batch Background (matching Colored Workflow Tabs) */
+        /* Lightly Colored Batch Background (intensity controlled by --saturn-batch-*-pct) */
         .saturnnodes-batch-tinted {
-            background: color-mix(in srgb, var(--saturn-batch-color, #60a5fa) 14%, var(--secondary, transparent)) !important;
-            border-color: color-mix(in srgb, var(--saturn-batch-color, #60a5fa) 34%, var(--border, transparent)) !important;
-            box-shadow: inset 3px 0 0 color-mix(in srgb, var(--saturn-batch-color, #60a5fa) 72%, transparent);
+            background: color-mix(in srgb, var(--saturn-batch-color, #60a5fa) var(--saturn-batch-bg-pct, 14%), var(--secondary, transparent)) !important;
+            border-color: color-mix(in srgb, var(--saturn-batch-color, #60a5fa) var(--saturn-batch-border-pct, 34%), var(--border, transparent)) !important;
+            box-shadow: inset 3px 0 0 color-mix(in srgb, var(--saturn-batch-color, #60a5fa) var(--saturn-batch-bar-pct, 72%), transparent);
             border-radius: 6px;
         }
 
         .saturnnodes-batch-tinted:hover {
-            background: color-mix(in srgb, var(--saturn-batch-color, #60a5fa) 20%, var(--secondary, transparent)) !important;
-            border-color: color-mix(in srgb, var(--saturn-batch-color, #60a5fa) 48%, var(--border, transparent)) !important;
+            background: color-mix(in srgb, var(--saturn-batch-color, #60a5fa) var(--saturn-batch-bg-hover-pct, 20%), var(--secondary, transparent)) !important;
+            border-color: color-mix(in srgb, var(--saturn-batch-color, #60a5fa) var(--saturn-batch-border-hover-pct, 48%), var(--border, transparent)) !important;
         }
 
         /* Also tint inner thumbnail/letterbox area inside Colored Media Assets cards
@@ -308,15 +308,15 @@ function injectBatchStyles() {
         .saturnnodes-asset-tinted [data-saturnnodes-asset-media="1"],
         .saturnnodes-asset-tinted .aspect-square,
         .saturnnodes-asset-tinted .aspect-square .bg-muted {
-            background: color-mix(in srgb, var(--saturn-batch-color, #60a5fa) 12%, rgba(15, 17, 22, 0.42)) !important;
-            background-color: color-mix(in srgb, var(--saturn-batch-color, #60a5fa) 12%, rgba(15, 17, 22, 0.42)) !important;
+            background: color-mix(in srgb, var(--saturn-batch-color, #60a5fa) var(--saturn-batch-media-pct, 12%), rgba(15, 17, 22, 0.42)) !important;
+            background-color: color-mix(in srgb, var(--saturn-batch-color, #60a5fa) var(--saturn-batch-media-pct, 12%), rgba(15, 17, 22, 0.42)) !important;
         }
 
         .saturnnodes-asset-tinted:hover [data-saturnnodes-asset-media="1"],
         .saturnnodes-asset-tinted:hover .aspect-square,
         .saturnnodes-asset-tinted:hover .aspect-square .bg-muted {
-            background: color-mix(in srgb, var(--saturn-batch-color, #60a5fa) 16%, rgba(15, 17, 22, 0.36)) !important;
-            background-color: color-mix(in srgb, var(--saturn-batch-color, #60a5fa) 16%, rgba(15, 17, 22, 0.36)) !important;
+            background: color-mix(in srgb, var(--saturn-batch-color, #60a5fa) var(--saturn-batch-media-hover-pct, 16%), rgba(15, 17, 22, 0.36)) !important;
+            background-color: color-mix(in srgb, var(--saturn-batch-color, #60a5fa) var(--saturn-batch-media-hover-pct, 16%), rgba(15, 17, 22, 0.36)) !important;
         }
 
         /* Assets Pane Vertical Line Accent */
