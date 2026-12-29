@@ -106,18 +106,67 @@ class TestPowerControlManager(unittest.TestCase):
                     self.assertEqual(self.power_manager.pending_action, "restart")
 
     def test_executes_when_queue_empty_and_idle(self):
+        """Real unmocked check_and_execute() -> execute_restart() must not self-deadlock (AUD-002, AUD-133)."""
+        import threading
+        done = threading.Event()
+        spawned_cmds = []
+        exit_codes = []
+
+        class _FakeProc:
+            returncode = None
+            def poll(self):
+                return None
+
+        def _fake_popen(cmd, **_kwargs):
+            spawned_cmds.append(cmd)
+            return _FakeProc()
+
+        def _fake_exit(code):
+            exit_codes.append(code)
+            done.set()
+
         with patch("nodes.queue_control.is_process_management_enabled", return_value=True):
             self.power_manager.arm("restart")
             mock_queue = MagicMock()
             mock_queue.get_tasks_remaining.return_value = 0
             mock_queue.currently_running = {}
 
-            with patch("server.PromptServer.instance") as mock_server:
+            with patch("server.PromptServer.instance") as mock_server, \
+                 patch("subprocess.Popen", side_effect=_fake_popen), \
+                 patch("os._exit", side_effect=_fake_exit), \
+                 patch("time.sleep", return_value=None):
                 mock_server.prompt_queue = mock_queue
-                with patch.object(self.power_manager, "execute_restart") as mock_restart:
-                    self.power_manager.check_and_execute()
-                    mock_restart.assert_called_once()
-                    self.assertIsNone(self.power_manager.pending_action)
+                self.power_manager.check_and_execute()
+                # get_status() must not deadlock while execution thread runs
+                status = self.power_manager.get_status()
+                self.assertIsNone(status["pending_action"])
+                self.assertTrue(done.wait(timeout=2.0), "Restart worker thread did not finish (possible deadlock)")
+                self.assertEqual(len(spawned_cmds), 1)
+                self.assertEqual(exit_codes, [0])
+
+    def test_executes_shutdown_when_queue_empty_and_idle(self):
+        """Real unmocked check_and_execute() -> execute_shutdown() must not self-deadlock."""
+        import threading
+        done = threading.Event()
+        exit_codes = []
+
+        def _fake_exit(code):
+            exit_codes.append(code)
+            done.set()
+
+        with patch("nodes.queue_control.is_process_management_enabled", return_value=True):
+            self.power_manager.arm("shutdown")
+            mock_queue = MagicMock()
+            mock_queue.get_tasks_remaining.return_value = 0
+            mock_queue.currently_running = {}
+
+            with patch("server.PromptServer.instance") as mock_server, \
+                 patch("os._exit", side_effect=_fake_exit), \
+                 patch("time.sleep", return_value=None):
+                mock_server.prompt_queue = mock_queue
+                self.power_manager.check_and_execute()
+                self.assertTrue(done.wait(timeout=2.0), "Shutdown worker thread did not finish")
+                self.assertEqual(exit_codes, [0])
 
 if __name__ == "__main__":
     unittest.main()

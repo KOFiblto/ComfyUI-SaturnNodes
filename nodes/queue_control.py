@@ -825,7 +825,7 @@ class PowerControlManager:
         self.pause_manager = pause_manager
         self.pending_action = None  # None | "restart" | "shutdown"
         self.armed_at = None
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self._executing = False
         self._loop_thread = None
 
@@ -875,6 +875,7 @@ class PowerControlManager:
             pass
 
     def check_and_execute(self):
+        action = None
         with self.lock:
             if not self.pending_action or self._executing:
                 return
@@ -882,6 +883,7 @@ class PowerControlManager:
             # CRITICAL: If process management is disabled, cancel and abort
             if not is_process_management_enabled():
                 self.pending_action = None
+                self.armed_at = None
                 return
 
             # CRITICAL: If pause mode is active or waiting, DO NOT execute!
@@ -899,14 +901,17 @@ class PowerControlManager:
 
             if tasks_remaining == 0 and currently_running == 0:
                 action = self.pending_action
-                self._executing = True
                 self.pending_action = None
-                print(f"[SaturnNodes Power] Queue is empty and idle. Executing '{action}' now...")
+                self.armed_at = None
 
-                if action == "restart":
-                    self.execute_restart()
-                elif action == "shutdown":
-                    self.execute_shutdown()
+        if not action:
+            return
+
+        print(f"[SaturnNodes Power] Queue is empty and idle. Executing '{action}' now...")
+        if action == "restart":
+            self.execute_restart()
+        elif action == "shutdown":
+            self.execute_shutdown()
 
     def execute_restart(self):
         if not is_process_management_enabled():
