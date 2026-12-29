@@ -10,6 +10,11 @@ function countPromptsInText(text, separator, customRegex) {
 
     if (sep.includes("regex")) {
         const patStr = (customRegex || "").trim() || "\\n\\s*\\n+";
+        // Guard against ReDoS / catastrophic backtracking patterns on main thread (AUD-102)
+        const isUnsafeRegex = patStr.length > 200 || /(\+|\*|\{\d+,?\d*\})\s*(\+|\*|\{\d+,?\d*\})|\((?:[^()\\]|\\.)*(\+|\*)(?:[^()\\]|\\.)*\)\s*(\+|\*|\{\d+)/.test(patStr);
+        if (isUnsafeRegex) {
+            return cleanText.split(/\n\s*\n+/).filter(b => b.trim()).length;
+        }
         try {
             const re = new RegExp(patStr, "g");
             let fullMatchRe = null;

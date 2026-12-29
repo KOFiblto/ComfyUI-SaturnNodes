@@ -153,30 +153,36 @@ class FloatingLatentDock {
 
     getMaxWidth() {
         if (this._dragOverrideMaxW) return this._dragOverrideMaxW;
+        const maxAllowedW = (typeof window !== "undefined" && window.innerWidth)
+            ? Math.max(DOCK_MIN_SIZE, window.innerWidth - 32)
+            : DOCK_MAX_SIZE;
         try {
             const saved = localStorage.getItem(`Comfy.SaturnNodes.DockSize.${this.getScreenProfileKey()}`);
             if (saved) {
                 const parsed = JSON.parse(saved);
-                if (parsed && typeof parsed.maxW === "number") return clampDockSize(parsed.maxW);
+                if (parsed && typeof parsed.maxW === "number") return Math.min(clampDockSize(parsed.maxW), maxAllowedW);
             }
         } catch (_) {}
         const val = this.getSetting("SaturnNodes.👁️ Live Preview.02a_FloatingDockMaxWidth", "280px");
         const parsed = parseInt(String(val), 10);
-        return isNaN(parsed) ? 280 : clampDockSize(parsed);
+        return Math.min(isNaN(parsed) ? 280 : clampDockSize(parsed), maxAllowedW);
     }
 
     getMaxHeight() {
         if (this._dragOverrideMaxH) return this._dragOverrideMaxH;
+        const maxAllowedH = (typeof window !== "undefined" && window.innerHeight)
+            ? Math.max(DOCK_MIN_SIZE, window.innerHeight - 96)
+            : DOCK_MAX_SIZE;
         try {
             const saved = localStorage.getItem(`Comfy.SaturnNodes.DockSize.${this.getScreenProfileKey()}`);
             if (saved) {
                 const parsed = JSON.parse(saved);
-                if (parsed && typeof parsed.maxH === "number") return clampDockSize(parsed.maxH);
+                if (parsed && typeof parsed.maxH === "number") return Math.min(clampDockSize(parsed.maxH), maxAllowedH);
             }
         } catch (_) {}
         const val = this.getSetting("SaturnNodes.👁️ Live Preview.02b_FloatingDockMaxHeight", "280px");
         const parsed = parseInt(String(val), 10);
-        return isNaN(parsed) ? 280 : clampDockSize(parsed);
+        return Math.min(isNaN(parsed) ? 280 : clampDockSize(parsed), maxAllowedH);
     }
 
     init() {
@@ -620,6 +626,12 @@ class FloatingLatentDock {
         `;
         this.setupDockResizeHandle(resizeHandle);
         this.dockEl.appendChild(resizeHandle);
+
+        // Set initial placeholder dimensions so the dock never collapses to 2px×2px before first image (AUD-061)
+        const initW = Math.max(140, Math.min(this.getMaxWidth(), 320));
+        const initH = Math.max(100, Math.min(this.getMaxHeight(), 220));
+        this.dockEl.style.width = `${initW}px`;
+        this.dockEl.style.height = `${initH}px`;
 
         document.body.appendChild(this.dockEl);
         this.updateVisibility();

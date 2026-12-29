@@ -267,13 +267,18 @@ function buildBaseMatrix(version) {
         setFunc(i, 6, dark);
     }
 
-    // Alignment patterns
+    // Alignment patterns (ISO/IEC 18004: skip only the 3 finder-pattern corners,
+    // NOT timing-pattern intersections on V7-V10) (AUD-101)
     const pos = ALIGN_POS[version];
     for (let i = 0; i < pos.length; i++) {
         for (let j = 0; j < pos.length; j++) {
+            const isFinderCorner =
+                (i === 0 && j === 0) ||
+                (i === 0 && j === pos.length - 1) ||
+                (i === pos.length - 1 && j === 0);
+            if (isFinderCorner) continue;
             const cr = pos[i];
             const cc = pos[j];
-            if (reserved[cr][cc]) continue;
             for (let dr = -2; dr <= 2; dr++) {
                 for (let dc = -2; dc <= 2; dc++) {
                     const dist = Math.max(Math.abs(dr), Math.abs(dc));

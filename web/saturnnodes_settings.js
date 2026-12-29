@@ -62,17 +62,32 @@ async function writeComfySetting(id, value) {
     } catch (_) {}
 }
 
-async function postSaturnNodesSettings(bodyObj) {
-    try {
-        return await authenticatedFetch("/saturnnodes/settings", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(bodyObj)
-        });
-    } catch (e) {
-        console.warn("[SaturnNodes Settings] Failed to save setting:", e);
-        return null;
-    }
+let _settingsSaveChain = null;
+
+function postSaturnNodesSettings(bodyObj) {
+    const task = async () => {
+        try {
+            const res = await authenticatedFetch("/saturnnodes/settings", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(bodyObj)
+            });
+            if (!res || !res.ok) {
+                console.warn("[SaturnNodes Settings] Server rejected settings update:", res?.status);
+            }
+            return res;
+        } catch (e) {
+            console.warn("[SaturnNodes Settings] Failed to save setting:", e);
+            return null;
+        }
+    };
+    const next = _settingsSaveChain ? _settingsSaveChain.then(task, task) : task();
+    const tracked = next.catch(() => {});
+    _settingsSaveChain = tracked;
+    tracked.finally(() => {
+        if (_settingsSaveChain === tracked) _settingsSaveChain = null;
+    });
+    return next;
 }
 
 let isHydratingBackend = false;

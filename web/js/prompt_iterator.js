@@ -14,7 +14,9 @@ app.registerExtension({
                 if (node && node.widgets) {
                     const statusWidget = node.widgets.find(w => w.name === "Progress");
                     if (statusWidget) {
-                        statusWidget.value = `Run ${data.current_run} / ${data.total_runs}`;
+                        statusWidget.value = (typeof data.status_text === "string" && data.status_text.trim())
+                            ? data.status_text
+                            : `Run ${data.current_run} / ${data.total_runs}`;
                         app.graph?.setDirtyCanvas(true, true);
                     }
                 }
@@ -38,6 +40,7 @@ app.registerExtension({
 
             // 1. Live Progress Status Widget
             const statusWidget = node.addWidget("text", "Progress", "Ready (-- / --)", () => {}, { serialize: false });
+            statusWidget.serialize = false;
             statusWidget.disabled = true;
 
             // 2. Reset Counter (0) Button

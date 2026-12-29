@@ -151,9 +151,15 @@ function verifyAndDecodeQr(qr) {
     for (let r = size - 8; r < size; r++) for (let c = 0; c < 9; c++) mark(r, c);
     for (let i = 8; i < size - 8; i++) { mark(6, i); mark(i, 6); }
     const pos = ALIGN_POS[version];
-    for (const cr of pos) {
-        for (const cc of pos) {
-            if (reserved[cr][cc]) continue;
+    for (let i = 0; i < pos.length; i++) {
+        for (let j = 0; j < pos.length; j++) {
+            const isFinderCorner =
+                (i === 0 && j === 0) ||
+                (i === 0 && j === pos.length - 1) ||
+                (i === pos.length - 1 && j === 0);
+            if (isFinderCorner) continue;
+            const cr = pos[i];
+            const cc = pos[j];
             for (let dr = -2; dr <= 2; dr++) for (let dc = -2; dc <= 2; dc++) mark(cr + dr, cc + dc);
         }
     }

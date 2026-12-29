@@ -1080,9 +1080,13 @@ PWA_HTML = """<!DOCTYPE html>
 
   async function fetchJson(url) {
     var res = await fetch(url, { credentials: "same-origin", cache: "no-store" });
-    if (res.status === 401 || res.status === 403) {
+    if (res.status === 401) {
       window.location.reload();
       throw new Error("Unauthorized");
+    }
+    if (res.status === 403) {
+      syncLabel.textContent = "Gallery disabled";
+      throw new Error("Forbidden");
     }
     if (!res.ok) throw new Error("HTTP " + res.status);
     return res.json();
@@ -1146,7 +1150,7 @@ PWA_HTML = """<!DOCTYPE html>
           toPrepend.push(topItems[i]);
         }
       }
-      if (toPrepend.length > 0 && toPrepend.length < PAGE_SIZE) {
+      if (toPrepend.length > 0 && toPrepend.length < PAGE_SIZE && newTotal >= totalOutputs) {
         var openPath = (!lightbox.hidden && currentIndex >= 0 && items[currentIndex]) ? items[currentIndex].path : null;
         var frag = document.createDocumentFragment();
         for (var j = 0; j < toPrepend.length; j++) {
@@ -1156,15 +1160,15 @@ PWA_HTML = """<!DOCTYPE html>
         items = toPrepend.concat(items);
         grid.insertBefore(frag, grid.firstChild);
         reindexTiles();
+        totalOutputs = newTotal;
+        hasMore = items.length < totalOutputs;
         if (openPath) {
           var found = items.findIndex(function(x) { return x.path === openPath; });
           if (found >= 0) {
             currentIndex = found;
-            lbCounter.textContent = (currentIndex + 1) + " / " + totalOutputs;
+            lbCounter.textContent = (currentIndex + 1) + " / " + Math.max(totalOutputs, items.length);
           }
         }
-        totalOutputs = newTotal;
-        hasMore = items.length < totalOutputs;
         if (items.length > 0) lastNewestMtime = Math.max(lastNewestMtime, items[0].mtime || 0);
         lastTotalCount = newTotal;
         updateSummary();
@@ -1326,7 +1330,10 @@ PWA_HTML = """<!DOCTYPE html>
     ta.focus();
     ta.select();
     try {
-      document.execCommand("copy");
+      var copied = document.execCommand("copy");
+      if (!copied) {
+        throw new Error("execCommand('copy') returned false");
+      }
     } finally {
       document.body.removeChild(ta);
     }

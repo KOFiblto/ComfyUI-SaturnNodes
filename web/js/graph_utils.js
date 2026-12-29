@@ -14,6 +14,27 @@ export function findGraphNode(nodeId, rootGraph) {
     const target = String(nodeId);
     const visited = new Set();
 
+    // Support subgraph composite IDs like "6:17" by walking parent -> subgraph -> child (AUD-099)
+    if (target.includes(":")) {
+        const parts = target.split(":").filter(Boolean);
+        let curGraph = rootGraph;
+        let curNode = null;
+        for (let i = 0; i < parts.length; i++) {
+            const seg = parts[i];
+            const nodes = curGraph?._nodes || curGraph?.nodes || [];
+            curNode = Array.isArray(nodes) ? nodes.find((n) => n && String(n.id) === seg) : null;
+            if (!curNode) break;
+            if (i < parts.length - 1) {
+                curGraph = curNode.subgraph || curNode.inner_graph || (typeof curNode.getInnerGraph === "function" ? curNode.getInnerGraph() : null);
+                if (!curGraph) {
+                    curNode = null;
+                    break;
+                }
+            }
+        }
+        if (curNode) return curNode;
+    }
+
     function search(graph) {
         if (!graph || typeof graph !== "object" || visited.has(graph)) return null;
         visited.add(graph);

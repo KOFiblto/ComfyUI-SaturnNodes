@@ -321,7 +321,7 @@ let lastInteractedAssetCard = null;
 let lastInteractedAssetKey = null;
 
 const ASSET_CARD_SELECTOR =
-    "div[data-virtual-grid-item], [data-asset-id], .asset-card, [data-testid='asset-card'], [data-node-id], .lg-node, .comfy-image-preview";
+    "div[data-virtual-grid-item], [data-asset-id], .asset-card, [data-testid='asset-card'], .comfy-image-preview";
 
 function anyCopyActionEnabled() {
     return (
