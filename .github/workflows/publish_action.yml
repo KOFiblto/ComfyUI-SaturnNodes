@@ -11,9 +11,11 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
     steps:
     - name: Checkout repository
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
     - name: Check if version is pre-release
       id: ver
       run: |
@@ -38,7 +40,7 @@ jobs:
         fi
     - name: Publish Custom Node
       if: steps.ver.outputs.is_prerelease != 'true'
-      uses: Comfy-Org/publish-node-action@main
+      uses: Comfy-Org/publish-node-action@d2366e7abb6ab16f3bb03e3520ae25c8cf749bc9 # main
       with:
         personal_access_token: ${{ secrets.REGISTRY_ACCESS_TOKEN }}
     - name: Attach CHANGELOG section to the published version
