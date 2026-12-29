@@ -860,7 +860,14 @@ except Exception as _netmon_err:
 
 
 def _run_startup_state_cleanup():
-    """Background startup sweep to prune stale/excess entries from cycle & iterator state files."""
+    """Background startup sweep to prune stale/excess entries and honor launch-clear flags."""
+    try:
+        from .nodes.prompt_iterator import is_clear_prompt_iterator_on_launch, clear_state as clear_prompt_iterator_state
+        if is_clear_prompt_iterator_on_launch():
+            if clear_prompt_iterator_state():
+                print("[SaturnNodes] Startup cleanup cleared Prompt Queue Iterator state (CLEAR_PROMPT_ITERATOR_ON_LAUNCH=true).")
+    except Exception:
+        pass
     try:
         user_dir = get_saturnnodes_user_dir()
         targets = (

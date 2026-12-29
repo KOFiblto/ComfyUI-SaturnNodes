@@ -16,19 +16,23 @@ function countPromptsInText(text, separator, customRegex) {
             return cleanText.split(/\n\s*\n+/).filter(b => b.trim()).length;
         }
         try {
+            // Match backend parse_prompt_blocks() finditer span algorithm (AUD-112)
             const re = new RegExp(patStr, "g");
-            let fullMatchRe = null;
-            try {
-                fullMatchRe = new RegExp(`^(?:${patStr})$`);
-            } catch (_) {
-                fullMatchRe = null;
-            }
-            const rawBlocks = cleanText.split(re);
             let count = 0;
-            for (const b of rawBlocks) {
-                if (b.trim() && (!fullMatchRe || !fullMatchRe.test(b))) {
+            let lastEnd = 0;
+            let m;
+            while ((m = re.exec(cleanText)) !== null) {
+                if (m[0].length === 0) {
+                    re.lastIndex = m.index + 1;
+                    continue;
+                }
+                if (cleanText.slice(lastEnd, m.index).trim()) {
                     count++;
                 }
+                lastEnd = m.index + m[0].length;
+            }
+            if (cleanText.slice(lastEnd).trim()) {
+                count++;
             }
             return count;
         } catch (e) {

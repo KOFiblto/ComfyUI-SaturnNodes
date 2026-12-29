@@ -120,8 +120,10 @@ app.registerExtension({
                     });
                     if (!resp.ok) {
                         const errData = await resp.json().catch(() => ({}));
-                        const errMsg = errData.error || `Failed to send decision (${resp.status})`;
-                        node.enableDecisionButtons();
+                        const errMsg = errData.error || errData.message || `Failed to send decision (${resp.status})`;
+                        if (!(resp.status === 400 && /not waiting/i.test(errMsg))) {
+                            node.enableDecisionButtons();
+                        }
                         showDecisionError(errMsg);
                     }
                 } catch (e) {
