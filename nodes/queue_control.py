@@ -1147,6 +1147,40 @@ def setup_queue_control_routes(server):
             snapshot = dict(persistent_manager.batch_meta)
         return web.json_response(snapshot)
 
+    @routes.get("/saturnnodes/batch_queue/assets_map")
+    async def get_batch_queue_assets_map(request):
+        if not is_local_request(request):
+            return web.json_response({"error": "Forbidden: Local access only"}, status=403)
+        files_map = {}
+        try:
+            from . import generation_times
+            data = generation_times._load_data()
+            entries = data.get("entries") if isinstance(data, dict) else None
+            if isinstance(entries, dict):
+                for rel_path, entry in entries.items():
+                    if not isinstance(entry, dict):
+                        continue
+                    pid = entry.get("prompt_id")
+                    if not pid:
+                        continue
+                    norm = str(rel_path).replace("\\", "/").strip("/")
+                    if not norm:
+                        continue
+                    pid_str = str(pid)
+                    files_map[norm] = pid_str
+                    bare = norm.rsplit("/", 1)[-1]
+                    if bare:
+                        files_map.setdefault(bare, pid_str)
+                        stem = os.path.splitext(norm)[0]
+                        if stem:
+                            files_map.setdefault(stem, pid_str)
+                        bare_stem = os.path.splitext(bare)[0]
+                        if bare_stem:
+                            files_map.setdefault(bare_stem, pid_str)
+        except Exception:
+            pass
+        return web.json_response({"files": files_map})
+
     @routes.post("/saturnnodes/batch_queue/sync")
     async def sync_batch_queue_data(request):
         if not is_authenticated_local_request(request):

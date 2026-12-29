@@ -5,6 +5,16 @@ All notable changes to `ComfyUI-SaturnNodes` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.8.1] - Unreleased
+
+### Added
+- **Independent Batch Queue & Media Assets Visualization Settings**: Added independent **`Queue History Batch Visualization`** (`Vertical Line` / `Colored Background` / `None`), **`Asset Pane Batch Visualization`** (`Vertical Line` / `Colored Background` / `None`, including tinted thumbnail/letterbox background in Colored mode), and **`Batch Item Counter (● i/N)`** (`Both` / `Queue History Only` / `Asset Pane Only` / `Off`) settings under Settings → `🧬 Batch Queue`, backed by `GET /saturnnodes/batch_queue/assets_map` and live `executed` output tracking in `web/batch_queue.js`.
+
+### Fixed
+- **rgthree-comfy Topbar Progress Bar After Reload (`??% - ???` & Promise Rejection Storm)**: Switched queue hydration in `web/persistent_queue.js` to `/api/queue` (also unwrapping `{ prompt: [...] }` objects from `api.getQueue()`), hydrated all running/pending prompts immediately on setup, settled `"unknown"` and timed-out `apiPrompt` resolvers so `prompt_service.js:43` no longer emits `Uncaught (in promise) undefined`, and preserved live executing node/step/pass state across reloads.
+- **Queue Height Persistence Across Reloads**: Initialized `saturnQueueHeightPx` from `getEffectiveQueueHeight()` on startup and after setting registration in `web/saturnnodes_settings.js` so dragged/configured queue overlay heights persist across page reloads.
+- **Floating Live Latent Dock Final Image & Workflow Tab-Swap Glitch**: Defined the final image universally as the last image produced by a run (saved output preferred, falling back to the final image of any type on `execution_success`, and promoting intermediate `"Decoded Preview"` to `"Final Image"` on completion) in `web/floating_latent_dock.js`, and suppressed DOM `blob:` scraping once WebSocket binary previews are active (plus snapshotting existing canvas previews on `afterConfigureGraph`) in `web/js/preview_manager.js` so switching workflow tabs mid-run never flashes another workflow's cached image.
+- **Character Presets Caching & Lookup Speedup**: Replaced repeated directory walks and O(N×M) LoRA scans in `nodes/character_presets.py` with a single-pass directory snapshot, O(1) LoRA lookup index, `mtime`-cached `load_usage()`, and cached `_build_presets_response()` (`~11–17×` faster on 190+ presets).
 ## [2.8.0] - 2026-12-28
 
 ### Added

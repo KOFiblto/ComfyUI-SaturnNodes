@@ -46,13 +46,17 @@ const BATCH_COLORS = [
 const STORAGE_KEY = "saturnnodes_batch_queue_meta";
 const BATCH_COUNTER_KEY = "saturnnodes_batch_counter";
 const SETTING_ID = "SaturnNodes.🎨 Batch Queue.01_ShowBatchLines";
+const SETTING_BATCH_STYLE = "SaturnNodes.🎨 Batch Queue.01a_BatchVisualStyle";
 const SETTING_SHOW_BATCH_COUNTER = "SaturnNodes.🎨 Batch Queue.01b_ShowBatchCounter";
+const SETTING_SHOW_BATCH_ASSETS = "SaturnNodes.🎨 Batch Queue.01c_ShowBatchInAssets";
 const SETTING_SNAPSHOT_GUARD = "SaturnNodes.🎨 Batch Queue.02_SnapshotGuard";
 const SETTING_TAB_SAFE_BATCH = "SaturnNodes.🎨 Batch Queue.03_TabSafeBatchSubmission";
 const SETTING_LOCK_SWITCH_DURING_BATCH = "SaturnNodes.🎨 Batch Queue.04_LockWorkflowSwitchDuringBatch";
 
 // In-memory registry mapping prompt_id -> batch metadata
 let batchRegistry = new Map();
+// Map of output relative path / bare filename / stem -> prompt_id (for Media Assets pane batch grouping)
+let assetFileToPrompt = new Map();
 let activeBatchContext = null;
 let batchCounter = 0;
 
@@ -267,6 +271,47 @@ function injectBatchStyles() {
             color: var(--muted-foreground, var(--descrip-text, #808a96));
             opacity: 0.85;
         }
+
+        /* Lightly Colored Batch Background (matching Colored Workflow Tabs) */
+        .saturnnodes-batch-tinted {
+            background: color-mix(in srgb, var(--saturn-batch-color, #60a5fa) 14%, var(--secondary, transparent)) !important;
+            border-color: color-mix(in srgb, var(--saturn-batch-color, #60a5fa) 34%, var(--border, transparent)) !important;
+            box-shadow: inset 3px 0 0 color-mix(in srgb, var(--saturn-batch-color, #60a5fa) 72%, transparent);
+            border-radius: 6px;
+        }
+
+        .saturnnodes-batch-tinted:hover {
+            background: color-mix(in srgb, var(--saturn-batch-color, #60a5fa) 20%, var(--secondary, transparent)) !important;
+            border-color: color-mix(in srgb, var(--saturn-batch-color, #60a5fa) 48%, var(--border, transparent)) !important;
+        }
+
+        /* Assets Pane Vertical Line Accent */
+        .saturnnodes-asset-batch-line {
+            position: relative !important;
+            box-shadow: inset 3px 0 0 color-mix(in srgb, var(--saturn-batch-color, #60a5fa) 88%, transparent) !important;
+            border-radius: 6px;
+        }
+
+        /* Compact Asset Pane Batch Counter Pill */
+        .saturnnodes-asset-batch-badge {
+            position: absolute;
+            top: 6px;
+            left: 6px;
+            z-index: 25;
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            padding: 2px 6px;
+            border-radius: 9999px;
+            background: rgba(15, 17, 22, 0.82);
+            border: 1px solid color-mix(in srgb, var(--saturn-batch-color, #60a5fa) 55%, rgba(255, 255, 255, 0.16));
+            backdrop-filter: blur(4px);
+            font-size: 10.5px;
+            line-height: 1;
+            font-variant-numeric: tabular-nums;
+            pointer-events: none;
+            user-select: none;
+        }
     `;
     document.head.appendChild(style);
 }
@@ -480,8 +525,199 @@ function isBatchQueueEnabled() {
     return getBoolSetting(app, SETTING_ID, true);
 }
 
+function getBatchVisualStyle() {
+    try {
+        const val = app?.extensionManager?.setting?.get?.(SETTING_BATCH_STYLE)
+            ?? app?.ui?.settings?.getSettingValue?.(SETTING_BATCH_STYLE)
+            ?? app?.ui?.settings?.get?.(SETTING_BATCH_STYLE);
+        if (val === "line" || val === "colored" || val === "none") return val;
+    } catch (_) {}
+    return "line";
+}
+
 function isBatchCounterEnabled() {
     return getBoolSetting(app, SETTING_SHOW_BATCH_COUNTER, true);
+}
+
+function isBatchAssetsEnabled() {
+    return getBoolSetting(app, SETTING_SHOW_BATCH_ASSETS, true);
+}
+
+function applyBatchTintToElement(element, color) {
+    if (!element) return;
+    const safeColor = normalizeBatchColor(color);
+    element.style?.setProperty?.("--saturn-batch-color", safeColor);
+    element.classList?.add?.("saturnnodes-batch-tinted");
+}
+
+function removeBatchTintFromElement(element) {
+    if (!element) return;
+    element.classList?.remove?.("saturnnodes-batch-tinted");
+    element.classList?.remove?.("saturnnodes-asset-batch-line");
+    if (!element.classList?.contains?.("saturnnodes-batch-tinted") && !element.classList?.contains?.("saturnnodes-asset-batch-line")) {
+        element.style?.removeProperty?.("--saturn-batch-color");
+    }
+}
+
+function registerAssetOutputFile(filename, subfolder, promptId) {
+    if (!filename || !promptId) return;
+    const sub = String(subfolder || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+    const fname = String(filename).replace(/\\/g, "/").replace(/^\/+/, "");
+    const rel = sub ? `${sub}/${fname}` : fname;
+    const pid = String(promptId);
+    const stripExt = (s) => s.replace(/\.[^./\\]+$/, "");
+    assetFileToPrompt.set(rel, pid);
+    assetFileToPrompt.set(fname, pid);
+    assetFileToPrompt.set(stripExt(rel), pid);
+    assetFileToPrompt.set(stripExt(fname), pid);
+}
+
+function resolvePromptIdForAssetCard(card) {
+    if (!card || assetFileToPrompt.size === 0) return null;
+    const tryKey = (raw) => {
+        if (!raw) return null;
+        const cleaned = String(raw).replace(/\\/g, "/").trim().replace(/^\/+/, "");
+        if (!cleaned) return null;
+        if (assetFileToPrompt.has(cleaned)) return assetFileToPrompt.get(cleaned);
+        const noExt = cleaned.replace(/\.[^./\\]+$/, "");
+        if (assetFileToPrompt.has(noExt)) return assetFileToPrompt.get(noExt);
+        const bare = cleaned.split("/").pop();
+        if (bare && assetFileToPrompt.has(bare)) return assetFileToPrompt.get(bare);
+        const bareNoExt = bare ? bare.replace(/\.[^./\\]+$/, "") : "";
+        if (bareNoExt && assetFileToPrompt.has(bareNoExt)) return assetFileToPrompt.get(bareNoExt);
+        return null;
+    };
+
+    // 1. Check <img src="/api/view?filename=...&subfolder=...">
+    const img = card.querySelector?.("img");
+    if (img && img.src) {
+        try {
+            const url = new URL(img.src, window.location.origin);
+            const fn = url.searchParams.get("filename");
+            const sf = url.searchParams.get("subfolder") || "";
+            if (fn) {
+                const hit = tryKey(sf ? `${sf}/${fn}` : fn);
+                if (hit) return hit;
+            }
+        } catch (_) {}
+    }
+
+    // 2. Check card label / title text (handles native /api/assets/<uuid>/content cards)
+    const candidates = [];
+    if (card.getAttribute?.("title")) candidates.push(card.getAttribute("title"));
+    if (typeof card.querySelectorAll === "function") {
+        for (const el of card.querySelectorAll("[title], p, span, div")) {
+            if (el.closest?.(".saturnnodes-asset-batch-badge, .saturnnodes-batch-counter")) continue;
+            const t = el.getAttribute?.("title");
+            if (t) candidates.push(t);
+            if (el.children?.length === 0) {
+                const txt = (el.textContent || "").trim();
+                if (txt && txt.length >= 6 && txt.length <= 260 && !/^\d+x\d+$/i.test(txt) && !/^(PNG|WEBP|JPG|JPEG)\s+\d+/i.test(txt)) {
+                    candidates.push(txt);
+                }
+            }
+        }
+    }
+    for (const cand of candidates) {
+        const hit = tryKey(cand);
+        if (hit) return hit;
+    }
+    return null;
+}
+
+function removeAssetBatchBadge(card) {
+    if (!card) return;
+    const existing = card.querySelector?.(".saturnnodes-asset-batch-badge");
+    if (existing) existing.remove();
+}
+
+function renderAssetBatchBadge(card, itemIndex, batchCount, color) {
+    if (!card || batchCount <= 1) {
+        removeAssetBatchBadge(card);
+        return;
+    }
+    const safeColor = normalizeBatchColor(color);
+    const displayIndex = itemIndex + 1;
+    const sig = `${displayIndex}|${batchCount}|${safeColor}`;
+    let badge = card.querySelector?.(".saturnnodes-asset-batch-badge");
+    if (badge && badge.dataset?.saturnnodesAssetBadge === sig) return;
+    if (!badge) {
+        badge = document.createElement("span");
+        badge.className = "saturnnodes-asset-batch-badge";
+        const dot = document.createElement("span");
+        dot.className = "saturnnodes-batch-counter-dot";
+        const idxEl = document.createElement("span");
+        idxEl.className = "saturnnodes-batch-counter-index";
+        const totEl = document.createElement("span");
+        totEl.className = "saturnnodes-batch-counter-total";
+        badge.appendChild(dot);
+        badge.appendChild(idxEl);
+        badge.appendChild(totEl);
+        if (card.style && typeof getComputedStyle === "function" && getComputedStyle(card)?.position === "static") {
+            card.style.position = "relative";
+        }
+        card.appendChild(badge);
+    }
+    if (!badge.dataset) badge.dataset = {};
+    badge.dataset.saturnnodesAssetBadge = sig;
+    badge.style?.setProperty?.("--saturn-batch-color", safeColor);
+    badge.title = `Batch item ${displayIndex} of ${batchCount}`;
+    const dot = badge.children?.[0];
+    const idxEl = badge.children?.[1];
+    const totEl = badge.children?.[2];
+    if (dot?.style) dot.style.backgroundColor = safeColor;
+    if (idxEl) idxEl.textContent = String(displayIndex);
+    if (totEl) totEl.textContent = `/${batchCount}`;
+}
+
+function updateAssetsBatchVisuals() {
+    if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") return;
+    const styleMode = getBatchVisualStyle();
+    const showAssets = isBatchAssetsEnabled();
+    const showCounter = isBatchCounterEnabled();
+
+    const cards = Array.from(
+        document.querySelectorAll('div[data-virtual-grid-item], [data-asset-id], .asset-card, [data-testid="asset-card"]')
+    ).filter((card) => !card.closest?.('[data-job-id], [data-testid="job-assets-list"]'));
+
+    if (!showAssets || (styleMode === "none" && !showCounter)) {
+        for (const card of cards) {
+            removeBatchTintFromElement(card);
+            removeAssetBatchBadge(card);
+        }
+        return;
+    }
+
+    for (const card of cards) {
+        const pid = resolvePromptIdForAssetCard(card);
+        const info = pid ? batchRegistry.get(pid) : null;
+        if (!info || !info.batchId) {
+            removeBatchTintFromElement(card);
+            removeAssetBatchBadge(card);
+            continue;
+        }
+        const color = normalizeBatchColor(info.color);
+        const batchCount = Math.max(1, Number(info.batchCount) || 1);
+        const rawIdx = Number.isInteger(info.itemIndex) ? info.itemIndex : 0;
+        const itemIndex = Math.min(Math.max(0, rawIdx), batchCount - 1);
+
+        if (styleMode === "colored") {
+            card.classList?.remove?.("saturnnodes-asset-batch-line");
+            applyBatchTintToElement(card, color);
+        } else if (styleMode === "line") {
+            card.classList?.remove?.("saturnnodes-batch-tinted");
+            card.style?.setProperty?.("--saturn-batch-color", color);
+            card.classList?.add?.("saturnnodes-asset-batch-line");
+        } else {
+            removeBatchTintFromElement(card);
+        }
+
+        if (showCounter) {
+            renderAssetBatchBadge(card, itemIndex, batchCount, color);
+        } else {
+            removeAssetBatchBadge(card);
+        }
+    }
 }
 
 function isSnapshotGuardEnabled() {
@@ -798,7 +1034,10 @@ async function syncBatchToServer(promptId, batchInfo) {
 async function loadBatchFromServer() {
     try {
         if (!api || !api.fetchApi) return;
-        const res = await api.fetchApi("/saturnnodes/batch_queue/data", { cache: "no-store" }).catch(() => null);
+        const [res, assetsRes] = await Promise.all([
+            api.fetchApi("/saturnnodes/batch_queue/data", { cache: "no-store" }).catch(() => null),
+            api.fetchApi("/saturnnodes/batch_queue/assets_map", { cache: "no-store" }).catch(() => null),
+        ]);
         if (res && res.ok) {
             const data = await res.json();
             if (data && typeof data === "object") {
@@ -814,6 +1053,15 @@ async function loadBatchFromServer() {
                     batchRegistry.set(key, info);
                 }
                 saveStorage();
+            }
+        }
+        if (assetsRes && assetsRes.ok) {
+            const assetsData = await assetsRes.json();
+            const files = assetsData?.files;
+            if (files && typeof files === "object") {
+                for (const [key, pid] of Object.entries(files)) {
+                    if (key && pid) assetFileToPrompt.set(String(key), String(pid));
+                }
             }
         }
     } catch (e) {}
@@ -842,13 +1090,19 @@ function scheduleBatchVisualRefresh(durationMs = 1200) {
     refresh();
 }
 
-// Refresh visual lines in DOM for both v1 and v2
+// Refresh visual lines/tints in DOM for both v1/v2 Queue and Assets pane
 function updateQueueBatchVisuals() {
-    const showLines = isBatchQueueEnabled();
-    const showCounter = isBatchCounterEnabled();
+    const showInQueue = isBatchQueueEnabled();
+    const styleMode = getBatchVisualStyle();
+    const showLines = showInQueue && styleMode === "line";
+    const showTint = showInQueue && styleMode === "colored";
+    const showCounter = showInQueue && isBatchCounterEnabled();
 
     if (!showLines) {
         document.querySelectorAll(".saturnnodes-batch-line-wrap").forEach(el => el.remove());
+    }
+    if (!showTint) {
+        document.querySelectorAll('[data-job-id].saturnnodes-batch-tinted').forEach(el => removeBatchTintFromElement(el));
     }
     if (!showCounter) {
         document.querySelectorAll(".saturnnodes-batch-counter").forEach(el => {
@@ -857,7 +1111,11 @@ function updateQueueBatchVisuals() {
             parent?.classList?.remove?.("saturnnodes-has-batch-counter");
         });
     }
-    if (!showLines && !showCounter) {
+
+    // Update Media Assets pane cards independently of Queue visibility toggle
+    updateAssetsBatchVisuals();
+
+    if (!showLines && !showTint && !showCounter) {
         return;
     }
 
@@ -886,6 +1144,7 @@ function updateQueueBatchVisuals() {
     if (!visiblePromptIds.length) return;
     for (const el of duplicateElements) {
         removeBatchLineFromElement(el);
+        removeBatchTintFromElement(el);
         removeBatchCounterFromElement(el);
     }
 
@@ -911,6 +1170,7 @@ function updateQueueBatchVisuals() {
         const info = batchRegistry.get(pid);
         if (!info || !info.batchId) {
             removeBatchLineFromElement(el);
+            removeBatchTintFromElement(el);
             removeBatchCounterFromElement(el);
             continue;
         }
@@ -928,6 +1188,14 @@ function updateQueueBatchVisuals() {
             renderBatchCounterOnElement(el, itemIndex, batchCount, color);
         } else {
             removeBatchCounterFromElement(el);
+        }
+
+        if (showTint) {
+            removeBatchLineFromElement(el);
+            applyBatchTintToElement(el, color);
+            continue;
+        } else {
+            removeBatchTintFromElement(el);
         }
 
         if (!showLines) {
@@ -1359,12 +1627,24 @@ app.registerExtension({
         installWorkflowSwitchGuard();
         loadBatchFromServer().then(() => scheduleBatchVisualRefresh(1200));
 
-        // Listen for queue changes
+        // Listen for queue changes and newly executed output images (for Assets batch map)
         if (api && api.addEventListener) {
             const refreshAfterQueueEvent = () => scheduleBatchVisualRefresh();
             api.addEventListener("status", refreshAfterQueueEvent);
             api.addEventListener("execution_start", refreshAfterQueueEvent);
             api.addEventListener("executing", refreshAfterQueueEvent);
+            api.addEventListener("executed", (e) => {
+                const pid = e?.detail?.prompt_id;
+                const imgs = e?.detail?.output?.images;
+                if (pid && Array.isArray(imgs)) {
+                    for (const im of imgs) {
+                        if (im && im.filename && (im.type === "output" || !im.type)) {
+                            registerAssetOutputFile(im.filename, im.subfolder, pid);
+                        }
+                    }
+                }
+                scheduleBatchVisualRefresh();
+            });
             api.addEventListener("execution_success", refreshAfterQueueEvent);
             api.addEventListener("execution_error", refreshAfterQueueEvent);
             api.addEventListener("execution_interrupted", refreshAfterQueueEvent);
@@ -1384,7 +1664,7 @@ app.registerExtension({
         // inserted with its rows already built, producing no later mutation
         // inside the table.
         const QUEUE_MUTATION_SELECTOR =
-            '[data-testid="job-assets-list"], .comfy-table, [data-job-id]';
+            '[data-testid="job-assets-list"], .comfy-table, [data-job-id], div[data-virtual-grid-item], [data-asset-id], .asset-card, [data-testid="asset-card"]';
         const mutationTouchesQueue = (m) => {
             if (m.target && m.target.nodeType === 1) {
                 if (m.target.closest?.(QUEUE_MUTATION_SELECTOR) ||

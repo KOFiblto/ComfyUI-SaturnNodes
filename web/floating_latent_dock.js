@@ -85,6 +85,8 @@ class FloatingLatentDock {
         this.runLoadingIsIntermediate = false;
         this.historyFetchAttempted = false;
         this.pendingFinalCandidate = null;
+        this.pendingFinalAnyCandidate = null;
+        this.runSawIntermediateDecoded = false;
         this.runAborted = false;
 
         // Inspecting Lightbox state (matching ComfyUI core MediaLightbox)
@@ -1037,6 +1039,8 @@ class FloatingLatentDock {
             this.runLoadingIsIntermediate = false;
             this.historyFetchAttempted = false;
             this.pendingFinalCandidate = null;
+            this.pendingFinalAnyCandidate = null;
+            this.runSawIntermediateDecoded = false;
             this.runAborted = false;
             this.currentPromptId = event?.detail?.prompt_id ? String(event.detail.prompt_id) : null;
             // Cancel any still-pending output load from the previous run, but
@@ -1065,10 +1069,22 @@ class FloatingLatentDock {
                 }
                 this.idleHidden = true;
             } else if (mode === DOCK_MODE_VIEW_IMAGE) {
-                if (!this.runAborted && this.pendingFinalCandidate && !this.runSawFinalImage && !this.runLoadingFinalImage) {
-                    const candidate = this.pendingFinalCandidate;
-                    this.pendingFinalCandidate = null;
-                    this._loadFinalImage(candidate, { isSavedOutput: true });
+                if (!this.runAborted && !this.runSawFinalImage && !this.runLoadingFinalImage) {
+                    if (this.pendingFinalCandidate) {
+                        const candidate = this.pendingFinalCandidate;
+                        this.pendingFinalCandidate = null;
+                        this.pendingFinalAnyCandidate = null;
+                        this._loadFinalImage(candidate, { isSavedOutput: true });
+                    } else if (this.pendingFinalAnyCandidate) {
+                        const candidate = this.pendingFinalAnyCandidate;
+                        this.pendingFinalAnyCandidate = null;
+                        this._loadFinalImage(candidate, { isSavedOutput: false });
+                    } else if (this.runSawIntermediateDecoded && this.currentImg) {
+                        this.displayedFinalImage = true;
+                        this.runSawFinalImage = true;
+                        this.pendingFinalImage = false;
+                        if (this.titleTextEl) this.titleTextEl.textContent = "Final Image";
+                    }
                 }
                 // Stay visible with the last latent until the decoded output
                 // image replaces it. Track per-run final image receipt so a
@@ -1139,30 +1155,35 @@ class FloatingLatentDock {
         }
         const showIntermediate = this.getShowIntermediateDecoded();
         const output = event?.detail?.output;
-        // Always track the latest saved output candidate so execution_success
-        // can flush it without an unnecessary /history fetch.
+        // Track both the latest saved output (preferred) and the latest image of
+        // any type so the final image is always the last image produced by the run.
         const savedPicked = this.pickBestOutputImage(output?.images, { allowTemp: false });
+        const anyPicked = this.pickBestOutputImage(output?.images, { allowTemp: true });
         if (savedPicked) {
             this.pendingFinalCandidate = savedPicked.image;
         }
+        if (anyPicked) {
+            this.pendingFinalAnyCandidate = anyPicked.image;
+        }
         if (showIntermediate) {
-            const picked = this.pickBestOutputImage(output?.images, { allowTemp: true });
-            if (!picked) return;
+            if (!anyPicked) return;
             const isIntermediate = this.isGenerating;
             if (isIntermediate || this.getDockMode() === DOCK_MODE_VIEW_IMAGE) {
-                this._loadFinalImage(picked.image, {
-                    isSavedOutput: picked.isSavedOutput,
+                this._loadFinalImage(anyPicked.image, {
+                    isSavedOutput: anyPicked.isSavedOutput,
                     isIntermediate,
                 });
             }
             return;
         }
-        // Default Assets-pane matching mode: only act in View Image mode and
-        // defer mid-run saved outputs until execution ends so live latents stay visible.
+        // Default mode: keep live latents uninterrupted during generation, then
+        // display the last image produced once execution finishes.
         if (this.getDockMode() !== DOCK_MODE_VIEW_IMAGE) return;
-        if (!this.isGenerating && savedPicked) {
+        const chosen = savedPicked || anyPicked;
+        if (!this.isGenerating && chosen) {
             this.pendingFinalCandidate = null;
-            this._loadFinalImage(savedPicked.image, { isSavedOutput: true });
+            this.pendingFinalAnyCandidate = null;
+            this._loadFinalImage(chosen.image, { isSavedOutput: chosen.isSavedOutput });
         }
     }
 
@@ -1170,10 +1191,28 @@ class FloatingLatentDock {
         const promptId = event?.detail?.prompt_id ? String(event.detail.prompt_id) : this.currentPromptId;
         if (promptId) this.currentPromptId = promptId;
         if (this.getDockMode() !== DOCK_MODE_VIEW_IMAGE) return;
+        // Mark run as no longer generating so the final image is titled "Final Image".
+        this.isGenerating = false;
         if (this.pendingFinalCandidate) {
             const candidate = this.pendingFinalCandidate;
             this.pendingFinalCandidate = null;
+            this.pendingFinalAnyCandidate = null;
             this._loadFinalImage(candidate, { isSavedOutput: true });
+            return;
+        }
+        if (this.pendingFinalAnyCandidate) {
+            const candidate = this.pendingFinalAnyCandidate;
+            this.pendingFinalAnyCandidate = null;
+            this._loadFinalImage(candidate, { isSavedOutput: false });
+            return;
+        }
+        if (this.runSawIntermediateDecoded && this.currentImg && !this.runSawFinalImage) {
+            this.displayedFinalImage = true;
+            this.runSawFinalImage = true;
+            this.pendingFinalImage = false;
+            if (this.titleTextEl) this.titleTextEl.textContent = "Final Image";
+            this.updateVisibility();
+            if (this.lightboxEl) this.updateLightbox();
             return;
         }
         if (this.runSawFinalImage || this.runLoadingFinalImage || this.historyFetchAttempted) return;
@@ -1201,9 +1240,9 @@ class FloatingLatentDock {
             if (token !== (this.finalImageToken || 0) || this.runSawFinalImage || this.runLoadingFinalImage) return;
             const entry = data?.[promptId] || data;
             const images = this.extractImagesFromHistoryOutputs(entry?.outputs);
-            const picked = this.pickBestOutputImage(images, { allowTemp: false });
+            const picked = this.pickBestOutputImage(images, { allowTemp: true });
             if (picked) {
-                this._loadFinalImage(picked.image, { isSavedOutput: true });
+                this._loadFinalImage(picked.image, { isSavedOutput: picked.isSavedOutput });
             } else {
                 this.pendingFinalImage = false;
                 this.displayedFinalImage = false;
@@ -1244,9 +1283,17 @@ class FloatingLatentDock {
                 if (!this.isGenerating && this.getDockMode() === DOCK_MODE_AUTO_HIDE) return;
                 if (!this.isGenerating && this.runSawFinalImage) return;
                 this.currentImg = img;
-                this.displayedFinalImage = false;
+                this.runSawIntermediateDecoded = true;
                 this.idleHidden = false;
-                if (this.titleTextEl) this.titleTextEl.textContent = "Decoded Preview";
+                if (!this.isGenerating && this.getDockMode() === DOCK_MODE_VIEW_IMAGE) {
+                    this.displayedFinalImage = true;
+                    this.runSawFinalImage = true;
+                    this.pendingFinalImage = false;
+                    if (this.titleTextEl) this.titleTextEl.textContent = "Final Image";
+                } else {
+                    this.displayedFinalImage = false;
+                    if (this.titleTextEl) this.titleTextEl.textContent = "Decoded Preview";
+                }
                 this.renderImageToDock(img);
                 this.updateVisibility();
                 this.requestPositionUpdate();
@@ -1573,6 +1620,11 @@ class FloatingLatentDock {
 // Register extension
 app.registerExtension({
     name: "ComfyUI.SaturnNodes.FloatingLatentDock",
+    afterConfigureGraph() {
+        // Snapshot the newly switched workflow's existing blob previews so DOM
+        // fallback scraping never hijacks the dock with another tab's old image.
+        PreviewManager.markExistingDomPreviewsSeen();
+    },
     async setup() {
         // Initialize floating dock on client startup
         new FloatingLatentDock();

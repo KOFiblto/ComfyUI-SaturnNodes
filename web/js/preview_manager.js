@@ -8,6 +8,7 @@ class PreviewManagerClass {
         this.initialized = false;
         this.pollTimer = null;
         this.isExecuting = false;
+        this.receivedWsPreview = false;
         this.seenDomPreviewSrcs = new Set();
         this.currentExecutingNodeId = null;
         this.previousUrl = null;
@@ -48,7 +49,7 @@ class PreviewManagerClass {
     }
 
     syncPolling() {
-        const shouldPoll = this.listeners.size > 0 && this.isExecuting;
+        const shouldPoll = this.listeners.size > 0 && this.isExecuting && !this.receivedWsPreview;
         if (shouldPoll && !this.pollTimer) {
             this.pollTimer = setInterval(() => {
                 if (this.listeners.size > 0 && this.isExecuting) {
@@ -139,6 +140,8 @@ class PreviewManagerClass {
             if (!detail) return;
             const { blob, nodeId, displayNodeId } = detail;
             if (!(blob instanceof Blob)) return;
+            this.receivedWsPreview = true;
+            this.stopPolling();
             this.setExecuting(true);
             const samplerId = displayNodeId ?? nodeId ?? this.currentExecutingNodeId ?? null;
             this.processBlob(blob, samplerId);
@@ -151,6 +154,8 @@ class PreviewManagerClass {
                 const blob = event?.detail;
                 if (!(blob instanceof Blob)) return;
 
+                this.receivedWsPreview = true;
+                this.stopPolling();
                 this.setExecuting(true);
                 const samplerId = this.currentExecutingNodeId !== null
                     ? this.currentExecutingNodeId
@@ -160,8 +165,22 @@ class PreviewManagerClass {
         }
     }
 
+    markExistingDomPreviewsSeen() {
+        if (typeof document === "undefined") return;
+        const images = document.querySelectorAll(
+            '[data-node-id] img[src^="blob:"], [data-widgets-grid-node-id] img[src^="blob:"], .lg-node img[src^="blob:"], img[alt*="Live sampling preview"]'
+        );
+        images.forEach(imgEl => {
+            const src = imgEl.src;
+            if (!src || !src.startsWith("blob:")) return;
+            if (imgEl.closest?.("#saturnnodes-floating-latent-dock, .lora-visual-container, .saturn-char-root")) return;
+            imgEl.dataset.lastSaturnNodesSrc = src;
+            this.seenDomPreviewSrcs.add(src);
+        });
+    }
+
     checkDomPreviewImages() {
-        if (this.listeners.size === 0 || !this.isExecuting) return;
+        if (this.listeners.size === 0 || !this.isExecuting || this.receivedWsPreview) return;
 
         // Locale-independent lookup: match blob preview <img> elements inside canvas nodes
         // as primary selector, keeping English alt text only as secondary fallback.

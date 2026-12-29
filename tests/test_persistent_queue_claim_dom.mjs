@@ -89,8 +89,8 @@ await extension.setup();
 
 assert.deepEqual(
     [...apiEvents.keys()].sort(),
-    ["executing", "execution_start", "reconnected", "status"],
-    "persistent queue must listen for queue status and reconnect events"
+    ["executing", "execution_start", "progress", "reconnected", "status"],
+    "persistent queue must listen for queue status, progress, and reconnect events"
 );
 
 // No claim before the 500ms startup delay.
