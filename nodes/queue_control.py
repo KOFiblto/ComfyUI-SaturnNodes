@@ -19,6 +19,7 @@ from .utils import (
     atomic_write_json,
     get_saturnnodes_user_dir,
     is_local_request,
+    is_same_origin_or_direct,
     is_authenticated_local_request,
     get_env_setting,
     parse_env_bool,
