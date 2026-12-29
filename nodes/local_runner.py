@@ -377,15 +377,21 @@ class RunLocalFileNode:
 
         print(f"[SaturnNodes LocalRunner] Executing '{os.path.basename(resolved_path)}' (mode: {run_mode}, cwd: '{cwd}')...")
 
+        # Strip SaturnNodes API keys from child subprocess environment (AUD-082)
+        child_env = {
+            k: v for k, v in os.environ.items()
+            if k not in ("CIVITAI_API_KEY", "TMDB_API_KEY")
+        }
+
         # Mode: Asynchronous (Background Detached)
         if "Asynchronous" in run_mode:
             try:
                 creationflags = 0
                 if sys.platform.startswith("win"):
                     creationflags = subprocess.CREATE_NEW_CONSOLE if hasattr(subprocess, "CREATE_NEW_CONSOLE") else 0
-                    subprocess.Popen(cmd_list, cwd=cwd, creationflags=creationflags)
+                    subprocess.Popen(cmd_list, cwd=cwd, env=child_env, creationflags=creationflags)
                 else:
-                    subprocess.Popen(cmd_list, cwd=cwd, start_new_session=True)
+                    subprocess.Popen(cmd_list, cwd=cwd, env=child_env, start_new_session=True)
 
                 msg = f"Started in background: '{os.path.basename(resolved_path)}' (PID assigned)"
                 print(f"[SaturnNodes LocalRunner] {msg}")
@@ -407,6 +413,7 @@ class RunLocalFileNode:
             proc = subprocess.Popen(
                 cmd_list,
                 cwd=cwd,
+                env=child_env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,

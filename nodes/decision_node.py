@@ -112,16 +112,28 @@ $xml.LoadXml($template)
 $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier("ComfyUI").Show($toast)
 """
-                subprocess.Popen(["powershell", "-NoProfile", "-Command", ps_script], creationflags=subprocess.CREATE_NO_WINDOW)
+                child_env = {
+                    k: v for k, v in os.environ.items()
+                    if k not in ("CIVITAI_API_KEY", "TMDB_API_KEY")
+                }
+                subprocess.Popen(["powershell", "-NoProfile", "-Command", ps_script], env=child_env, creationflags=subprocess.CREATE_NO_WINDOW)
             elif sys.platform == 'darwin':
                 # macOS native AppleScript Notification
                 escape_title = str(title).replace('\\', '\\\\').replace('"', '\\"')
                 escape_message = str(message).replace('\\', '\\\\').replace('"', '\\"')
                 apple_script = f'display notification "{escape_message}" with title "{escape_title}"'
-                subprocess.Popen(["osascript", "-e", apple_script])
+                child_env = {
+                    k: v for k, v in os.environ.items()
+                    if k not in ("CIVITAI_API_KEY", "TMDB_API_KEY")
+                }
+                subprocess.Popen(["osascript", "-e", apple_script], env=child_env)
             else:
                 # Linux dbus notify-send
-                subprocess.Popen(["notify-send", title, message])
+                child_env = {
+                    k: v for k, v in os.environ.items()
+                    if k not in ("CIVITAI_API_KEY", "TMDB_API_KEY")
+                }
+                subprocess.Popen(["notify-send", title, message], env=child_env)
         except Exception as e:
             print(f"[SaturnNodes] Failed to send OS notification: {e}")
 

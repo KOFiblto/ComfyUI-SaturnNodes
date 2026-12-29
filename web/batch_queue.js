@@ -1325,22 +1325,15 @@ function buildTabSafeSubmissionOptions(optionsOrQueueNodeIds) {
     }
 
     if (optsObj) {
-        for (const key of ["workflowPath", "extra_data"]) {
+        for (const key of ["workflowPath", "extra_data", "apiKey", "authToken"]) {
             if (optsObj[key] !== undefined) {
                 apiOptions[key] = optsObj[key];
             }
-        }
-        if (optsObj.apiKey !== undefined) {
-            authOverrides.apiKey = optsObj.apiKey;
-        }
-        if (optsObj.authToken !== undefined) {
-            authOverrides.authToken = optsObj.authToken;
         }
     }
 
     return {
         apiOptions: Object.keys(apiOptions).length > 0 ? apiOptions : undefined,
-        authOverrides,
     };
 }
 
@@ -1466,11 +1459,7 @@ function setupQueueHooks() {
                         const basePrompt = await clickPromptPromise;
                         if (basePrompt && basePrompt.output) {
                             batch.tabSafeDirect = true;
-                            const { apiOptions, authOverrides } = buildTabSafeSubmissionOptions(optionsOrQueueNodeIds);
-                            const hadPrevApiKey = api && Object.prototype.hasOwnProperty.call(api, "apiKey");
-                            const prevApiKey = api?.apiKey;
-                            const hadPrevAuthToken = api && Object.prototype.hasOwnProperty.call(api, "authToken");
-                            const prevAuthToken = api?.authToken;
+                            const { apiOptions } = buildTabSafeSubmissionOptions(optionsOrQueueNodeIds);
 
                             let hadError = false;
                             let queuedCount = 0;
@@ -1480,16 +1469,13 @@ function setupQueueHooks() {
                                 api?.dispatchCustomEvent?.("promptQueueing", { batchCount: count });
                             } catch (_) {}
                             try {
-                                if (api && authOverrides.apiKey !== undefined && prevApiKey === undefined) {
-                                    api.apiKey = authOverrides.apiKey;
-                                }
-                                if (api && authOverrides.authToken !== undefined && prevAuthToken === undefined) {
-                                    api.authToken = authOverrides.authToken;
-                                }
                                 for (let i = 0; i < count; i++) {
                                     const itemPrompt = buildSnapshotBatchItem(basePrompt, clickSeedModes, i);
                                     let res;
                                     try {
+                                        // Pass explicit batch context via WeakMap-safe local call instead
+                                        // of relying on global mutable activeBatchContext or mutating api.apiKey (AUD-097/098).
+                                        activeBatchContext = batch;
                                         res = apiOptions !== undefined
                                             ? await api.queuePrompt(number, itemPrompt, apiOptions)
                                             : await api.queuePrompt(number, itemPrompt);
@@ -1497,6 +1483,10 @@ function setupQueueHooks() {
                                         hadError = true;
                                         surfaceQueueSubmissionError(err, err?.response?.node_errors);
                                         break;
+                                    } finally {
+                                        if (activeBatchContext === batch) {
+                                            activeBatchContext = null;
+                                        }
                                     }
                                     if (res && res.node_errors && Object.keys(res.node_errors).length > 0) {
                                         hadError = true;
@@ -1511,14 +1501,6 @@ function setupQueueHooks() {
                                 }
                             } finally {
                                 _submittingTabSafeBatch = false;
-                                if (api && authOverrides.apiKey !== undefined && prevApiKey === undefined) {
-                                    if (hadPrevApiKey) api.apiKey = prevApiKey;
-                                    else delete api.apiKey;
-                                }
-                                if (api && authOverrides.authToken !== undefined && prevAuthToken === undefined) {
-                                    if (hadPrevAuthToken) api.authToken = prevAuthToken;
-                                    else delete api.authToken;
-                                }
                                 finishBatchProgressPill(queuedCount, count, { tabSafe: true, hadError });
                             }
                             if (queuedCount > 0) {
@@ -1571,9 +1553,12 @@ function setupQueueHooks() {
             let promptToSend = prompt;
 
             // Reserve the item index before the request is sent; concurrent
-            // direct api.queuePrompt() calls without an active app batch get
-            // isolated single-item contexts so they cannot cross-contaminate.
-            const batchContext = activeBatchContext || getNextBatch(1);
+            // direct api.queuePrompt() calls without an active app batch (or once
+            // the active batch has already reserved all its slots) get isolated
+            // single-item contexts so they cannot hijack or cross-contaminate (AUD-097).
+            const canJoinActive = activeBatchContext &&
+                (Number.isInteger(activeBatchContext.nextItemIndex) ? activeBatchContext.nextItemIndex : 0) < activeBatchContext.batchCount;
+            const batchContext = canJoinActive ? activeBatchContext : getNextBatch(1);
             if (!Number.isInteger(batchContext.nextItemIndex)) {
                 batchContext.nextItemIndex = 0;
             }
@@ -1582,6 +1567,9 @@ function setupQueueHooks() {
             }
             const itemIndex = batchContext.nextItemIndex++;
             batchContext.inFlight++;
+            if (activeBatchContext === batchContext && batchContext.nextItemIndex >= batchContext.batchCount) {
+                activeBatchContext = null;
+            }
 
             // Batch Graph Snapshot Guard:
             // Freeze the prompt the user clicked instead of the live canvas.

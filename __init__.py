@@ -579,11 +579,10 @@ async def save_settings(request):
         with _ENV_WRITE_LOCK:
             lines = []
             if os.path.exists(ENV_FILE):
-                try:
-                    with open(ENV_FILE, "r", encoding="utf-8") as f:
-                        lines = f.readlines()
-                except Exception:
-                    lines = []
+                # Do NOT swallow read errors into lines=[] — abort with HTTP 500
+                # so transient locks/encoding issues can never wipe existing .env keys (AUD-081).
+                with open(ENV_FILE, "r", encoding="utf-8-sig") as f:
+                    lines = f.readlines()
 
             # Deduplicate any repeated .env keys, preserving last-occurrence-wins
             # semantics for untouched keys and writing each updated key once.
@@ -623,8 +622,14 @@ async def save_settings(request):
 
             atomic_write_text(ENV_FILE, "".join(new_lines))
 
+            # Never copy plaintext API keys into process-wide os.environ where
+            # child subprocesses could inherit them (AUD-082); they are read from .env.
+            secret_env_keys = set(_REVEALABLE_API_KEYS.values())
             for env_key, val in updates.items():
-                os.environ[env_key] = val
+                if env_key in secret_env_keys:
+                    os.environ.pop(env_key, None)
+                else:
+                    os.environ[env_key] = val
 
             invalidate_env_settings_cache()
 
