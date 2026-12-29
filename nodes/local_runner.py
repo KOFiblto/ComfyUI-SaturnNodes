@@ -15,7 +15,7 @@ from .utils import get_env_setting, is_authenticated_local_request, parse_env_bo
 AUTOMATION_CATEGORY = "🪐 SaturnNodes/Automation"
 
 _MAX_AUTHORIZED_RUNS = 100
-_CMD_METACHARS_RE = re.compile(r"[&|><^%\r\n]")
+_CMD_METACHARS_RE = re.compile(r'[&|><^%!"\'\(\);\r\n\x00]')
 
 def is_local_file_execution_enabled():
     """Checks whether local file execution is explicitly enabled in SaturnNodes settings (default False)."""
@@ -102,7 +102,8 @@ def _canonical_rel_path(path_value):
         parts = parts[1:]
     if not parts or ".." in parts:
         return ""
-    return "/".join(parts).lower()
+    joined = "/".join(parts)
+    return joined.lower() if os.name == "nt" else joined
 
 def authorize_node_run(node_id, file_path="", parameters="", working_directory="", ttl_seconds=300):
     rel_path = _canonical_rel_path(file_path)
@@ -139,7 +140,9 @@ def consume_node_authorization(node_id, resolved_path, parameters="", working_di
             return False, "Authorized script path is empty. Please re-authorize."
         try:
             scripts_base = os.path.abspath(os.path.realpath(get_allowed_scripts_directory(create=False)))
-            target_rel = os.path.relpath(os.path.abspath(os.path.realpath(resolved_path)), scripts_base).replace("\\", "/").lower()
+            target_rel = os.path.relpath(os.path.abspath(os.path.realpath(resolved_path)), scripts_base).replace("\\", "/")
+            if os.name == "nt":
+                target_rel = target_rel.lower()
         except Exception:
             target_rel = ""
         if target_rel != expected_rel:
@@ -272,15 +275,22 @@ class RunLocalFileNode:
         parsed_args = []
         if params_str and params_str.strip():
             try:
-                parsed_args = shlex.split(params_str.strip(), posix=(sys.platform != "win32"))
+                raw_args = shlex.split(params_str.strip(), posix=(sys.platform != "win32"))
             except Exception:
-                parsed_args = params_str.strip().split()
+                raw_args = params_str.strip().split()
+            for a in raw_args:
+                if sys.platform.startswith("win") and len(a) >= 2 and a[0] == '"' and a[-1] == '"':
+                    parsed_args.append(a[1:-1])
+                else:
+                    parsed_args.append(a)
 
         norm_path = os.path.normpath(target_path)
         lower_path = norm_path.lower()
 
         if sys.platform.startswith("win"):
             if lower_path.endswith((".bat", ".cmd")):
+                if _CMD_METACHARS_RE.search(norm_path):
+                    raise ValueError("Unsafe cmd.exe metacharacter detected in script path.")
                 for arg in parsed_args:
                     if _CMD_METACHARS_RE.search(arg):
                         raise ValueError("Unsafe cmd.exe metacharacter detected in script arguments.")

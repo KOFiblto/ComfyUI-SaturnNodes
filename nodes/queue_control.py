@@ -1052,7 +1052,7 @@ def setup_queue_control_routes(server):
 
     @routes.get("/saturnnodes/power/status")
     async def get_power_status(request):
-        if not is_local_request(request):
+        if not (is_local_request(request) and is_same_origin_or_direct(request)):
             return web.json_response({"error": "Forbidden: Local access only"}, status=403)
         return web.json_response(power_manager.get_status())
 
@@ -1146,7 +1146,7 @@ def setup_queue_control_routes(server):
 
     @routes.get("/saturnnodes/batch_queue/data")
     async def get_batch_queue_data(request):
-        if not is_local_request(request):
+        if not (is_local_request(request) and is_same_origin_or_direct(request)):
             return web.json_response({"error": "Forbidden: Local access only"}, status=403)
         with persistent_manager.lock:
             snapshot = dict(persistent_manager.batch_meta)
@@ -1154,7 +1154,7 @@ def setup_queue_control_routes(server):
 
     @routes.get("/saturnnodes/batch_queue/assets_map")
     async def get_batch_queue_assets_map(request):
-        if not is_local_request(request):
+        if not (is_local_request(request) and is_same_origin_or_direct(request)):
             return web.json_response({"error": "Forbidden: Local access only"}, status=403)
         files_map = {}
         try:
@@ -1203,7 +1203,7 @@ def setup_queue_control_routes(server):
 
     @routes.get("/saturnnodes/pause_queue/status")
     async def get_status(request):
-        if not is_local_request(request):
+        if not (is_local_request(request) and is_same_origin_or_direct(request)):
             return web.json_response({"error": "Forbidden: Local access only"}, status=403)
         pause_manager.patch_all()
         return web.json_response({

@@ -271,7 +271,7 @@ async def get_csrf_token_endpoint(request):
 
 @routes.get("/saturnnodes/get_image_prompt")
 async def get_image_prompt_endpoint(request):
-    if not is_local_request(request):
+    if not (is_local_request(request) and is_same_origin_or_direct(request)):
         return web.json_response({"success": False, "error": "Forbidden: Local access only"}, status=403)
     try:
         import folder_paths

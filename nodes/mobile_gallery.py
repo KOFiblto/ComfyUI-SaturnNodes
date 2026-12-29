@@ -148,7 +148,10 @@ def verify_session_cookie_value(cookie_val, secret_hex):
         return False
     payload = f"{parts[0]}.{parts[1]}.{parts[2]}"
     expected = _sign_session_payload(payload, secret_hex)
-    return hmac.compare_digest(parts[3], expected)
+    try:
+        return hmac.compare_digest(parts[3].encode("utf-8"), expected.encode("utf-8"))
+    except Exception:
+        return False
 
 
 def _match_pairing_token(candidate):
@@ -158,8 +161,11 @@ def _match_pairing_token(candidate):
         data = _load_token_data(create_if_missing=True)
         if not data:
             return None
-        if hmac.compare_digest(candidate, data["token"]):
-            return data
+        try:
+            if hmac.compare_digest(candidate.encode("utf-8"), data["token"].encode("utf-8")):
+                return data
+        except Exception:
+            return None
         return None
 
 

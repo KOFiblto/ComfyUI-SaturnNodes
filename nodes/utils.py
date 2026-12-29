@@ -39,6 +39,51 @@ def get_csrf_token():
     """Returns the ephemeral cryptographically random session CSRF token generated on server boot."""
     return _SESSION_CSRF_TOKEN
 
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "::ffff:127.0.0.1"}
+_PROXY_FORWARD_HEADERS = (
+    "Forwarded",
+    "X-Forwarded-For",
+    "X-Real-IP",
+    "CF-Connecting-IP",
+)
+
+
+def _is_loopback_hostname(hostname):
+    if not hostname:
+        return False
+    clean = str(hostname).strip().strip("[]").lower()
+    if clean in _LOOPBACK_HOSTS:
+        return True
+    try:
+        import ipaddress
+        return ipaddress.ip_address(clean).is_loopback
+    except Exception:
+        return False
+
+
+def _parse_host_and_port(host_header):
+    """Extract (hostname_lower, port_int_or_None) from an HTTP Host header."""
+    if not host_header or not isinstance(host_header, str):
+        return None, None
+    raw = host_header.strip()
+    if not raw:
+        return None, None
+    try:
+        parsed = urlparse(f"http://{raw}")
+        return (parsed.hostname or "").lower() or None, parsed.port
+    except Exception:
+        return None, None
+
+
+def _has_proxy_forwarding_headers(request):
+    headers = getattr(request, "headers", None) or {}
+    for hname in _PROXY_FORWARD_HEADERS:
+        val = headers.get(hname)
+        if val is not None and str(val).strip():
+            return True
+    return False
+
+
 def is_same_origin_or_direct(request):
     """
     Validates that a request originates from the local ComfyUI interface and not from a visited web page (CSRF defense).
@@ -46,29 +91,38 @@ def is_same_origin_or_direct(request):
     if request is None:
         return False
 
-    # 1. Reject cross-site requests via Fetch Metadata (modern browsers always send this; cannot be spoofed by JS)
-    sec_fetch_site = getattr(request, "headers", {}).get("Sec-Fetch-Site")
-    if sec_fetch_site and sec_fetch_site.lower() == "cross-site":
+    headers = getattr(request, "headers", None) or {}
+
+    # 1. Reject cross-site and cross-port same-site requests via Fetch Metadata
+    sec_fetch_site = headers.get("Sec-Fetch-Site")
+    if sec_fetch_site and str(sec_fetch_site).strip().lower() not in {"same-origin", "none"}:
         return False
 
-    # 2. Check Origin header if present
-    origin = getattr(request, "headers", {}).get("Origin")
+    req_host_hdr = headers.get("Host") or getattr(request, "host", None)
+    req_hostname, req_port = _parse_host_and_port(req_host_hdr) if isinstance(req_host_hdr, str) else (None, None)
+    if req_hostname is not None and not _is_loopback_hostname(req_hostname):
+        return False
+
+    # 2. Check Origin header if present (hostname must be loopback and port must match Host when present)
+    origin = headers.get("Origin")
     if origin:
         try:
             parsed = urlparse(origin)
-            host = parsed.hostname
-            if host not in {"127.0.0.1", "localhost", "::1", "::ffff:127.0.0.1"}:
+            if not _is_loopback_hostname(parsed.hostname):
+                return False
+            if req_port is not None and parsed.port is not None and parsed.port != req_port:
                 return False
         except Exception:
             return False
 
     # 3. Check Referer header if present
-    referer = getattr(request, "headers", {}).get("Referer")
+    referer = headers.get("Referer")
     if referer:
         try:
             parsed_ref = urlparse(referer)
-            ref_host = parsed_ref.hostname
-            if ref_host not in {"127.0.0.1", "localhost", "::1", "::ffff:127.0.0.1"}:
+            if not _is_loopback_hostname(parsed_ref.hostname):
+                return False
+            if req_port is not None and parsed_ref.port is not None and parsed_ref.port != req_port:
                 return False
         except Exception:
             return False
@@ -87,20 +141,36 @@ def is_authenticated_local_request(request):
     if not is_same_origin_or_direct(request):
         return False
 
-    headers = getattr(request, "headers", {})
+    headers = getattr(request, "headers", None) or {}
     token = headers.get("X-SaturnNodes-CSRF-Token")
-    if not token or not secrets.compare_digest(token, _SESSION_CSRF_TOKEN):
+    if not token or not isinstance(token, str):
+        return False
+    try:
+        if not secrets.compare_digest(token.encode("utf-8"), _SESSION_CSRF_TOKEN.encode("utf-8")):
+            return False
+    except Exception:
         return False
 
     return True
 
 def is_local_request(request):
     """
-    Returns True if the HTTP request originates strictly from loopback (localhost / 127.0.0.1 / ::1 / ::ffff:127.0.0.1).
+    Returns True if the HTTP request originates strictly from loopback (localhost / 127.0.0.1 / ::1 / ::ffff:127.0.0.1),
+    with no reverse-proxy forwarding headers and a loopback Host header (if provided).
     Used to protect sensitive endpoints (power control, system settings, file browsing).
     """
     if request is None:
         return False
+    if _has_proxy_forwarding_headers(request):
+        return False
+
+    headers = getattr(request, "headers", None) or {}
+    host_hdr = headers.get("Host") or getattr(request, "host", None)
+    if isinstance(host_hdr, str) and host_hdr.strip():
+        req_hostname, _ = _parse_host_and_port(host_hdr)
+        if not _is_loopback_hostname(req_hostname):
+            return False
+
     remote = getattr(request, "remote", None)
     if not remote:
         transport = getattr(request, "transport", None)
@@ -113,8 +183,7 @@ def is_local_request(request):
     clean_remote = str(remote).strip("[]")
     if ":" in clean_remote and clean_remote.count(":") == 1:
         clean_remote = clean_remote.split(":")[0]
-    local_hosts = {"127.0.0.1", "::1", "localhost", "::ffff:127.0.0.1"}
-    if clean_remote in local_hosts or remote in local_hosts:
+    if clean_remote in _LOOPBACK_HOSTS or remote in _LOOPBACK_HOSTS:
         return True
     try:
         import ipaddress

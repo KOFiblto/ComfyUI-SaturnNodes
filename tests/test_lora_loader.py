@@ -232,16 +232,17 @@ class TestLoraSelection(unittest.TestCase):
 
     def test_download_image_bytes_sends_no_auth_and_checks_content_type(self):
         captured = {}
+        jpeg_bytes = b"\xff\xd8\xff\xe0" + b"0" * 16
 
         class _FakeResp:
-            headers = {"Content-Type": "image/jpeg", "Content-Length": "4"}
+            headers = {"Content-Type": "image/jpeg", "Content-Length": str(len(jpeg_bytes))}
             def __init__(self):
                 self._sent = False
             def read(self, _n=-1):
                 if self._sent:
                     return b""
                 self._sent = True
-                return b"DATA"
+                return jpeg_bytes
             def __enter__(self):
                 return self
             def __exit__(self, *args):
@@ -255,8 +256,34 @@ class TestLoraSelection(unittest.TestCase):
         with patch("nodes.lora_loader.is_safe_external_image_url", return_value=True), \
              patch("nodes.lora_loader.urllib.request.build_opener", return_value=_FakeOpener()):
             data = lora_loader._download_image_bytes("https://cdn.example.com/preview.jpg")
-        self.assertEqual(data, b"DATA")
+        self.assertEqual(data, jpeg_bytes)
         self.assertFalse(captured["req"].has_header("Authorization"))
+
+    def test_download_image_bytes_rejects_svg_and_bad_magic(self):
+        class _SvgResp:
+            headers = {"Content-Type": "image/svg+xml"}
+            def read(self, _n=-1):
+                return b"<svg xmlns='http://www.w3.org/2000/svg'></svg>"
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        class _FakeOpener:
+            def open(self, req, timeout=15):
+                return _SvgResp()
+
+        with patch("nodes.lora_loader.is_safe_external_image_url", return_value=True), \
+             patch("nodes.lora_loader.urllib.request.build_opener", return_value=_FakeOpener()):
+            self.assertIsNone(lora_loader._download_image_bytes("https://cdn.example.com/evil.svg"))
+
+    def test_resolve_preview_fails_closed_when_lora_roots_empty(self):
+        preview = os.path.join(self.temp_dir, "demo.jpg")
+        with open(preview, "wb") as f:
+            f.write(b"\xff\xd8\xff\xe0" + b"0" * 16)
+        with patch("nodes.lora_loader.find_preview_image", return_value=preview), \
+             patch("folder_paths.get_folder_paths", create=True, return_value=[]):
+            self.assertIsNone(lora_loader._resolve_preview_for_request("demo.safetensors", "", "", False))
 
     def test_load_lora_with_metadata_passes_metadata_and_caches(self):
         lora_file = os.path.join(self.temp_dir, "demo.safetensors")

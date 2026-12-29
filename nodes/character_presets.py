@@ -141,12 +141,12 @@ def is_safe_card_id(card_id):
 
 
 def card_json_path(card_id):
-    """Absolute path of a card file, or None when the id escapes the presets dir."""
+    """Canonical realpath of a card file, or None when the id/symlink escapes the presets dir."""
     cid = normalize_card_id(card_id)
     if not is_safe_card_id(cid):
         return None
-    base = os.path.abspath(ensure_presets_dir())
-    target = os.path.abspath(os.path.join(base, *cid.split("/")) + ".json")
+    base = os.path.realpath(ensure_presets_dir())
+    target = os.path.realpath(os.path.join(base, *cid.split("/")) + ".json")
     try:
         if os.path.commonpath([base, target]) != base:
             return None
@@ -705,14 +705,14 @@ def lora_roots():
     resolved = []
     for root in roots or []:
         try:
-            resolved.append(os.path.abspath(root))
+            resolved.append(os.path.realpath(root))
         except Exception:
             continue
     return resolved
 
 
 def resolve_lora_folder(folder):
-    """Absolute directory for a user supplied LoRA subfolder, or ``None``."""
+    """Canonical real directory for a user supplied LoRA subfolder, or ``None``."""
     cleaned = str(folder or "").replace("\\", "/").strip().strip("/")
     if not cleaned:
         return None
@@ -720,7 +720,7 @@ def resolve_lora_folder(folder):
     if not parts or any(part in (".", "..") for part in parts):
         return None
     for root in lora_roots():
-        candidate = os.path.abspath(os.path.join(root, *parts))
+        candidate = os.path.realpath(os.path.join(root, *parts))
         try:
             if os.path.commonpath([root, candidate]) != root:
                 continue
@@ -2147,6 +2147,9 @@ if PromptServer.instance is not None:
         source = lora_preview_path(resolved)
         if not source:
             return web.json_response({"error": "Image not found"}, status=404)
+        allowed_roots = lora_roots()
+        if not allowed_roots or not is_safe_path(source, allowed_bases=allowed_roots):
+            return web.json_response({"error": "Forbidden: LoRA preview escapes allowed directory"}, status=403)
 
         card_path = card_json_path(card_id)
         if not card_path:
