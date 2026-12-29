@@ -86,8 +86,18 @@ _MAX_THUMBNAIL_BYTES = 12 * 1024 * 1024
 
 _STATE_LOCK = threading.RLock()
 _USAGE_LOCK = threading.RLock()
+_USAGE_CACHE = {"key": None, "data": {}}
 _CARD_CACHE_LOCK = threading.RLock()
-_CARD_CACHE = {"signature": None, "cards": []}
+_CARD_CACHE = {
+    "presets_dir": None,
+    "signature": None,
+    "cards": [],
+    "folders": [],
+    "mtimes": {},
+    "sidecar_index": {},
+}
+_LORA_PREVIEW_CACHE_TTL = 5.0
+_LORA_PREVIEW_CACHE = {}  # lora_name -> (ts, preview_path_or_None)
 
 
 # ---------------------------------------------------------------------------
@@ -166,7 +176,7 @@ def _sidecar_image(base_no_ext):
     return found[0] if found else None
 
 
-def card_preview_path(card_id, card=None, available=None, sidecar_index=None):
+def card_preview_path(card_id, card=None, available=None, sidecar_index=None, lora_index=None, use_preview_cache=False):
     """Card thumbnail: sidecar image first, then a single LoRA preview."""
     path = card_json_path(card_id)
     if not path:
@@ -188,9 +198,17 @@ def card_preview_path(card_id, card=None, available=None, sidecar_index=None):
     enabled = [entry for entry in card.get("loras", []) if entry.get("enabled", True)]
     if len(enabled) != 1:
         return None
-    resolved = resolve_lora(enabled[0].get("name", ""), available)
+    resolved = _resolve_lora_indexed(enabled[0].get("name", ""), lora_index) if lora_index is not None else resolve_lora(enabled[0].get("name", ""), available)
     if not resolved:
         return None
+    if use_preview_cache:
+        now = time.monotonic()
+        cached = _LORA_PREVIEW_CACHE.get(resolved)
+        if cached is not None and (now - cached[0]) < _LORA_PREVIEW_CACHE_TTL:
+            return cached[1]
+        found = lora_preview_path(resolved)
+        _LORA_PREVIEW_CACHE[resolved] = (now, found)
+        return found
     return lora_preview_path(resolved)
 
 
@@ -203,6 +221,43 @@ def available_loras():
         return list(folder_paths.get_filename_list("loras"))
     except Exception:
         return []
+
+
+def _build_lora_index(available):
+    """Build O(1) lookup maps matching resolve_lora() semantics."""
+    exact = {}
+    by_base = {}
+    by_stem = {}
+    for candidate in available:
+        norm = candidate.replace("\\", "/").lower()
+        exact.setdefault(norm, candidate)
+        base = norm.rsplit("/", 1)[-1]
+        by_base.setdefault(base, []).append(candidate)
+        stem = base.rsplit(".", 1)[0]
+        by_stem.setdefault(stem, []).append(candidate)
+    return exact, by_base, by_stem
+
+
+def _resolve_lora_indexed(name, lora_index):
+    if not name or lora_index is None:
+        return None
+    target = str(name).replace("\\", "/").strip()
+    if not target:
+        return None
+    lowered = target.lower()
+    exact, by_base, by_stem = lora_index
+    hit = exact.get(lowered)
+    if hit is not None:
+        return hit
+    target_base = lowered.rsplit("/", 1)[-1]
+    base_matches = by_base.get(target_base)
+    if base_matches and len(base_matches) == 1:
+        return base_matches[0]
+    target_stem = target_base.rsplit(".", 1)[0]
+    stem_matches = by_stem.get(target_stem)
+    if stem_matches and len(stem_matches) == 1:
+        return stem_matches[0]
+    return None
 
 
 def resolve_lora(name, available=None):
@@ -436,13 +491,24 @@ def duplicate_card(card_id, new_id):
 # Card scanning
 # ---------------------------------------------------------------------------
 
-def _presets_signature():
+def _scan_presets_snapshot():
+    """Walk PRESETS_DIR once to compute signature, sidecar index, mtimes, and folders."""
     ensure_presets_dir()
     digest = hashlib.sha256()
+    sidecar_index = {}
+    mtimes = {}
+    folders = set()
     for root, dirs, files in os.walk(PRESETS_DIR):
         dirs.sort()
+        rel_dir = os.path.relpath(root, PRESETS_DIR).replace("\\", "/")
+        if rel_dir != ".":
+            folders.add(rel_dir)
         for filename in sorted(files):
-            if not filename.lower().endswith((".json",) + _IMAGE_EXTENSIONS):
+            lowered = filename.lower()
+            is_json = lowered.endswith(".json")
+            stem, ext = os.path.splitext(lowered)
+            is_img = ext in _IMAGE_EXTENSIONS
+            if not (is_json or is_img):
                 continue
             full = os.path.join(root, filename)
             try:
@@ -453,13 +519,28 @@ def _presets_signature():
             digest.update(relative.encode("utf-8"))
             digest.update(str(stat.st_mtime_ns).encode("utf-8"))
             digest.update(str(stat.st_size).encode("utf-8"))
-    return digest.hexdigest()[:16]
+            if is_img:
+                stem_key = os.path.normcase(os.path.join(root, stem))
+                sidecar_index.setdefault(stem_key, full)
+            elif is_json:
+                mtimes[relative[:-5]] = stat.st_mtime
+    return digest.hexdigest()[:16], sidecar_index, mtimes, sorted(folders)
+
+
+def _presets_signature():
+    signature, _sidecar, _mtimes, _folders = _scan_presets_snapshot()
+    return signature
 
 
 def invalidate_card_cache():
     with _CARD_CACHE_LOCK:
+        _CARD_CACHE["presets_dir"] = None
         _CARD_CACHE["signature"] = None
         _CARD_CACHE["cards"] = []
+        _CARD_CACHE["folders"] = []
+        _CARD_CACHE["mtimes"] = {}
+        _CARD_CACHE["sidecar_index"] = {}
+    _LORA_PREVIEW_CACHE.clear()
 
 
 def _build_sidecar_index():
@@ -479,16 +560,23 @@ def _build_sidecar_index():
 
 def list_cards(folder="", include_disabled=False, use_cache=True):
     """Return every card under the presets directory (optionally filtered)."""
-    ensure_presets_dir()
-    signature = _presets_signature()
+    signature, sidecar_index, mtimes, folders = _scan_presets_snapshot()
 
     with _CARD_CACHE_LOCK:
-        if use_cache and _CARD_CACHE["signature"] == signature:
+        if (
+            use_cache
+            and _CARD_CACHE["presets_dir"] == PRESETS_DIR
+            and _CARD_CACHE["signature"] == signature
+        ):
             cards = copy.deepcopy(_CARD_CACHE["cards"])
         else:
             cards = _scan_cards()
+            _CARD_CACHE["presets_dir"] = PRESETS_DIR
             _CARD_CACHE["signature"] = signature
             _CARD_CACHE["cards"] = copy.deepcopy(cards)
+            _CARD_CACHE["folders"] = folders
+            _CARD_CACHE["mtimes"] = mtimes
+            _CARD_CACHE["sidecar_index"] = sidecar_index
 
     prefix = normalize_card_id(folder).lower()
     if prefix:
@@ -503,19 +591,26 @@ def list_cards(folder="", include_disabled=False, use_cache=True):
 
     usage = load_usage() if usage_tracking_enabled() else {}
     available = available_loras()
-    sidecar_index = _build_sidecar_index()
+    lora_index = _build_lora_index(available)
     for card in cards:
         card["usage"] = usage.get(card["id"], 0)
-        card["has_preview"] = card_preview_path(card["id"], card, available, sidecar_index=sidecar_index) is not None
+        card["has_preview"] = (
+            card_preview_path(
+                card["id"],
+                card,
+                available,
+                sidecar_index=sidecar_index,
+                lora_index=lora_index,
+                use_preview_cache=use_cache,
+            )
+            is not None
+        )
         card["missing_loras"] = [
             entry["name"]
             for entry in card["loras"]
-            if entry.get("enabled", True) and not resolve_lora(entry["name"], available)
+            if entry.get("enabled", True) and not _resolve_lora_indexed(entry["name"], lora_index)
         ]
-        try:
-            card["mtime"] = os.path.getmtime(card_json_path(card["id"]) or "")
-        except (OSError, TypeError):
-            card["mtime"] = 0
+        card["mtime"] = mtimes.get(card["id"], 0)
     return cards
 
 
@@ -991,21 +1086,38 @@ def usage_tracking_enabled():
 
 
 def load_usage():
-    try:
-        if not os.path.exists(USAGE_FILE):
+    with _USAGE_LOCK:
+        try:
+            st = os.stat(USAGE_FILE)
+        except OSError:
+            _USAGE_CACHE["key"] = None
+            _USAGE_CACHE["data"] = {}
             return {}
-        with open(USAGE_FILE, "r", encoding="utf-8") as handle:
-            data = json.load(handle)
-        if isinstance(data, dict):
-            return {str(key): int(value) for key, value in data.items() if str(value).lstrip("-").isdigit()}
-    except Exception:
-        pass
-    return {}
+        key = (USAGE_FILE, st.st_mtime_ns, st.st_size)
+        if _USAGE_CACHE["key"] == key:
+            return dict(_USAGE_CACHE["data"])
+        try:
+            with open(USAGE_FILE, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+            if isinstance(data, dict):
+                parsed = {str(k): int(v) for k, v in data.items() if str(v).lstrip("-").isdigit()}
+                _USAGE_CACHE["key"] = key
+                _USAGE_CACHE["data"] = parsed
+                return dict(parsed)
+        except Exception:
+            pass
+        return {}
 
 
 def _save_usage(usage):
     os.makedirs(USER_DIR, exist_ok=True)
     atomic_write_json(USAGE_FILE, usage, indent=2)
+    try:
+        st = os.stat(USAGE_FILE)
+        _USAGE_CACHE["key"] = (USAGE_FILE, st.st_mtime_ns, st.st_size)
+        _USAGE_CACHE["data"] = dict(usage)
+    except OSError:
+        _USAGE_CACHE["key"] = None
 
 
 def _remove_usage_key(card_id):
@@ -1651,7 +1763,7 @@ def clear_thumbnail_cache():
 
 
 def _build_presets_response(folder, include_disabled):
-    all_cards = list_cards(folder="", include_disabled=True, use_cache=False)
+    all_cards = list_cards(folder="", include_disabled=True, use_cache=True)
     all_ids = [card["id"] for card in all_cards]
     prefix = normalize_card_id(folder).lower()
     cards = all_cards
@@ -1664,9 +1776,15 @@ def _build_presets_response(folder, include_disabled):
         ]
     if not include_disabled:
         cards = [card for card in cards if card.get("enabled", True)]
+    with _CARD_CACHE_LOCK:
+        cached_folders = (
+            list(_CARD_CACHE["folders"])
+            if _CARD_CACHE["presets_dir"] == PRESETS_DIR and _CARD_CACHE["signature"] is not None
+            else None
+        )
     return {
         "cards": cards,
-        "folders": list_folders(),
+        "folders": cached_folders if cached_folders is not None else list_folders(),
         "ids": all_ids,
         "root": PRESETS_DIR,
     }
