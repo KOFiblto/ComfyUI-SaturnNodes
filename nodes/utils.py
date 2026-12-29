@@ -301,9 +301,21 @@ def atomic_write_json(path, data, indent=2, retries=4):
 
 
 def get_current_prompt_id(prompt_server=None):
-    """Returns the currently executing ComfyUI prompt_id as a string, or None."""
+    """Returns the currently executing ComfyUI prompt_id (with list_index if mapped) as a string, or None."""
     try:
         if prompt_server is None:
+            try:
+                from comfy_execution.utils import get_executing_context
+                ctx = get_executing_context()
+                if ctx is not None:
+                    ctx_pid = getattr(ctx, "prompt_id", None)
+                    if isinstance(ctx_pid, str) and ctx_pid:
+                        list_idx = getattr(ctx, "list_index", None)
+                        if list_idx is not None:
+                            return f"{ctx_pid}:{list_idx}"
+                        return ctx_pid
+            except Exception:
+                pass
             from server import PromptServer
             prompt_server = getattr(PromptServer, "instance", None)
         if prompt_server is not None:

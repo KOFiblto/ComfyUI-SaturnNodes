@@ -868,6 +868,8 @@ def load_lora_for_models_with_metadata(
                     cache_holder.loaded_lora = None
                 except Exception:
                     pass
+        # Drop local reference to previous state_dict before loading a replacement (AUD-024)
+        cached = None
 
     if lora is None:
         try:
@@ -1305,6 +1307,9 @@ class VisualLoraLoader(FolderLoraLoaderPretty):
             out_name = format_lora_output_name(resolved_path, display_name, output_format=active_format, custom_regex=custom_regex)
             if out_name:
                 loaded_names.append(out_name)
+
+        if len(loras_to_load) > 1:
+            self.loaded_lora = None
 
         pretty_name_str = ", ".join(loaded_names) if loaded_names else ""
         return (current_model, current_clip, pretty_name_str)

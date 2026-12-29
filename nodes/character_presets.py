@@ -13,6 +13,7 @@ import base64
 import copy
 import hashlib
 import json
+import math
 import os
 import random
 import re
@@ -309,8 +310,11 @@ def lora_preview_path(lora_name):
 # ---------------------------------------------------------------------------
 
 def _as_float(value, default):
+    if isinstance(value, bool):
+        return default
     try:
-        return float(value)
+        parsed = float(value)
+        return parsed if math.isfinite(parsed) else default
     except (TypeError, ValueError):
         return default
 
@@ -1541,11 +1545,12 @@ class CharacterPresetPicker:
     @classmethod
     def IS_CHANGED(cls, selection_mode="Sequential", folder="", text="", **kwargs):
         signature = _presets_signature()
-        if (text or "").strip():
-            return f"{signature}|detect|{text}"
+        lora_count = len(available_loras())
+        if text is None or (isinstance(text, str) and text.strip()):
+            return f"{signature}|{lora_count}|detect|{text}"
         if selection_mode in ("Sequential", "Random", "Random (No Replace)"):
             return time.time()
-        return f"{signature}|{selection_mode}|{folder}"
+        return f"{signature}|{lora_count}|{selection_mode}|{folder}"
 
     def pick(
         self,
@@ -1591,7 +1596,7 @@ class CharacterPresetPicker:
         if missing:
             print(f"[SaturnNodes] Character Preset Picker: missing LoRA file(s): {', '.join(missing)}")
 
-        return (stack, json.dumps(stack, ensure_ascii=False), positive, negative, names)
+        return (stack, json.dumps(stack, ensure_ascii=False, allow_nan=False), positive, negative, names)
 
 
 class ApplyCharacterLoRAs:
@@ -1646,11 +1651,8 @@ class ApplyCharacterLoRAs:
             if not resolved:
                 print(f"[SaturnNodes] Apply Character LoRAs: skipping missing LoRA '{requested}'")
                 continue
-            try:
-                strength_model = float(entry.get("strength_model", 1.0))
-                strength_clip = float(entry.get("strength_clip", 1.0))
-            except (TypeError, ValueError):
-                strength_model = strength_clip = 1.0
+            strength_model = _as_float(entry.get("strength_model", 1.0), 1.0)
+            strength_clip = _as_float(entry.get("strength_clip", 1.0), 1.0)
 
             if strength_model == 0 and strength_clip == 0:
                 increment_lora_usage(resolved)
@@ -1689,6 +1691,9 @@ class ApplyCharacterLoRAs:
                 if not isinstance(exc, Exception):
                     raise
                 print(f"[SaturnNodes] Apply Character LoRAs: failed to load '{resolved}': {exc}")
+
+        if len(stack) > 1:
+            self.loaded_lora = None
 
         return (current_model, current_clip)
 
