@@ -1741,23 +1741,10 @@ app.registerExtension({
         // =========================================================================
 
         app.ui.settings.addSetting({
-            id: "SaturnNodes.🎨 Batch Queue.01_ShowBatchLines",
-            category: ["SaturnNodes", "🧬 Batch Queue", "Show Batch Visuals in Queue"],
+            id: "SaturnNodes.🎨 Batch Queue.01_QueueBatchStyle",
+            category: ["SaturnNodes", "🧬 Batch Queue", "Queue History Batch Visualization"],
             sortOrder: 7000,
-            name: "Show Batch Visuals in Queue",
-            type: "boolean",
-            defaultValue: true,
-            tooltip: "Enables batch visual grouping (Vertical Line or Colored Background) on items in the Queue sidebar.",
-            onChange() {
-                window.dispatchEvent(new CustomEvent("saturnnodes_batch_settings_changed"));
-            }
-        });
-
-        app.ui.settings.addSetting({
-            id: "SaturnNodes.🎨 Batch Queue.01a_BatchVisualStyle",
-            category: ["SaturnNodes", "🧬 Batch Queue", "Batch Visual Style"],
-            sortOrder: 6998,
-            name: "Batch Visual Style",
+            name: "Queue History Batch Visualization",
             type: "combo",
             options: [
                 { text: "Vertical Line", value: "line" },
@@ -1765,33 +1752,44 @@ app.registerExtension({
                 { text: "None", value: "none" }
             ],
             defaultValue: "line",
-            tooltip: "Choose how multi-item batches are visually highlighted in the Queue and Assets pane: 1D vertical git-graph line, subtle tinted card background (matching Colored Workflow Tabs), or none.",
+            tooltip: "Choose how batches are highlighted in the Queue History list: 1D vertical git-graph line, subtle tinted card background (matching Colored Workflow Tabs), or none.",
             onChange() {
                 window.dispatchEvent(new CustomEvent("saturnnodes_batch_settings_changed"));
             }
         });
 
         app.ui.settings.addSetting({
-            id: "SaturnNodes.🎨 Batch Queue.01b_ShowBatchCounter",
-            category: ["SaturnNodes", "🧬 Batch Queue", "Show Batch Item Counter"],
+            id: "SaturnNodes.🎨 Batch Queue.01a_AssetPaneBatchStyle",
+            category: ["SaturnNodes", "🧬 Batch Queue", "Asset Pane Batch Visualization"],
+            sortOrder: 6998,
+            name: "Asset Pane Batch Visualization",
+            type: "combo",
+            options: [
+                { text: "Vertical Line", value: "line" },
+                { text: "Colored Background", value: "colored" },
+                { text: "None", value: "none" }
+            ],
+            defaultValue: "colored",
+            tooltip: "Choose how batches are highlighted on cards in the Media Assets sidebar: left vertical accent line, full tinted card background (including thumbnail background), or none.",
+            onChange() {
+                window.dispatchEvent(new CustomEvent("saturnnodes_batch_settings_changed"));
+            }
+        });
+
+        app.ui.settings.addSetting({
+            id: "SaturnNodes.🎨 Batch Queue.01b_BatchCounterLocation",
+            category: ["SaturnNodes", "🧬 Batch Queue", "Batch Item Counter (● i/N)"],
             sortOrder: 6995,
-            name: "Show Batch Item Counter (● i/N)",
-            type: "boolean",
-            defaultValue: true,
-            tooltip: "Displays a compact inline batch counter (● i/N) on multi-item queued, completed, and Assets pane cards.",
-            onChange() {
-                window.dispatchEvent(new CustomEvent("saturnnodes_batch_settings_changed"));
-            }
-        });
-
-        app.ui.settings.addSetting({
-            id: "SaturnNodes.🎨 Batch Queue.01c_ShowBatchInAssets",
-            category: ["SaturnNodes", "🧬 Batch Queue", "Show Batch Visuals in Assets Pane"],
-            sortOrder: 6992,
-            name: "Show Batch Visuals in Assets Pane",
-            type: "boolean",
-            defaultValue: true,
-            tooltip: "Applies the chosen Batch Visual Style (Vertical Line or Colored Background) and optional ● i/N badge to cards in the Media Assets sidebar.",
+            name: "Batch Item Counter (● i/N)",
+            type: "combo",
+            options: [
+                { text: "Both (Queue History & Asset Pane)", value: "both" },
+                { text: "Queue History Only", value: "queue" },
+                { text: "Asset Pane Only", value: "assets" },
+                { text: "Off", value: "none" }
+            ],
+            defaultValue: "both",
+            tooltip: "Where to display the compact batch position counter (e.g. ● 10/12) for multi-item batches: Queue History, Asset Pane, both, or off.",
             onChange() {
                 window.dispatchEvent(new CustomEvent("saturnnodes_batch_settings_changed"));
             }

@@ -38,31 +38,90 @@ app.registerExtension({
             return mod;
         };
 
+        const extractQueueTuple = (item) => {
+            if (Array.isArray(item)) return item;
+            if (item && Array.isArray(item.prompt)) return item.prompt;
+            return null;
+        };
+
+        const settleApiPrompt = (exec) => {
+            if (!exec || !exec.apiPrompt) return;
+            try {
+                if (exec.apiPrompt.timeout != null) {
+                    clearTimeout(exec.apiPrompt.timeout);
+                    exec.apiPrompt.timeout = null;
+                }
+                if (exec.apiPrompt.rejected) {
+                    // Replace an already-timed-out rejected resolver so subsequent
+                    // executing() calls on this prompt do not emit Uncaught (in promise) undefined.
+                    exec.apiPrompt = {
+                        completed: true,
+                        resolved: true,
+                        rejected: false,
+                        promise: Promise.resolve(null),
+                        resolve: () => {},
+                        reject: () => {},
+                        timeout: null,
+                    };
+                } else if (!exec.apiPrompt.completed && typeof exec.apiPrompt.resolve === "function") {
+                    exec.apiPrompt.resolve(null);
+                }
+            } catch (_) {}
+        };
+
+        const fetchRawQueue = async () => {
+            if (api && typeof api.fetchApi === "function") {
+                try {
+                    const res = await api.fetchApi("/queue", { cache: "no-store" });
+                    if (res && res.ok) {
+                        const data = await res.json();
+                        if (data && (Array.isArray(data.queue_running) || Array.isArray(data.queue_pending))) {
+                            return {
+                                running: data.queue_running || [],
+                                pending: data.queue_pending || [],
+                            };
+                        }
+                    }
+                } catch (_) {}
+            }
+            if (api && typeof api.getQueue === "function") {
+                const queue = await api.getQueue();
+                return {
+                    running: queue?.queue_running || queue?.Running || [],
+                    pending: queue?.queue_pending || queue?.Pending || [],
+                };
+            }
+            return { running: [], pending: [] };
+        };
+
         const patchRgthree = async () => {
             if (rgthreeImportFailed) return;
             try {
                 const rgthree = await loadRgthree();
                 if (!rgthree || !rgthree.SERVICE) return;
                 const service = rgthree.SERVICE;
-                const queue = await api.getQueue();
-                const running = queue?.queue_running || queue?.Running || [];
-                const pending = queue?.queue_pending || queue?.Pending || [];
-                const runningIds = new Set(running.map(r => r?.[1]).filter(Boolean));
-                const allItems = [...running, ...pending];
+                const { running, pending } = await fetchRawQueue();
+                const runningTuples = running.map(extractQueueTuple).filter(Boolean);
+                const pendingTuples = pending.map(extractQueueTuple).filter(Boolean);
+                const runningIds = new Set(runningTuples.map(r => r[1]).filter(Boolean));
+                const allTuples = [...runningTuples, ...pendingTuples];
                 let patched = false;
 
-                for (const item of allItems) {
-                    const promptId = item?.[1];
-                    const promptData = item?.[2];
+                for (const tuple of allTuples) {
+                    const promptId = tuple[1];
+                    const promptData = tuple[2];
                     if (!promptId || !promptData) continue;
 
                     const promptExecution = service.getOrMakePrompt(promptId);
                     if (!promptExecution.totalNodes || !promptExecution.promptApi) {
                         promptExecution.setPrompt({ output: promptData });
+                        settleApiPrompt(promptExecution);
                         if (service.promptsMap) {
                             service.promptsMap.set(promptId, promptExecution);
                         }
                         patched = true;
+                    } else if (promptExecution.apiPrompt?.timeout != null) {
+                        settleApiPrompt(promptExecution);
                     }
 
                     if (runningIds.has(promptId)) {
@@ -79,6 +138,20 @@ app.registerExtension({
                                 if (Array.isArray(cur.executedNodeIds) && cur.executedNodeIds.length > (promptExecution.executedNodeIds?.length || 0)) {
                                     promptExecution.executedNodeIds = [...cur.executedNodeIds];
                                 }
+                                // Settle orphaned placeholder so rgthree's 5s getResolver()
+                                // timeout does not throw Uncaught (in promise) undefined.
+                                settleApiPrompt(cur);
+                                if (cur.id === "unknown" && service.promptsMap) {
+                                    service.promptsMap.delete("unknown");
+                                }
+                            }
+                            if (!promptExecution.currentlyExecuting && app?.runningNodeId != null) {
+                                const nid = String(app.runningNodeId);
+                                promptExecution.currentlyExecuting = {
+                                    nodeId: nid,
+                                    nodeLabel: promptExecution.getNodeLabel?.(nid),
+                                    pass: 0,
+                                };
                             }
                             if (promptExecution.currentlyExecuting && promptExecution.currentlyExecuting.nodeId != null) {
                                 const resolvedLabel = promptExecution.getNodeLabel?.(promptExecution.currentlyExecuting.nodeId);
@@ -92,8 +165,16 @@ app.registerExtension({
                     }
                 }
 
-                if (allItems.length > 0 && (!service.lastQueueRemaining || service.lastQueueRemaining < allItems.length)) {
-                    service.lastQueueRemaining = allItems.length;
+                // Clean up any dangling "unknown" placeholder in promptsMap so its
+                // 5s apiPrompt timeout cannot emit Uncaught (in promise) undefined.
+                const staleUnknown = service.promptsMap?.get?.("unknown");
+                if (staleUnknown && staleUnknown !== service.currentExecution) {
+                    settleApiPrompt(staleUnknown);
+                    service.promptsMap.delete("unknown");
+                }
+
+                if (allTuples.length > 0 && (!service.lastQueueRemaining || service.lastQueueRemaining < allTuples.length)) {
+                    service.lastQueueRemaining = allTuples.length;
                     patched = true;
                 }
 
@@ -134,9 +215,11 @@ app.registerExtension({
             }
         };
 
-        // Delay execution until after app & API client ID initialization
+        // Delay claim until after app & API client ID initialization,
+        // but hydrate rgthree immediately so 5s apiPrompt resolvers never time out.
         setTimeout(() => claimQueueOwnership(false), 500);
-        schedulePatchRgthree(150);
+        patchRgthree();
+        schedulePatchRgthree(250);
 
         if (api && api.addEventListener) {
             api.addEventListener("status", () => {

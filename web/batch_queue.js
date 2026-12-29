@@ -45,10 +45,9 @@ const BATCH_COLORS = [
 
 const STORAGE_KEY = "saturnnodes_batch_queue_meta";
 const BATCH_COUNTER_KEY = "saturnnodes_batch_counter";
-const SETTING_ID = "SaturnNodes.🎨 Batch Queue.01_ShowBatchLines";
-const SETTING_BATCH_STYLE = "SaturnNodes.🎨 Batch Queue.01a_BatchVisualStyle";
-const SETTING_SHOW_BATCH_COUNTER = "SaturnNodes.🎨 Batch Queue.01b_ShowBatchCounter";
-const SETTING_SHOW_BATCH_ASSETS = "SaturnNodes.🎨 Batch Queue.01c_ShowBatchInAssets";
+const SETTING_QUEUE_BATCH_STYLE = "SaturnNodes.🎨 Batch Queue.01_QueueBatchStyle";
+const SETTING_ASSET_BATCH_STYLE = "SaturnNodes.🎨 Batch Queue.01a_AssetPaneBatchStyle";
+const SETTING_BATCH_COUNTER_LOCATION = "SaturnNodes.🎨 Batch Queue.01b_BatchCounterLocation";
 const SETTING_SNAPSHOT_GUARD = "SaturnNodes.🎨 Batch Queue.02_SnapshotGuard";
 const SETTING_TAB_SAFE_BATCH = "SaturnNodes.🎨 Batch Queue.03_TabSafeBatchSubmission";
 const SETTING_LOCK_SWITCH_DURING_BATCH = "SaturnNodes.🎨 Batch Queue.04_LockWorkflowSwitchDuringBatch";
@@ -283,6 +282,22 @@ function injectBatchStyles() {
         .saturnnodes-batch-tinted:hover {
             background: color-mix(in srgb, var(--saturn-batch-color, #60a5fa) 20%, var(--secondary, transparent)) !important;
             border-color: color-mix(in srgb, var(--saturn-batch-color, #60a5fa) 48%, var(--border, transparent)) !important;
+        }
+
+        /* Also tint inner thumbnail/letterbox area inside Colored Media Assets cards
+           so landscape/portrait images don't sit on an opaque flat gray background */
+        .saturnnodes-asset-tinted [data-saturnnodes-asset-media="1"],
+        .saturnnodes-asset-tinted .aspect-square,
+        .saturnnodes-asset-tinted .aspect-square .bg-muted {
+            background: color-mix(in srgb, var(--saturn-batch-color, #60a5fa) 12%, rgba(15, 17, 22, 0.42)) !important;
+            background-color: color-mix(in srgb, var(--saturn-batch-color, #60a5fa) 12%, rgba(15, 17, 22, 0.42)) !important;
+        }
+
+        .saturnnodes-asset-tinted:hover [data-saturnnodes-asset-media="1"],
+        .saturnnodes-asset-tinted:hover .aspect-square,
+        .saturnnodes-asset-tinted:hover .aspect-square .bg-muted {
+            background: color-mix(in srgb, var(--saturn-batch-color, #60a5fa) 16%, rgba(15, 17, 22, 0.36)) !important;
+            background-color: color-mix(in srgb, var(--saturn-batch-color, #60a5fa) 16%, rgba(15, 17, 22, 0.36)) !important;
         }
 
         /* Assets Pane Vertical Line Accent */
@@ -520,40 +535,77 @@ function renderBatchCounterOnElement(element, itemIndex, batchCount, color) {
     host.classList?.add?.("saturnnodes-has-batch-counter");
 }
 
-// Check if SaturnNodes Batch Queue is enabled in settings
-function isBatchQueueEnabled() {
-    return getBoolSetting(app, SETTING_ID, true);
-}
-
-function getBatchVisualStyle() {
+function readComboSetting(settingId, validValues, fallback) {
     try {
-        const val = app?.extensionManager?.setting?.get?.(SETTING_BATCH_STYLE)
-            ?? app?.ui?.settings?.getSettingValue?.(SETTING_BATCH_STYLE)
-            ?? app?.ui?.settings?.get?.(SETTING_BATCH_STYLE);
-        if (val === "line" || val === "colored" || val === "none") return val;
+        const val = app?.extensionManager?.setting?.get?.(settingId)
+            ?? app?.ui?.settings?.getSettingValue?.(settingId)
+            ?? app?.ui?.settings?.get?.(settingId);
+        if (validValues.includes(val)) return val;
     } catch (_) {}
-    return "line";
+    return fallback;
 }
 
-function isBatchCounterEnabled() {
-    return getBoolSetting(app, SETTING_SHOW_BATCH_COUNTER, true);
+function getQueueBatchVisualStyle() {
+    return readComboSetting(SETTING_QUEUE_BATCH_STYLE, ["line", "colored", "none"], "line");
 }
 
-function isBatchAssetsEnabled() {
-    return getBoolSetting(app, SETTING_SHOW_BATCH_ASSETS, true);
+function getAssetBatchVisualStyle() {
+    return readComboSetting(SETTING_ASSET_BATCH_STYLE, ["line", "colored", "none"], "colored");
 }
 
-function applyBatchTintToElement(element, color) {
+function getBatchCounterLocation() {
+    return readComboSetting(SETTING_BATCH_COUNTER_LOCATION, ["both", "queue", "assets", "none"], "both");
+}
+
+function showBatchCounterInQueue() {
+    const loc = getBatchCounterLocation();
+    return loc === "both" || loc === "queue";
+}
+
+function showBatchCounterInAssets() {
+    const loc = getBatchCounterLocation();
+    return loc === "both" || loc === "assets";
+}
+
+function markAssetMediaContainers(card, active) {
+    if (!card) return;
+    if (!active) {
+        if (typeof card.querySelectorAll === "function") {
+            for (const el of card.querySelectorAll('[data-saturnnodes-asset-media="1"]')) {
+                el.removeAttribute?.("data-saturnnodes-asset-media");
+            }
+        }
+        return;
+    }
+    const media = card.querySelector?.("img, video");
+    let cur = media?.parentElement || media?.parentNode || null;
+    let steps = 0;
+    while (cur && cur !== card && steps < 6) {
+        if (cur.nodeType === 1 && cur.setAttribute) {
+            cur.setAttribute("data-saturnnodes-asset-media", "1");
+        }
+        cur = cur.parentElement || cur.parentNode || null;
+        steps++;
+    }
+}
+
+function applyBatchTintToElement(element, color, { isAssetCard = false } = {}) {
     if (!element) return;
     const safeColor = normalizeBatchColor(color);
     element.style?.setProperty?.("--saturn-batch-color", safeColor);
     element.classList?.add?.("saturnnodes-batch-tinted");
+    if (isAssetCard) {
+        element.classList?.add?.("saturnnodes-asset-tinted");
+        markAssetMediaContainers(element, true);
+    }
 }
 
 function removeBatchTintFromElement(element) {
     if (!element) return;
     element.classList?.remove?.("saturnnodes-batch-tinted");
+    element.classList?.remove?.("saturnnodes-asset-tinted");
     element.classList?.remove?.("saturnnodes-asset-batch-line");
+    markAssetMediaContainers(element, false);
     if (!element.classList?.contains?.("saturnnodes-batch-tinted") && !element.classList?.contains?.("saturnnodes-asset-batch-line")) {
         element.style?.removeProperty?.("--saturn-batch-color");
     }
@@ -672,15 +724,14 @@ function renderAssetBatchBadge(card, itemIndex, batchCount, color) {
 
 function updateAssetsBatchVisuals() {
     if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") return;
-    const styleMode = getBatchVisualStyle();
-    const showAssets = isBatchAssetsEnabled();
-    const showCounter = isBatchCounterEnabled();
+    const assetStyle = getAssetBatchVisualStyle();
+    const showCounter = showBatchCounterInAssets();
 
     const cards = Array.from(
         document.querySelectorAll('div[data-virtual-grid-item], [data-asset-id], .asset-card, [data-testid="asset-card"]')
     ).filter((card) => !card.closest?.('[data-job-id], [data-testid="job-assets-list"]'));
 
-    if (!showAssets || (styleMode === "none" && !showCounter)) {
+    if (assetStyle === "none" && !showCounter) {
         for (const card of cards) {
             removeBatchTintFromElement(card);
             removeAssetBatchBadge(card);
@@ -701,11 +752,13 @@ function updateAssetsBatchVisuals() {
         const rawIdx = Number.isInteger(info.itemIndex) ? info.itemIndex : 0;
         const itemIndex = Math.min(Math.max(0, rawIdx), batchCount - 1);
 
-        if (styleMode === "colored") {
+        if (assetStyle === "colored") {
             card.classList?.remove?.("saturnnodes-asset-batch-line");
-            applyBatchTintToElement(card, color);
-        } else if (styleMode === "line") {
+            applyBatchTintToElement(card, color, { isAssetCard: true });
+        } else if (assetStyle === "line") {
             card.classList?.remove?.("saturnnodes-batch-tinted");
+            card.classList?.remove?.("saturnnodes-asset-tinted");
+            markAssetMediaContainers(card, false);
             card.style?.setProperty?.("--saturn-batch-color", color);
             card.classList?.add?.("saturnnodes-asset-batch-line");
         } else {
@@ -1092,11 +1145,10 @@ function scheduleBatchVisualRefresh(durationMs = 1200) {
 
 // Refresh visual lines/tints in DOM for both v1/v2 Queue and Assets pane
 function updateQueueBatchVisuals() {
-    const showInQueue = isBatchQueueEnabled();
-    const styleMode = getBatchVisualStyle();
-    const showLines = showInQueue && styleMode === "line";
-    const showTint = showInQueue && styleMode === "colored";
-    const showCounter = showInQueue && isBatchCounterEnabled();
+    const queueStyle = getQueueBatchVisualStyle();
+    const showLines = queueStyle === "line";
+    const showTint = queueStyle === "colored";
+    const showCounter = showBatchCounterInQueue();
 
     if (!showLines) {
         document.querySelectorAll(".saturnnodes-batch-line-wrap").forEach(el => el.remove());

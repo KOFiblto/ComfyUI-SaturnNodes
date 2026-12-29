@@ -149,4 +149,182 @@ advance(1200);
 await flush();
 
 assert.equal(fetchCalls.length, 2, "execution events must not claim ownership");
+
+// Verify rgthree hydration handles BOTH raw /api/queue tuples AND ComfyUI's
+// wrapped api.getQueue() ({ Running: [{ prompt: [...] }], Pending: [...] }) objects,
+// and settles pending/rejected apiPrompt resolvers so prompt_service.js:43 never
+// leaks Uncaught (in promise) undefined.
+{
+    const clearedTimeouts = [];
+    const promptsMap = new Map();
+    const makeExec = (id, { rejected = false } = {}) => {
+        let resolvedVal = undefined;
+        const exec = {
+            id,
+            promptApi: null,
+            totalNodes: 0,
+            executedNodeIds: [],
+            currentlyExecuting: null,
+            apiPrompt: {
+                completed: rejected,
+                resolved: false,
+                rejected,
+                timeout: id === "unknown" ? 901 : 902,
+                promise: rejected ? Promise.resolve(null) : Promise.resolve(null),
+                resolve(v) {
+                    this.completed = true;
+                    this.resolved = true;
+                    resolvedVal = v;
+                },
+                reject() {
+                    this.completed = true;
+                    this.rejected = true;
+                },
+                get _resolvedVal() { return resolvedVal; },
+            },
+            setPrompt(p) {
+                this.promptApi = p.output;
+                this.totalNodes = Object.keys(p.output || {}).length;
+                this.apiPrompt.resolve(null);
+            },
+            getNodeLabel(nid) {
+                const n = this.promptApi?.[String(nid)];
+                return n?._meta?.title || n?.class_type;
+            },
+        };
+        promptsMap.set(id, exec);
+        return exec;
+    };
+
+    const unknownPlaceholder = makeExec("unknown");
+    unknownPlaceholder.currentlyExecuting = { nodeId: "5", nodeLabel: undefined, pass: 1, step: 3, maxSteps: 6 };
+    unknownPlaceholder.executedNodeIds = ["1", "2"];
+
+    const alreadyTimedOut = makeExec("p-wrapped", { rejected: true });
+    alreadyTimedOut.currentlyExecuting = { nodeId: "9", nodeLabel: undefined, pass: 0 };
+
+    let dispatchCount = 0;
+    const fakeService = {
+        promptsMap,
+        currentExecution: unknownPlaceholder,
+        lastQueueRemaining: 0,
+        getOrMakePrompt(id) {
+            return promptsMap.get(id) || makeExec(id);
+        },
+        dispatchProgressUpdate() {
+            dispatchCount++;
+        },
+    };
+
+    // Case 1: ComfyUI wrapped api.getQueue() format ({ Running: [{ prompt: [0, pid, data] }] })
+    const wrappedEvents = new Map();
+    let wrappedSetup = null;
+    const wrappedCtx = vm.createContext({
+        console,
+        app: {
+            runningNodeId: null,
+            registerExtension(ext) { wrappedSetup = ext.setup; },
+        },
+        api: {
+            clientId: "c-wrap",
+            fetchApi: async () => null,
+            getQueue: async () => ({
+                Running: [{ prompt: [0, "p-wrapped", { "5": { class_type: "KSampler" }, "9": { _meta: { title: "MyCLIP" }, class_type: "CLIPTextEncode" } }] }],
+                Pending: [{ prompt: [1, "p-pend", { "1": { class_type: "LoadImage" } }] }],
+            }),
+            addEventListener(name, cb) {
+                if (!wrappedEvents.has(name)) wrappedEvents.set(name, []);
+                wrappedEvents.get(name).push(cb);
+            },
+        },
+        authenticatedFetch: async () => ({ ok: true }),
+        setTimeout: fakeSetTimeout,
+        clearTimeout: (id) => clearedTimeouts.push(id),
+        JSON,
+        Promise,
+        String,
+        Object,
+        Array,
+        Set,
+        Map,
+        Error,
+    });
+    const patchedSrc = source.replace(
+        /await import\(url\)/g,
+        "({ SERVICE: __fakeService })"
+    );
+    wrappedCtx.__fakeService = fakeService;
+    vm.runInContext(patchedSrc, wrappedCtx, { filename: sourcePath });
+    await wrappedSetup();
+    await flush();
+
+    assert.equal(fakeService.currentExecution.id, "p-wrapped", "wrapped api.getQueue() running prompt must be hydrated");
+    assert.equal(fakeService.currentExecution.totalNodes, 2, "totalNodes must be populated from wrapped item.prompt[2]");
+    assert.equal(fakeService.currentExecution.currentlyExecuting.nodeLabel, "MyCLIP", "nodeLabel must resolve after hydration");
+    assert.equal(fakeService.currentExecution.apiPrompt.rejected, false, "already-rejected apiPrompt must be replaced with resolved placeholder");
+    assert.equal(promptsMap.has("unknown"), false, "orphaned unknown placeholder must be cleaned up");
+    assert.ok(clearedTimeouts.includes(901), "unknown placeholder 5s timeout must be cleared");
+    assert.equal(promptsMap.get("p-pend")?.totalNodes, 1, "pending prompt must also be hydrated");
+    assert.equal(fakeService.lastQueueRemaining, 2, "queue remaining count must reflect hydrated items");
+    assert.ok(dispatchCount >= 1, "progress-update must be dispatched after hydration");
+
+    // Case 2: Raw /api/queue response via api.fetchApi("/queue")
+    const rawMap = new Map();
+    const rawService = {
+        promptsMap: rawMap,
+        currentExecution: null,
+        lastQueueRemaining: 0,
+        getOrMakePrompt(id) {
+            if (rawMap.has(id)) return rawMap.get(id);
+            const e = makeExec(id);
+            rawMap.set(id, e);
+            return e;
+        },
+        dispatchProgressUpdate() {},
+    };
+    let rawSetup = null;
+    const rawCtx = vm.createContext({
+        console,
+        app: {
+            runningNodeId: "7",
+            registerExtension(ext) { rawSetup = ext.setup; },
+        },
+        api: {
+            clientId: "c-raw",
+            fetchApi: async (path) => {
+                if (path === "/queue") {
+                    return {
+                        ok: true,
+                        json: async () => ({
+                            queue_running: [[0, "p-raw", { "7": { class_type: "VAEDecodeTiled" }, "8": { class_type: "SaveImage" } }]],
+                            queue_pending: [],
+                        }),
+                    };
+                }
+                return null;
+            },
+            addEventListener() {},
+        },
+        authenticatedFetch: async () => ({ ok: true }),
+        setTimeout: fakeSetTimeout,
+        clearTimeout: () => {},
+        JSON,
+        Promise,
+        String,
+        Object,
+        Array,
+        Set,
+        Map,
+        Error,
+    });
+    rawCtx.__fakeService = rawService;
+    vm.runInContext(patchedSrc, rawCtx, { filename: sourcePath });
+    await rawSetup();
+    await flush();
+
+    assert.equal(rawService.currentExecution?.id, "p-raw", "raw /queue running prompt must be hydrated");
+    assert.equal(rawService.currentExecution?.totalNodes, 2, "raw /queue totalNodes must be populated");
+    assert.equal(rawService.currentExecution?.currentlyExecuting?.nodeLabel, "VAEDecodeTiled", "app.runningNodeId must seed nodeLabel when missing");
+}
+
 console.log("persistent queue claim DOM regression test passed");
