@@ -2141,49 +2141,53 @@ if PromptServer.instance is not None:
         if not is_safe_card_id(card_id):
             return web.json_response({"error": "Invalid card id"}, status=400)
 
-        card = load_card(card_id)
-        if not card:
-            return web.json_response({"error": "Card not found"}, status=404)
+        def _copy_lora_preview():
+            card = load_card(card_id)
+            if not card:
+                return 404, {"error": "Card not found"}
 
-        enabled = [entry for entry in card.get("loras", []) if entry.get("enabled", True)]
-        if len(enabled) != 1:
-            return web.json_response({"error": "Card needs exactly one LoRA to inherit its preview"}, status=400)
-        resolved = resolve_lora(enabled[0].get("name", ""))
-        if not resolved:
-            return web.json_response({"error": "LoRA not found"}, status=404)
-        source = lora_preview_path(resolved)
-        if not source:
-            return web.json_response({"error": "Image not found"}, status=404)
-        allowed_roots = lora_roots()
-        if not allowed_roots or not is_safe_path(source, allowed_bases=allowed_roots):
-            return web.json_response({"error": "Forbidden: LoRA preview escapes allowed directory"}, status=403)
+            enabled = [entry for entry in card.get("loras", []) if entry.get("enabled", True)]
+            if len(enabled) != 1:
+                return 400, {"error": "Card needs exactly one LoRA to inherit its preview"}
+            resolved = resolve_lora(enabled[0].get("name", ""))
+            if not resolved:
+                return 404, {"error": "LoRA not found"}
+            source = lora_preview_path(resolved)
+            if not source:
+                return 404, {"error": "Image not found"}
+            allowed_roots = lora_roots()
+            if not allowed_roots or not is_safe_path(source, allowed_bases=allowed_roots):
+                return 403, {"error": "Forbidden: LoRA preview escapes allowed directory"}
 
-        card_path = card_json_path(card_id)
-        if not card_path:
-            return web.json_response({"error": "Invalid card id"}, status=400)
-        base_no_ext = os.path.splitext(card_path)[0]
-        target = base_no_ext + os.path.splitext(source)[1].lower()
-        for stale in _sidecar_images(base_no_ext):
-            if os.path.normcase(stale) != os.path.normcase(target):
-                try:
-                    os.remove(stale)
-                except OSError:
-                    pass
-        tmp_path = f"{target}.tmp.{os.getpid()}.{threading.get_ident()}"
-        try:
-            shutil.copyfile(source, tmp_path)
-            os.replace(tmp_path, target)
-            tmp_path = None
-        except OSError as exc:
-            return web.json_response({"error": str(exc)}, status=500)
-        finally:
-            if tmp_path and os.path.exists(tmp_path):
-                try:
-                    os.remove(tmp_path)
-                except OSError:
-                    pass
-        invalidate_card_cache()
-        return web.json_response({"status": "ok"})
+            card_path = card_json_path(card_id)
+            if not card_path:
+                return 400, {"error": "Invalid card id"}
+            base_no_ext = os.path.splitext(card_path)[0]
+            target = base_no_ext + os.path.splitext(source)[1].lower()
+            for stale in _sidecar_images(base_no_ext):
+                if os.path.normcase(stale) != os.path.normcase(target):
+                    try:
+                        os.remove(stale)
+                    except OSError:
+                        pass
+            tmp_path = f"{target}.tmp.{os.getpid()}.{threading.get_ident()}"
+            try:
+                shutil.copyfile(source, tmp_path)
+                os.replace(tmp_path, target)
+                tmp_path = None
+            except OSError as exc:
+                return 500, {"error": str(exc)}
+            finally:
+                if tmp_path and os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+            invalidate_card_cache()
+            return 200, {"status": "ok"}
+
+        status_code, body = await asyncio.to_thread(_copy_lora_preview)
+        return web.json_response(body, status=status_code)
 
     @routes.post("/saturnnodes/character_presets/import_scan")
     async def import_scan_endpoint(request):

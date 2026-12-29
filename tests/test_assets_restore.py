@@ -237,6 +237,7 @@ class TestGenerationTimes(unittest.TestCase):
         queue.task_done(task_id, {
             "outputs": {"9": {"images": [{"filename": "queued.png", "subfolder": "run"}]}}
         }, "success")
+        generation_times.flush_pending_writes()
 
         duration = get_generation_time("queued.png", "run")
         self.assertIsNotNone(duration)
