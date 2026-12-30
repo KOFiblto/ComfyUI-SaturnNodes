@@ -11,15 +11,17 @@ blocking traffic. Any request originating from a non-loopback IP address is:
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import ipaddress
 import json
 import os
+import queue
 import socket
 import threading
 import time
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 from aiohttp import web
 
@@ -50,6 +52,8 @@ _NOISY_PREFIXES = (
     "/favicon.ico",
     "/api/view",
     "/view",
+    "/saturnnodes/mobile/",
+    "/saturnnodes/mobile",
 )
 
 
@@ -94,21 +98,61 @@ class RemoteConnectionMonitor:
         self._ip_summary: dict[str, dict] = {}
         self._last_notify_ts: dict[str, float] = {}
         self._last_asset_log_ts: dict[str, float] = {}
-        self._loopback_sids: set[str] = set()
+        self._loopback_sids: dict[str, float] = {}
         self._recent_entries: deque = deque(maxlen=MAX_LOG_ENTRIES)
         self._appends_since_compact = 0
         self._compact_in_progress = False
-        self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="saturn_netmon")
+        self._work_queue: queue.Queue = queue.Queue(maxsize=512)
+        self._workers_started = False
         self._loaded = False
         self._prompt_server = None
         self._tray_manager = None
 
+    def _ensure_workers(self):
+        if self._workers_started:
+            return
+        with self._lock:
+            if self._workers_started:
+                return
+            self._workers_started = True
+            for idx in range(2):
+                t = threading.Thread(
+                    target=self._worker_loop,
+                    name=f"saturn_netmon_{idx}",
+                    daemon=True,
+                )
+                t.start()
+
+    def _worker_loop(self):
+        while True:
+            task = self._work_queue.get()
+            try:
+                fn, args = task
+                fn(*args)
+            except Exception:
+                pass
+            finally:
+                self._work_queue.task_done()
+
+    def _submit_bg(self, fn, *args) -> bool:
+        self._ensure_workers()
+        try:
+            self._work_queue.put_nowait((fn, args))
+            return True
+        except queue.Full:
+            return False
+
     def register_loopback_sid(self, sid: str):
         if sid and isinstance(sid, str):
             with self._lock:
-                self._loopback_sids.add(sid)
-                if len(self._loopback_sids) > MAX_TRACKED_IPS:
-                    self._loopback_sids.pop()
+                self._loopback_sids.pop(sid, None)
+                self._loopback_sids[sid] = time.monotonic()
+                self._cap_dict(self._loopback_sids)
+
+    def revoke_loopback_sid(self, sid: str):
+        if sid and isinstance(sid, str):
+            with self._lock:
+                self._loopback_sids.pop(sid, None)
 
     @staticmethod
     def _cap_dict(mapping: dict, max_size: int = MAX_TRACKED_IPS):
@@ -193,9 +237,7 @@ class RemoteConnectionMonitor:
                 if ip in self._ip_summary and host:
                     self._ip_summary[ip]["hostname"] = host
 
-        try:
-            self._executor.submit(_resolve)
-        except Exception:
+        if not self._submit_bg(_resolve):
             with self._lock:
                 self._dns_pending.discard(ip)
 
@@ -215,7 +257,8 @@ class RemoteConnectionMonitor:
                 self._appends_since_compact = 0
                 self._compact_in_progress = True
                 snapshot = list(self._recent_entries)
-                self._executor.submit(self._compact_log_file, snapshot)
+                if not self._submit_bg(self._compact_log_file, snapshot):
+                    self._compact_in_progress = False
         except Exception as e:
             print(f"[SaturnNodes Network] Failed writing connection log: {e}")
 
@@ -254,6 +297,15 @@ class RemoteConnectionMonitor:
         headers = getattr(request, "headers", {}) or {}
         user_agent = str(headers.get("User-Agent", "") or "")[:240]
         is_ws = path in ("/ws", "/api/ws") or str(headers.get("Upgrade", "")).lower() == "websocket"
+
+        # If a non-local client connects to /ws with a clientId previously seen
+        # on loopback, revoke that sid so it cannot hijack local-only alerts (AUD-094).
+        if is_ws:
+            query = getattr(request, "query", None)
+            if query:
+                cid = query.get("clientId")
+                if cid:
+                    self.revoke_loopback_sid(str(cid))
 
         self._schedule_dns_lookup(ip)
 
@@ -317,13 +369,24 @@ class RemoteConnectionMonitor:
         server = self._prompt_server
         if server is not None and hasattr(server, "send_sync"):
             sockets = getattr(server, "sockets", None)
+            target_sids = []
             with self._lock:
                 if isinstance(sockets, dict):
-                    # Prune disconnected sids and target only verified loopback ones
-                    self._loopback_sids.intersection_update(sockets.keys())
-                    target_sids = list(self._loopback_sids)
+                    # Prune disconnected sids
+                    for stale_sid in [s for s in self._loopback_sids if s not in sockets]:
+                        self._loopback_sids.pop(stale_sid, None)
+                    seen = set()
+                    for sid, ws in list(sockets.items()):
+                        ws_req = getattr(ws, "_req", None)
+                        if ws_req is not None:
+                            if is_local_request(ws_req):
+                                seen.add(sid)
+                                target_sids.append(sid)
+                        elif sid in self._loopback_sids:
+                            seen.add(sid)
+                            target_sids.append(sid)
                 else:
-                    target_sids = list(self._loopback_sids)
+                    target_sids = list(self._loopback_sids.keys())
             for sid in target_sids:
                 try:
                     server.send_sync("saturnnodes_remote_connection", entry, sid=sid)
@@ -386,7 +449,32 @@ def create_network_monitor_middleware(monitor: RemoteConnectionMonitor = network
     @web.middleware
     async def saturn_network_monitor_middleware(request: web.Request, handler):
         try:
-            monitor.record_request(request)
+            if is_local_request(request):
+                path = str(getattr(request, "path", "") or "")
+                if path in ("/ws", "/api/ws"):
+                    query = getattr(request, "query", None)
+                    if query:
+                        cid = query.get("clientId")
+                        if cid:
+                            monitor.register_loopback_sid(str(cid))
+            elif is_monitor_enabled():
+                # Snapshot lightweight request fields on the event loop, then
+                # offload disk I/O, locking, and tray notifications to daemon workers (AUD-030).
+                headers = getattr(request, "headers", {}) or {}
+                query = getattr(request, "query", None)
+                cid = query.get("clientId") if query else None
+                snapshot = SimpleNamespace(
+                    remote=extract_client_ip(request),
+                    method=str(getattr(request, "method", "GET") or "GET"),
+                    path=str(getattr(request, "path", "/") or "/"),
+                    headers={
+                        "User-Agent": str(headers.get("User-Agent", "") or "")[:240],
+                        "Upgrade": str(headers.get("Upgrade", "") or ""),
+                    },
+                    transport=None,
+                    query={"clientId": str(cid)} if cid else {},
+                )
+                monitor._submit_bg(monitor.record_request, snapshot)
         except Exception as e:
             print(f"[SaturnNodes Network] Monitor middleware error: {e}")
         return await handler(request)
@@ -414,16 +502,6 @@ def install_network_monitor(prompt_server=None, tray_manager=None) -> bool:
         if not any(getattr(m, "__saturnnodes_netmon_mw__", False) for m in app.middlewares):
             app.middlewares.insert(0, mw)
 
-    if hasattr(prompt_server, "internal_routes"):
-        try:
-            internal_app = prompt_server.internal_routes.get_app()
-            if internal_app is not None and not any(
-                getattr(m, "__saturnnodes_netmon_mw__", False) for m in internal_app.middlewares
-            ):
-                internal_app.middlewares.insert(0, mw)
-        except Exception:
-            pass
-
     routes = getattr(prompt_server, "routes", None)
     if routes is not None and not getattr(install_network_monitor, "_routes_registered", False):
         install_network_monitor._routes_registered = True
@@ -436,13 +514,14 @@ def install_network_monitor(prompt_server=None, tray_manager=None) -> bool:
                 limit = int(request.query.get("limit", "100"))
             except (TypeError, ValueError):
                 limit = 100
-            return web.json_response(network_monitor.get_snapshot(limit=limit))
+            snap = await asyncio.to_thread(network_monitor.get_snapshot, limit=limit)
+            return web.json_response(snap)
 
         @routes.post("/saturnnodes/network/clear")
         async def clear_remote_connections(request):
             if not is_authenticated_local_request(request):
                 return web.json_response({"error": "Forbidden: Local authenticated access only"}, status=403)
-            cleared = network_monitor.clear_log()
+            cleared = await asyncio.to_thread(network_monitor.clear_log)
             return web.json_response({"status": "ok", "cleared": cleared})
 
     return True

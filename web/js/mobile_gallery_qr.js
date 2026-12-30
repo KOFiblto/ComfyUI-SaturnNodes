@@ -267,13 +267,18 @@ function buildBaseMatrix(version) {
         setFunc(i, 6, dark);
     }
 
-    // Alignment patterns
+    // Alignment patterns (ISO/IEC 18004: skip only the 3 finder-pattern corners,
+    // NOT timing-pattern intersections on V7-V10) (AUD-101)
     const pos = ALIGN_POS[version];
     for (let i = 0; i < pos.length; i++) {
         for (let j = 0; j < pos.length; j++) {
+            const isFinderCorner =
+                (i === 0 && j === 0) ||
+                (i === 0 && j === pos.length - 1) ||
+                (i === pos.length - 1 && j === 0);
+            if (isFinderCorner) continue;
             const cr = pos[i];
             const cc = pos[j];
-            if (reserved[cr][cc]) continue;
             for (let dr = -2; dr <= 2; dr++) {
                 for (let dc = -2; dc <= 2; dc++) {
                     const dist = Math.max(Math.abs(dr), Math.abs(dc));
@@ -573,6 +578,7 @@ export async function openMobilePairingModal() {
     overlay.id = MODAL_ID;
     overlay.style.cssText = `
         position: fixed; inset: 0; z-index: 100000;
+        pointer-events: auto;
         background: rgba(0, 0, 0, 0.65); backdrop-filter: blur(4px);
         display: flex; align-items: center; justify-content: center;
         padding: 20px; box-sizing: border-box;
@@ -584,10 +590,11 @@ export async function openMobilePairingModal() {
     modal.setAttribute("aria-label", "Pair Phone — Mobile Gallery");
     modal.style.cssText = `
         width: min(490px, 95vw); max-height: 90vh;
+        pointer-events: auto;
         display: flex; flex-direction: column;
-        background: var(--card, var(--comfy-menu-bg, #18181b));
-        border: 1px solid var(--border, rgba(255,255,255,0.16));
-        border-radius: 12px; color: var(--foreground, #f4f4f5);
+        background: var(--comfy-menu-bg, #18181b);
+        border: 1px solid var(--border-color, rgba(255,255,255,0.16));
+        border-radius: 12px; color: var(--fg-color, #f4f4f5);
         font-family: Inter, system-ui, sans-serif; font-size: 13px;
         box-shadow: 0 20px 50px rgba(0,0,0,0.6); overflow: hidden;
     `;
@@ -693,9 +700,9 @@ export async function openMobilePairingModal() {
         urlInput.readOnly = true;
         urlInput.style.cssText = `
             width: 100%; padding: 8px 10px; border-radius: 8px; box-sizing: border-box;
-            background: var(--secondary, #27272a);
-            border: 1px solid var(--border, rgba(255,255,255,0.16));
-            color: var(--foreground, #f4f4f5);
+            background: var(--comfy-input-bg, #27272a);
+            border: 1px solid var(--border-color, rgba(255,255,255,0.16));
+            color: var(--fg-color, #f4f4f5);
             font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px;
         `;
         urlInput.addEventListener("focus", () => urlInput.select());
@@ -725,9 +732,9 @@ export async function openMobilePairingModal() {
             const select = document.createElement("select");
             select.style.cssText = `
                 flex:1; padding:6px 8px; border-radius:8px; font-size:12px;
-                background: var(--secondary, #27272a);
-                border: 1px solid var(--border, rgba(255,255,255,0.16));
-                color: var(--foreground, #f4f4f5);
+                background: var(--comfy-input-bg, #27272a);
+                border: 1px solid var(--border-color, rgba(255,255,255,0.16));
+                color: var(--fg-color, #f4f4f5);
             `;
             ips.forEach((ip, idx) => {
                 const opt = document.createElement("option");

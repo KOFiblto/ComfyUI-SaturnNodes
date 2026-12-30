@@ -1,3 +1,4 @@
+import asyncio
 import math
 import os
 import re
@@ -6,7 +7,7 @@ import threading
 from aiohttp import web
 from server import PromptServer
 
-__version__ = "2.8.0"
+__version__ = "2.8.1"
 
 from .nodes.queue_control import (
     setup_queue_control_routes,
@@ -271,7 +272,7 @@ async def get_csrf_token_endpoint(request):
 
 @routes.get("/saturnnodes/get_image_prompt")
 async def get_image_prompt_endpoint(request):
-    if not is_local_request(request):
+    if not (is_local_request(request) and is_same_origin_or_direct(request)):
         return web.json_response({"success": False, "error": "Forbidden: Local access only"}, status=403)
     try:
         import folder_paths
@@ -295,11 +296,16 @@ async def get_image_prompt_endpoint(request):
         else:
             filepath = os.path.join(base_dir, filename)
 
-        if not is_safe_path(filepath, [base_dir]) or not os.path.exists(filepath) or not os.path.isfile(filepath):
-            return web.json_response({"success": False, "error": "File not found or forbidden"}, status=404)
+        def _resolve_and_extract():
+            if not is_safe_path(filepath, [base_dir]) or not os.path.exists(filepath) or not os.path.isfile(filepath):
+                return None
+            from .nodes.prompt_metadata import extract_metadata_from_image
+            return extract_metadata_from_image(filepath)
 
-        from .nodes.prompt_metadata import extract_metadata_from_image
-        prompt, width, height = extract_metadata_from_image(filepath)
+        result = await asyncio.to_thread(_resolve_and_extract)
+        if result is None:
+            return web.json_response({"success": False, "error": "File not found or forbidden"}, status=404)
+        prompt, width, height = result
 
         return web.json_response({
             "success": True,
@@ -576,79 +582,87 @@ async def save_settings(request):
         if not updates:
             return web.json_response({"status": "ok"})
 
-        with _ENV_WRITE_LOCK:
-            lines = []
-            if os.path.exists(ENV_FILE):
-                try:
-                    with open(ENV_FILE, "r", encoding="utf-8") as f:
+        def _persist_and_apply():
+            with _ENV_WRITE_LOCK:
+                lines = []
+                if os.path.exists(ENV_FILE):
+                    # Do NOT swallow read errors into lines=[] — abort with HTTP 500
+                    # so transient locks/encoding issues can never wipe existing .env keys (AUD-081).
+                    with open(ENV_FILE, "r", encoding="utf-8-sig") as f:
                         lines = f.readlines()
-                except Exception:
-                    lines = []
 
-            # Deduplicate any repeated .env keys, preserving last-occurrence-wins
-            # semantics for untouched keys and writing each updated key once.
-            last_key_index = {}
-            parsed_line_keys = []
-            for idx, line in enumerate(lines):
-                stripped = line.strip()
-                if stripped and not stripped.startswith("#") and "=" in stripped:
-                    k = stripped.split("=", 1)[0].strip()
-                    if k:
-                        last_key_index[k] = idx
-                        parsed_line_keys.append(k)
+                # Deduplicate any repeated .env keys, preserving last-occurrence-wins
+                # semantics for untouched keys and writing each updated key once.
+                last_key_index = {}
+                parsed_line_keys = []
+                for idx, line in enumerate(lines):
+                    stripped = line.strip()
+                    if stripped and not stripped.startswith("#") and "=" in stripped:
+                        k = stripped.split("=", 1)[0].strip()
+                        if k:
+                            last_key_index[k] = idx
+                            parsed_line_keys.append(k)
+                            continue
+                    parsed_line_keys.append(None)
+
+                new_lines = []
+                written = set()
+                for idx, line in enumerate(lines):
+                    k = parsed_line_keys[idx]
+                    if k is None:
+                        new_lines.append(line)
                         continue
-                parsed_line_keys.append(None)
+                    if last_key_index.get(k) != idx:
+                        continue
+                    if k in updates:
+                        new_lines.append(f"{k}={updates[k]}\n")
+                        written.add(k)
+                    else:
+                        new_lines.append(line if line.endswith("\n") else line + "\n")
 
-            new_lines = []
-            written = set()
-            for idx, line in enumerate(lines):
-                k = parsed_line_keys[idx]
-                if k is None:
-                    new_lines.append(line)
-                    continue
-                if last_key_index.get(k) != idx:
-                    continue
-                if k in updates:
-                    new_lines.append(f"{k}={updates[k]}\n")
-                    written.add(k)
+                if new_lines and not new_lines[-1].endswith("\n"):
+                    new_lines[-1] = new_lines[-1] + "\n"
+
+                for env_key, val in updates.items():
+                    if env_key not in written:
+                        new_lines.append(f"{env_key}={val}\n")
+
+                atomic_write_text(ENV_FILE, "".join(new_lines))
+
+                # Never copy plaintext API keys into process-wide os.environ where
+                # child subprocesses could inherit them (AUD-082); they are read from .env.
+                secret_env_keys = set(_REVEALABLE_API_KEYS.values())
+                for env_key, val in updates.items():
+                    if env_key in secret_env_keys:
+                        os.environ.pop(env_key, None)
+                    else:
+                        os.environ[env_key] = val
+
+                invalidate_env_settings_cache()
+
+            if "ENABLE_TRAY_ICON" in updates:
+                tray_manager.set_enabled(parse_env_bool(updates["ENABLE_TRAY_ICON"], default=False))
+
+            if "ENABLE_QUEUE_COUNTER_TRAY" in updates:
+                queue_counter_tray_manager.set_enabled(
+                    parse_env_bool(updates["ENABLE_QUEUE_COUNTER_TRAY"], default=False)
+                )
+
+            if "PAUSE_BUTTON_UNPAUSED_COLOR" in updates or "PAUSE_BUTTON_PAUSED_COLOR" in updates:
+                tray_manager.update_status()
+
+            if "PERSIST_PAUSE_STATE" in updates:
+                pause_manager.persist_state = parse_env_bool(updates["PERSIST_PAUSE_STATE"], default=False)
+                if pause_manager.persist_state:
+                    pause_manager._persist_pause_state()
                 else:
-                    new_lines.append(line if line.endswith("\n") else line + "\n")
+                    try:
+                        if os.path.exists(pause_manager.state_file):
+                            os.remove(pause_manager.state_file)
+                    except OSError:
+                        pass
 
-            if new_lines and not new_lines[-1].endswith("\n"):
-                new_lines[-1] = new_lines[-1] + "\n"
-
-            for env_key, val in updates.items():
-                if env_key not in written:
-                    new_lines.append(f"{env_key}={val}\n")
-
-            atomic_write_text(ENV_FILE, "".join(new_lines))
-
-            for env_key, val in updates.items():
-                os.environ[env_key] = val
-
-            invalidate_env_settings_cache()
-
-        if "ENABLE_TRAY_ICON" in updates:
-            tray_manager.set_enabled(parse_env_bool(updates["ENABLE_TRAY_ICON"], default=False))
-
-        if "ENABLE_QUEUE_COUNTER_TRAY" in updates:
-            queue_counter_tray_manager.set_enabled(
-                parse_env_bool(updates["ENABLE_QUEUE_COUNTER_TRAY"], default=False)
-            )
-
-        if "PAUSE_BUTTON_UNPAUSED_COLOR" in updates or "PAUSE_BUTTON_PAUSED_COLOR" in updates:
-            tray_manager.update_status()
-
-        if "PERSIST_PAUSE_STATE" in updates:
-            pause_manager.persist_state = parse_env_bool(updates["PERSIST_PAUSE_STATE"], default=False)
-            if pause_manager.persist_state:
-                pause_manager._persist_pause_state()
-            else:
-                try:
-                    if os.path.exists(pause_manager.state_file):
-                        os.remove(pause_manager.state_file)
-                except OSError:
-                    pass
+        await asyncio.to_thread(_persist_and_apply)
 
     except Exception as e:
         print(f"[SaturnNodes] Error saving settings to .env: {e}")
@@ -713,12 +727,12 @@ async def clear_scrapes_endpoint(request):
     if not is_authenticated_local_request(request):
         return web.json_response({"error": "Forbidden: Local authenticated access only"}, status=403)
     try:
-        os.makedirs(USER_DIR, exist_ok=True)
-        failed_file = os.path.join(USER_DIR, "failed_scrapes.json")
-        temp_failed = failed_file + ".tmp"
-        with open(temp_failed, "w", encoding="utf-8") as f:
-            f.write("{}")
-        os.replace(temp_failed, failed_file)
+        def _clear_scrapes():
+            os.makedirs(USER_DIR, exist_ok=True)
+            failed_file = os.path.join(USER_DIR, "failed_scrapes.json")
+            atomic_write_text(failed_file, "{}")
+
+        await asyncio.to_thread(_clear_scrapes)
         return web.json_response({"status": "ok"})
     except Exception as e:
         print(f"[SaturnNodes] Error clearing scrapes cache: {e}")
@@ -846,7 +860,14 @@ except Exception as _netmon_err:
 
 
 def _run_startup_state_cleanup():
-    """Background startup sweep to prune stale/excess entries from cycle & iterator state files."""
+    """Background startup sweep to prune stale/excess entries and honor launch-clear flags."""
+    try:
+        from .nodes.prompt_iterator import is_clear_prompt_iterator_on_launch, clear_state as clear_prompt_iterator_state
+        if is_clear_prompt_iterator_on_launch():
+            if clear_prompt_iterator_state():
+                print("[SaturnNodes] Startup cleanup cleared Prompt Queue Iterator state (CLEAR_PROMPT_ITERATOR_ON_LAUNCH=true).")
+    except Exception:
+        pass
     try:
         user_dir = get_saturnnodes_user_dir()
         targets = (

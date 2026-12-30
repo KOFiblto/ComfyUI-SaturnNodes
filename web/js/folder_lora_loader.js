@@ -216,10 +216,8 @@ visualStyles.textContent = `
         padding: 4px 2px;
     }
     .right-aligned-mode .lora-folder-grid {
-        direction: rtl;
-    }
-    .right-aligned-mode .lora-tile {
-        direction: ltr;
+        justify-content: end;
+        justify-items: end;
     }
     .right-aligned-mode .lora-folder-header {
         flex-direction: row-reverse;
@@ -472,7 +470,9 @@ app.registerExtension({
                     try {
                         const response = await api.fetchApi(`/saturnnodes/folder_lora_loader/get_loras?folder=${encodeURIComponent(folder)}&pretty=${pretty}`);
                         if (activeRequest !== currentRequest) return;
+                        if (!response || !response.ok) return;
                         const data = await response.json();
+                        if (!data || typeof data !== "object") return;
                         
                         let targetValue = forceValue !== null ? forceValue : (hiddenWidget.value || loraWidget.value);
                         loraWidget.options.values = data.names;
@@ -1467,20 +1467,33 @@ app.registerExtension({
                 }
             };
 
+            let fetchAbortController = null;
+            let configureTimer = null;
+            let nodeRemoved = false;
+
             const updateVisualGrid = async () => {
+                if (nodeRemoved) return;
                 const folder = folderWidget.value || "";
                 const scrapeOnNew = getHiddenScrapeWidget().value;
                 const currentRequest = Symbol();
                 activeRequest = currentRequest;
+                if (fetchAbortController) {
+                    try { fetchAbortController.abort(); } catch (_) {}
+                }
+                fetchAbortController = typeof AbortController !== "undefined" ? new AbortController() : null;
 
                 try {
-                    const response = await api.fetchApi(`/saturnnodes/folder_lora_loader/get_loras?folder=${encodeURIComponent(folder)}&pretty=true&scrape_on_new=${encodeURIComponent(scrapeOnNew)}`);
-                    if (activeRequest !== currentRequest) return;
+                    const fetchOpts = fetchAbortController ? { signal: fetchAbortController.signal } : undefined;
+                    const response = await api.fetchApi(`/saturnnodes/folder_lora_loader/get_loras?folder=${encodeURIComponent(folder)}&pretty=true&scrape_on_new=${encodeURIComponent(scrapeOnNew)}`, fetchOpts);
+                    if (nodeRemoved || activeRequest !== currentRequest) return;
+                    if (!response || !response.ok) return;
                     const data = await response.json();
-                    if (activeRequest !== currentRequest) return;
+                    if (nodeRemoved || activeRequest !== currentRequest) return;
+                    if (!data || typeof data !== "object") return;
                     lastLoraData = data;
                     renderVisualGrid(data);
                 } catch (e) {
+                    if (e && e.name === "AbortError") return;
                     console.error("Failed to build visual picker v2", e);
                 }
             };
@@ -1535,16 +1548,30 @@ app.registerExtension({
                     curWidget.value = "[]";
                 }
 
+                const getSerializedWidgetValue = (targetWidget) => {
+                    if (!targetWidget || !Array.isArray(config?.widgets_values) || !Array.isArray(node.widgets)) {
+                        return targetWidget?.value;
+                    }
+                    let sIdx = 0;
+                    for (const w of node.widgets) {
+                        if (w.serialize === false || w.options?.serialize === false) continue;
+                        if (w === targetWidget) {
+                            return sIdx < config.widgets_values.length ? config.widgets_values[sIdx] : targetWidget.value;
+                        }
+                        sIdx += 1;
+                    }
+                    return targetWidget.value;
+                };
+
+                const VALID_MODES = new Set(["Sequential", "Random", "Random (No Replace)", "All Selected"]);
                 const curModeWidget = getHiddenModeWidget();
-                const modeIndex = node.widgets.indexOf(curModeWidget);
-                const savedMode = (config?.widgets_values && modeIndex !== -1) ? config.widgets_values[modeIndex] : curModeWidget.value;
-                if (savedMode) {
+                const savedMode = getSerializedWidgetValue(curModeWidget);
+                if (curModeWidget && VALID_MODES.has(savedMode)) {
                     curModeWidget.value = savedMode;
                 }
 
                 const curScrapeWidget = getHiddenScrapeWidget();
-                const scrapeIndex = node.widgets.indexOf(curScrapeWidget);
-                const savedScrape = (config?.widgets_values && scrapeIndex !== -1) ? config.widgets_values[scrapeIndex] : curScrapeWidget.value;
+                const savedScrape = getSerializedWidgetValue(curScrapeWidget);
                 if (curScrapeWidget) {
                     const sVal = String(savedScrape ?? "true");
                     curScrapeWidget.value = (sVal === "false") ? "false" : "true";
@@ -1553,7 +1580,11 @@ app.registerExtension({
                 syncModeToggleUI();
                 syncScrapeToggleUI();
                 updateLoraCountDisplay();
-                setTimeout(() => updateVisualGrid(), 100);
+                clearTimeout(configureTimer);
+                configureTimer = setTimeout(() => {
+                    configureTimer = null;
+                    updateVisualGrid();
+                }, 100);
             };
 
             const originalOnSerialize = node.onSerialize;
@@ -1624,8 +1655,14 @@ app.registerExtension({
 
             const origOnRemoved = node.onRemoved;
             node.onRemoved = function() {
+                nodeRemoved = true;
                 clearTimeout(debounceTimer);
                 clearTimeout(sizeUpdateTimer);
+                clearTimeout(configureTimer);
+                if (fetchAbortController) {
+                    try { fetchAbortController.abort(); } catch (_) {}
+                    fetchAbortController = null;
+                }
                 activeRequest = null;
                 if (currentImageObserver) {
                     try { currentImageObserver.disconnect(); } catch (_) {}

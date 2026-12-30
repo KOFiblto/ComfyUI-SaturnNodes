@@ -10,6 +10,7 @@ restored history entries can show a real execution time.
 import os
 import json
 import math
+import queue
 import time
 import threading
 from .utils import get_saturnnodes_user_dir, atomic_write_json
@@ -19,11 +20,46 @@ GENERATION_TIMES_FILE = os.path.join(USER_DIR, "generation_times.json")
 MAX_ENTRIES = 1000
 
 _LOCK = threading.RLock()
+_WRITE_LOCK = threading.Lock()
 _DATA = None
 _DATA_MTIME = None
 _BARE_INDEX = {}
 _START_TIMES = {}
 _PATCHED = False
+_RECORD_QUEUE: queue.Queue = queue.Queue(maxsize=256)
+_WORKER_STARTED = False
+
+
+def _ensure_record_worker():
+    global _WORKER_STARTED
+    if _WORKER_STARTED:
+        return
+    with _LOCK:
+        if _WORKER_STARTED:
+            return
+        _WORKER_STARTED = True
+        def _loop():
+            while True:
+                snapshot = _RECORD_QUEUE.get()
+                try:
+                    _save_data(snapshot)
+                except Exception:
+                    pass
+                finally:
+                    _RECORD_QUEUE.task_done()
+        threading.Thread(target=_loop, name="saturn_gentimes", daemon=True).start()
+
+
+def flush_pending_writes():
+    """Wait until all queued background persistence writes have completed."""
+    _RECORD_QUEUE.join()
+
+
+def get_entries_snapshot():
+    """Return a thread-safe shallow copy of the recorded entries dict."""
+    with _LOCK:
+        entries = _load_data().get("entries", {})
+        return dict(entries)
 
 
 def _entry_timestamp(entry):
@@ -106,15 +142,18 @@ def _load_data():
 
 def _save_data(data):
     global _DATA_MTIME
-    try:
-        data = _sanitize_data(data)
-        atomic_write_json(GENERATION_TIMES_FILE, data, indent=None, retries=3)
+    with _WRITE_LOCK:
         try:
-            _DATA_MTIME = os.stat(GENERATION_TIMES_FILE).st_mtime_ns
-        except OSError:
-            _DATA_MTIME = None
-    except Exception as e:
-        print(f"[SaturnNodes] Error saving generation times: {e}")
+            payload = _sanitize_data(data)
+            atomic_write_json(GENERATION_TIMES_FILE, payload, indent=None, retries=3)
+            try:
+                mtime = os.stat(GENERATION_TIMES_FILE).st_mtime_ns
+            except OSError:
+                mtime = None
+            with _LOCK:
+                _DATA_MTIME = mtime
+        except Exception as e:
+            print(f"[SaturnNodes] Error saving generation times: {e}")
 
 
 def _normalize_ref(filename, subfolder=""):
@@ -123,7 +162,7 @@ def _normalize_ref(filename, subfolder=""):
     return f"{sub}/{name}" if sub else name
 
 
-def record_generation_time(prompt_id, duration, files, status="success"):
+def record_generation_time(prompt_id, duration, files, status="success", async_save=False):
     """Store one prompt's wall-clock duration keyed by every output file."""
     try:
         duration = round(float(duration), 3)
@@ -157,7 +196,15 @@ def record_generation_time(prompt_id, duration, files, status="success"):
 
         global _BARE_INDEX
         _BARE_INDEX = _rebuild_bare_index(entries)
-        _save_data(data)
+        snapshot = {"version": data.get("version", 1), "entries": dict(entries)}
+    if async_save:
+        _ensure_record_worker()
+        try:
+            _RECORD_QUEUE.put_nowait(snapshot)
+            return
+        except queue.Full:
+            pass
+    _save_data(snapshot)
 
 
 def get_generation_time(filename, subfolder="", file_mtime=None):
@@ -299,11 +346,7 @@ def patch_prompt_queue(server):
                 status_str = getattr(status, "status_str", status)
                 elapsed = max(0.0, time.time() - started)
                 files = _extract_output_files(history_result)
-                threading.Thread(
-                    target=record_generation_time,
-                    args=(prompt_id, elapsed, files, status_str),
-                    daemon=True,
-                ).start()
+                record_generation_time(prompt_id, elapsed, files, status_str, async_save=True)
 
     queue.get = timed_get
     queue.task_done = timed_task_done

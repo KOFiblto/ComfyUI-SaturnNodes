@@ -450,21 +450,31 @@ assert.equal(
     "unbatched reused card must remove saturnnodes-has-batch-counter class"
 );
 
-// Disabling Show Batch Queue 1D Lines removes all lines and counters
+// Setting Queue Batch Visualization & Batch Counter Location to "none" removes all lines and counters
 const reAdded = makeV2JobCard("v2-multi-1", { running: false, timestamp: "19:30:00" });
 await batchTest.updateQueueBatchVisuals();
 assert.ok(reAdded.card.querySelector(".saturnnodes-batch-counter"), "counter must render while setting enabled");
-app.extensionManager.setting.get = () => false;
+app.extensionManager.setting.get = (id) => {
+    if (id === "SaturnNodes.🎨 Batch Queue.01_QueueBatchStyle") return "none";
+    if (id === "SaturnNodes.🎨 Batch Queue.01a_AssetPaneBatchStyle") return "none";
+    if (id === "SaturnNodes.🎨 Batch Queue.01b_BatchCounterLocation") return "none";
+    return false;
+};
 await batchTest.updateQueueBatchVisuals();
 assert.equal(
     document.querySelectorAll(".saturnnodes-batch-counter").length,
     0,
-    "disabling Show Batch Queue 1D Lines must remove all 3J counters"
+    "setting Batch Counter Location to none must remove all 3J counters"
+);
+assert.equal(
+    document.querySelectorAll(".saturnnodes-batch-line-wrap").length,
+    0,
+    "setting Queue History Batch Visualization to none must remove all batch lines"
 );
 assert.equal(
     reAdded.tsRow.classList.contains("saturnnodes-has-batch-counter"),
     false,
-    "disabling Show Batch Queue 1D Lines must clean host class"
+    "setting Batch Counter Location to none must clean host class"
 );
 app.extensionManager.setting.get = () => true;
 

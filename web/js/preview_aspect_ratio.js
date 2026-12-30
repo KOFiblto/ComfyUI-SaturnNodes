@@ -73,10 +73,10 @@ app.registerExtension({
                 viewContainer.innerHTML = `
                     <div class="ar-box-wrapper" style="position: relative; display: flex; align-items: center; justify-content: center; width: 50px; height: 50px; transition: none !important;">
                         <svg class="ar-box-svg" style="position: absolute; top: 0; left: 0; display: block; overflow: visible; pointer-events: none; transition: none !important;" width="50" height="50" viewBox="0 0 50 50">
-                            <path class="ar-crop-path" d="" stroke="#ffffff" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" fill="none" style="transition: none !important;"/>
+                            <path class="ar-crop-path" d="" stroke="var(--fg-color, #ffffff)" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" fill="none" style="transition: none !important;"/>
                         </svg>
-                        <div class="ar-label-height" style="position: absolute; right: 100%; margin-right: 8px; top: 50%; transform: translateY(-50%); font-size: 13px; font-weight: 700; color: #ffffff; font-family: Inter, system-ui, sans-serif; white-space: nowrap;">1</div>
-                        <div class="ar-label-width" style="position: absolute; top: 100%; margin-top: 8px; left: 50%; transform: translateX(-50%); font-size: 13px; font-weight: 700; color: #ffffff; font-family: Inter, system-ui, sans-serif; white-space: nowrap;">1</div>
+                        <div class="ar-label-height" style="position: absolute; right: 100%; margin-right: 8px; top: 50%; transform: translateY(-50%); font-size: 13px; font-weight: 700; color: var(--fg-color, #ffffff); font-family: Inter, system-ui, sans-serif; white-space: nowrap;">1</div>
+                        <div class="ar-label-width" style="position: absolute; top: 100%; margin-top: 8px; left: 50%; transform: translateX(-50%); font-size: 13px; font-weight: 700; color: var(--fg-color, #ffffff); font-family: Inter, system-ui, sans-serif; white-space: nowrap;">1</div>
                     </div>
                 `;
 
@@ -169,6 +169,7 @@ app.registerExtension({
                     serialize: false,
                     computeSize() { return [100, 80]; }
                 });
+                this.updateDomPreview();
 
                 // Canvas drawing fallback for LiteGraph (Classic V1)
                 const origOnDrawForeground = this.onDrawForeground;
@@ -177,8 +178,9 @@ app.registerExtension({
                     if (this.flags?.collapsed) return;
 
                     // HIGH-PERFORMANCE OPTIMIZATION:
-                    // If HTML DOM widget is active in document (Vue UI / V2), skip duplicate canvas drawing!
-                    if (viewContainer && viewContainer.isConnected && viewContainer.offsetParent !== null) {
+                    // If HTML DOM widget is active in document (Vue UI / V2), skip duplicate canvas drawing
+                    // without calling offsetParent (which forces synchronous layout reflow at 60-165 Hz) (AUD-050).
+                    if (viewContainer && viewContainer.isConnected) {
                         return;
                     }
 

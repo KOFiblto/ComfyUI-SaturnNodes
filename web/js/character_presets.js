@@ -790,11 +790,48 @@ function triggerIndex(text, trigger, mode, caseSensitive) {
     const needle = caseSensitive ? trigger : trigger.toLowerCase();
     if (mode === "Exact") return haystack.trim() === needle ? 0 : -1;
     if (mode === "Whole Word") {
-        const pattern = new RegExp(`(?<![0-9a-zA-Z_])${escapeRegExp(needle)}(?![0-9a-zA-Z_])`);
-        const match = haystack.match(pattern);
-        return match ? match.index : -1;
+        try {
+            const pattern = new RegExp(`(?<![\\p{L}\\p{N}_])${escapeRegExp(needle)}(?![\\p{L}\\p{N}_])`, "u");
+            const match = haystack.match(pattern);
+            return match ? match.index : -1;
+        } catch (_) {
+            const pattern = new RegExp(`(?<![0-9a-zA-Z_])${escapeRegExp(needle)}(?![0-9a-zA-Z_])`);
+            const match = haystack.match(pattern);
+            return match ? match.index : -1;
+        }
     }
     return haystack.indexOf(needle);
+}
+
+function triggerMatches(text, trigger, mode, caseSensitive) {
+    const out = [];
+    if (!trigger) return out;
+    const haystack = caseSensitive ? text : text.toLowerCase();
+    const needle = caseSensitive ? trigger : trigger.toLowerCase();
+    if (mode === "Exact") {
+        if (haystack.trim() === needle) out.push([0, needle.length]);
+        return out;
+    }
+    if (mode === "Whole Word") {
+        let pattern;
+        try {
+            pattern = new RegExp(`(?<![\\p{L}\\p{N}_])${escapeRegExp(needle)}(?![\\p{L}\\p{N}_])`, "gu");
+        } catch (_) {
+            pattern = new RegExp(`(?<![0-9a-zA-Z_])${escapeRegExp(needle)}(?![0-9a-zA-Z_])`, "g");
+        }
+        let m;
+        while ((m = pattern.exec(haystack)) !== null) {
+            out.push([m.index, m.index + m[0].length]);
+            if (m[0].length === 0) pattern.lastIndex = m.index + 1;
+        }
+        return out;
+    }
+    let idx = haystack.indexOf(needle);
+    while (idx !== -1) {
+        out.push([idx, idx + needle.length]);
+        idx = haystack.indexOf(needle, idx + Math.max(1, needle.length));
+    }
+    return out;
 }
 
 function cardTriggers(card) {
@@ -810,31 +847,23 @@ function computeMatches(cards, text, mode, caseSensitive, matchAll, matchIndex =
     if (!text) return [];
     const hits = [];
     for (const card of cards) {
-        let bestStart = -1;
-        let bestLen = 0;
         for (const trigger of cardTriggers(card)) {
             const clean = String(trigger || "").trim();
             if (!clean) continue;
-            const index = triggerIndex(text, clean, mode, caseSensitive);
-            const tlen = clean.length;
-            if (
-                index >= 0 &&
-                (bestStart < 0 || index < bestStart || (index === bestStart && tlen > bestLen))
-            ) {
-                bestStart = index;
-                bestLen = tlen;
+            for (const [start, end] of triggerMatches(text, clean, mode, caseSensitive)) {
+                hits.push({ start, end, len: end - start, id: card.id, card });
             }
-        }
-        if (bestStart >= 0) {
-            hits.push({ start: bestStart, end: bestStart + bestLen, len: bestLen, id: card.id, card });
         }
     }
     hits.sort((a, b) => (a.start - b.start) || (b.len - a.len) || a.id.localeCompare(b.id));
     const ordered = [];
+    const seenCardIds = new Set();
     const acceptedSpans = [];
     for (const hit of hits) {
+        if (seenCardIds.has(hit.id)) continue;
         if (acceptedSpans.some((s) => hit.start < s.end && hit.end > s.start)) continue;
         acceptedSpans.push({ start: hit.start, end: hit.end });
+        seenCardIds.add(hit.id);
         ordered.push(hit.card);
     }
     if (!ordered.length) return [];
@@ -2015,21 +2044,33 @@ class CharacterPickerUI {
             else if (status === "no-selection") this.setStatus("No card selected, nothing was applied.", "warn");
             return;
         }
-        // Refresh first so the flash lands on the freshly rendered tiles
-        // (usage counters changed during the run).
-        await this.refresh();
+        // Flash existing rendered tiles in place without wiping/re-fetching the full catalog on every run (AUD-041).
         if (this.destroyed || !this.grid) return;
         const names = [];
+        const tilesToFlash = [];
         cardIds.forEach((cardId) => {
             const tile = this.grid.querySelector(`.saturn-char-tile[data-card-id="${CSS.escape(cardId)}"]`);
             const card = this.cards.find((item) => item.id === cardId);
             if (card) names.push(card.name);
-            if (!tile) return;
-            tile.classList.remove("used");
-            void tile.offsetWidth;
-            tile.classList.add("used");
-            setTimeout(() => tile.classList.remove("used"), 3600);
+            if (tile) {
+                tile.classList.remove("used");
+                tilesToFlash.push(tile);
+            }
         });
+        if (tilesToFlash.length) {
+            const applyFlash = () => {
+                if (this.destroyed) return;
+                for (const tile of tilesToFlash) {
+                    tile.classList.add("used");
+                    setTimeout(() => tile.classList.remove("used"), 3600);
+                }
+            };
+            if (typeof requestAnimationFrame === "function") {
+                requestAnimationFrame(applyFlash);
+            } else {
+                applyFlash();
+            }
+        }
         this.setStatus(`Used: ${names.join(", ") || cardIds.join(", ")}`, "ok");
     }
 

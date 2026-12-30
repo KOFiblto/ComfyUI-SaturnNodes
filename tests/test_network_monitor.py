@@ -97,6 +97,25 @@ class TestRemoteConnectionMonitor(unittest.TestCase):
             self.assertIsNone(self.monitor.record_request(_make_request(remote="192.168.1.99")))
             self.assertFalse(os.path.exists(self.log_file))
 
+    @patch.object(RemoteConnectionMonitor, "_schedule_dns_lookup", lambda self, ip: None)
+    def test_remote_ws_takeover_revokes_loopback_sid_and_clientid_less_ws_notified(self):
+        loopback_ws = SimpleNamespace(_req=_make_request(remote="127.0.0.1", path="/ws"))
+        remote_ws = SimpleNamespace(_req=_make_request(remote="192.168.1.77", path="/ws"))
+        self.server.sockets = {
+            "hijacked-sid": remote_ws,
+            "anon-loopback": loopback_ws,
+        }
+        # Register hijacked-sid as loopback first, then remote client takes it over
+        self.monitor.register_loopback_sid("hijacked-sid")
+        with patch("nodes.network_monitor.is_monitor_enabled", return_value=True), \
+             patch("nodes.network_monitor.is_notify_enabled", return_value=True):
+            self.monitor.record_request(
+                _make_request(remote="192.168.1.77", path="/ws", upgrade="websocket", query={"clientId": "hijacked-sid"})
+            )
+            sent_sids = [c.kwargs.get("sid") for c in self.server.send_sync.call_args_list]
+            self.assertNotIn("hijacked-sid", sent_sids)
+            self.assertIn("anon-loopback", sent_sids)
+
 
 if __name__ == "__main__":
     unittest.main()

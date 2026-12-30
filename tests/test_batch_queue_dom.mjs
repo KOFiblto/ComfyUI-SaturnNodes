@@ -8,6 +8,31 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "..");
 const sourcePath = path.join(repoRoot, "web", "batch_queue.js");
 
+class FakeClassList {
+    constructor(el) {
+        this._el = el;
+    }
+    _set() {
+        return new Set(String(this._el.className || "").split(/\s+/).filter(Boolean));
+    }
+    _write(set) {
+        this._el.className = [...set].join(" ");
+    }
+    add(...names) {
+        const s = this._set();
+        for (const n of names) if (n) s.add(n);
+        this._write(s);
+    }
+    remove(...names) {
+        const s = this._set();
+        for (const n of names) s.delete(n);
+        this._write(s);
+    }
+    contains(name) {
+        return this._set().has(name);
+    }
+}
+
 class FakeElement {
     constructor(tagName) {
         this.tagName = String(tagName).toUpperCase();
@@ -16,10 +41,23 @@ class FakeElement {
         this.children = [];
         this.parentNode = null;
         this.className = "";
+        this.classList = new FakeClassList(this);
         this.id = "";
         this.innerHTML = "";
-        this.style = {};
+        this.textContent = "";
+        this.title = "";
+        this.src = "";
+        this.style = {
+            _props: new Map(),
+            setProperty(k, v) { this._props.set(k, v); },
+            removeProperty(k) { this._props.delete(k); },
+            getPropertyValue(k) { return this._props.get(k) || ""; },
+        };
         this.dataset = {};
+    }
+
+    get parentElement() {
+        return this.parentNode;
     }
 
     setAttribute(name, value) {
@@ -28,6 +66,10 @@ class FakeElement {
 
     getAttribute(name) {
         return this.attributes.has(String(name)) ? this.attributes.get(String(name)) : null;
+    }
+
+    removeAttribute(name) {
+        this.attributes.delete(String(name));
     }
 
     appendChild(child) {
@@ -43,24 +85,57 @@ class FakeElement {
         this.parentNode = null;
     }
 
+    querySelectorAll(selector) {
+        const out = [];
+        const walk = (node) => {
+            for (const child of node.children) {
+                if (child.matches(selector)) out.push(child);
+                walk(child);
+            }
+        };
+        walk(this);
+        return out;
+    }
+
     querySelector(selector) {
-        if (selector === ".saturnnodes-batch-line-wrap") {
-            return this.children.find(child => child.className === "saturnnodes-batch-line-wrap") || null;
-        }
-        return null;
+        return this.querySelectorAll(selector)[0] || null;
     }
 
     matches(selector) {
         return String(selector).split(",").some(rawPart => {
             const part = rawPart.trim();
+            if (!part) return false;
             if (part === "[data-job-id]") return this.attributes.has("data-job-id");
+            if (part === '[data-job-id].saturnnodes-batch-tinted') {
+                return this.attributes.has("data-job-id") && this.classList.contains("saturnnodes-batch-tinted");
+            }
             if (part === '[data-testid="job-assets-list"]') {
                 return this.getAttribute("data-testid") === "job-assets-list";
             }
-            if (part === ".comfy-table") {
-                return this.className.split(/\s+/).includes("comfy-table");
+            if (part === '[data-testid="asset-card"]') {
+                return this.getAttribute("data-testid") === "asset-card";
             }
+            if (part === "div[data-virtual-grid-item]") {
+                return this.tagName === "DIV" && this.attributes.has("data-virtual-grid-item");
+            }
+            if (part === "[data-asset-id]") return this.attributes.has("data-asset-id");
+            if (part === '[data-saturnnodes-asset-media="1"]') {
+                return this.getAttribute("data-saturnnodes-asset-media") === "1";
+            }
+            if (part === "[title]") return this.attributes.has("title");
+            if (part === ".comfy-table") return this.classList.contains("comfy-table");
+            if (part === ".asset-card") return this.classList.contains("asset-card");
+            if (part === ".saturnnodes-batch-line-wrap") return this.classList.contains("saturnnodes-batch-line-wrap");
+            if (part === ".saturnnodes-batch-counter") return this.classList.contains("saturnnodes-batch-counter");
+            if (part === ".saturnnodes-asset-batch-badge") return this.classList.contains("saturnnodes-asset-batch-badge");
+            if (part === ".saturnnodes-has-batch-counter") return this.classList.contains("saturnnodes-has-batch-counter");
+            if (part === ".text-muted-foreground") return this.classList.contains("text-muted-foreground");
             if (part === "tr") return this.tagName === "TR";
+            if (part === "div") return this.tagName === "DIV";
+            if (part === "img") return this.tagName === "IMG";
+            if (part === "video") return this.tagName === "VIDEO";
+            if (part === "p") return this.tagName === "P";
+            if (part === "span") return this.tagName === "SPAN";
             if (part === ".comfy-table tr[data-job-id]") {
                 return this.tagName === "TR" && this.attributes.has("data-job-id");
             }
@@ -138,8 +213,9 @@ pendingCard.setAttribute("data-job-id", "pid-b");
 queueRoot.appendChild(activeCard);
 queueRoot.appendChild(pendingCard);
 
-// Legacy v1 rows are inserted separately by the test.
+// Legacy v1 rows and Media Assets cards are inserted separately by the test.
 const v1Rows = [];
+const assetCards = [];
 
 const document = {
     body: new FakeElement("body"),
@@ -159,22 +235,20 @@ const document = {
         return new FakeElement(tagName);
     },
     querySelectorAll(selector) {
+        if (selector.includes("data-virtual-grid-item")) {
+            return [...assetCards];
+        }
         if (selector.includes(".comfy-table")) {
             return [activeCard, pendingCard, ...v1Rows];
+        }
+        if (selector.includes("[data-job-id].saturnnodes-batch-tinted")) {
+            return [activeCard, pendingCard, ...v1Rows].filter(el => el.classList.contains("saturnnodes-batch-tinted"));
         }
         if (selector.includes("[data-job-id]")) {
             return [activeCard, pendingCard];
         }
-        if (selector === ".saturnnodes-batch-line-wrap") {
-            const wraps = [];
-            const find = node => {
-                for (const child of node.children) {
-                    if (child.className === "saturnnodes-batch-line-wrap") wraps.push(child);
-                    find(child);
-                }
-            };
-            find(this.body);
-            return wraps;
+        if (selector === ".saturnnodes-batch-line-wrap" || selector === ".saturnnodes-batch-counter") {
+            return this.body.querySelectorAll(selector);
         }
         return [];
     },
@@ -220,11 +294,16 @@ const extension = {
     name: "test",
     setup: null,
 };
+const settingOverrides = {
+    "SaturnNodes.🎨 Batch Queue.01_QueueBatchStyle": "line",
+    "SaturnNodes.🎨 Batch Queue.01a_AssetPaneBatchStyle": "colored",
+    "SaturnNodes.🎨 Batch Queue.01b_BatchCounterLocation": "both",
+};
 const app = {
     queuePrompt: async () => true,
     extensionManager: {
         setting: {
-            get: () => true,
+            get: (id) => (id in settingOverrides ? settingOverrides[id] : true),
         },
     },
     registerExtension(candidate) {
@@ -257,6 +336,8 @@ const context = vm.createContext({
         return val === undefined || val === null ? Boolean(fallback) : Boolean(val);
     },
     document,
+    window: { location: { origin: "http://127.0.0.1:8188" }, addEventListener() {} },
+    URL,
     localStorage,
     MutationObserver: FakeMutationObserver,
     setTimeout: fakeSetTimeout,
@@ -363,5 +444,85 @@ assert.ok(
     pendingCard.querySelector(".saturnnodes-batch-line-wrap"),
     "the first occurrence of the job id keeps its batch line"
 );
+
+// 6. Independent Queue History / Asset Pane visualization & Batch Counter settings,
+//    plus tinting of inner thumbnail/letterbox media wrappers on colored Asset cards.
+const textCol = new FakeElement("div");
+textCol.className = "flex flex-col";
+const titleRow = new FakeElement("div");
+titleRow.textContent = "In queue...";
+const timeRow = new FakeElement("div");
+timeRow.className = "text-muted-foreground";
+timeRow.textContent = "03:10:58";
+textCol.appendChild(titleRow);
+textCol.appendChild(timeRow);
+pendingCard.appendChild(textCol);
+
+const assetCard = new FakeElement("div");
+assetCard.setAttribute("data-virtual-grid-item", "");
+const aspectWrap = new FakeElement("div");
+aspectWrap.className = "relative aspect-square overflow-hidden";
+const mutedWrap = new FakeElement("div");
+mutedWrap.className = "relative size-full overflow-hidden rounded-sm bg-muted";
+const imgEl = new FakeElement("img");
+imgEl.src = "http://127.0.0.1:8188/api/view?filename=Krea2_batch_item.webp&subfolder=krea2/2026-12-29&type=output";
+mutedWrap.appendChild(imgEl);
+aspectWrap.appendChild(mutedWrap);
+const assetTitle = new FakeElement("div");
+assetTitle.textContent = "krea2/2026-12-29/Krea2_batch_item.webp";
+assetCard.appendChild(aspectWrap);
+assetCard.appendChild(assetTitle);
+document.body.appendChild(assetCard);
+assetCards.push(assetCard);
+
+// Register output file for pid-b via executed WebSocket event
+for (const cb of apiEvents.get("executed") || []) {
+    cb({
+        detail: {
+            prompt_id: "pid-b",
+            output: { images: [{ filename: "Krea2_batch_item.webp", subfolder: "krea2/2026-12-29", type: "output" }] },
+        },
+    });
+}
+advance(300);
+
+// Queue=line, Assets=colored, Counter=both
+assert.ok(pendingCard.querySelector(".saturnnodes-batch-line-wrap"), "queue uses line mode");
+assert.equal(pendingCard.classList.contains("saturnnodes-batch-tinted"), false, "queue must not be tinted in line mode");
+assert.ok(pendingCard.querySelector(".saturnnodes-batch-counter"), "queue shows counter when counter=both");
+assert.equal(assetCard.classList.contains("saturnnodes-asset-tinted"), true, "asset card uses colored mode independently");
+assert.equal(mutedWrap.getAttribute("data-saturnnodes-asset-media"), "1", "inner bg-muted thumbnail wrapper must be marked for batch tinting");
+assert.equal(aspectWrap.getAttribute("data-saturnnodes-asset-media"), "1", "outer aspect-square wrapper must be marked for batch tinting");
+assert.ok(assetCard.querySelector(".saturnnodes-asset-batch-badge"), "asset card shows counter pill when counter=both");
+
+// Switch to Queue=colored, Assets=line, Counter=queue
+settingOverrides["SaturnNodes.🎨 Batch Queue.01_QueueBatchStyle"] = "colored";
+settingOverrides["SaturnNodes.🎨 Batch Queue.01a_AssetPaneBatchStyle"] = "line";
+settingOverrides["SaturnNodes.🎨 Batch Queue.01b_BatchCounterLocation"] = "queue";
+context.updateQueueBatchVisuals();
+
+assert.equal(pendingCard.querySelector(".saturnnodes-batch-line-wrap"), null, "queue line removed in colored mode");
+assert.equal(pendingCard.classList.contains("saturnnodes-batch-tinted"), true, "queue tinted in colored mode");
+assert.ok(pendingCard.querySelector(".saturnnodes-batch-counter"), "queue counter visible when counter=queue");
+assert.equal(assetCard.classList.contains("saturnnodes-asset-batch-line"), true, "asset card uses line mode");
+assert.equal(assetCard.classList.contains("saturnnodes-asset-tinted"), false, "asset tint removed in line mode");
+assert.equal(mutedWrap.getAttribute("data-saturnnodes-asset-media"), null, "media tint attribute removed in line mode");
+assert.equal(assetCard.querySelector(".saturnnodes-asset-batch-badge"), null, "asset counter hidden when counter=queue");
+
+// Switch to Queue=none, Assets=none, Counter=assets
+settingOverrides["SaturnNodes.🎨 Batch Queue.01_QueueBatchStyle"] = "none";
+settingOverrides["SaturnNodes.🎨 Batch Queue.01a_AssetPaneBatchStyle"] = "none";
+settingOverrides["SaturnNodes.🎨 Batch Queue.01b_BatchCounterLocation"] = "assets";
+context.updateQueueBatchVisuals();
+
+assert.equal(pendingCard.classList.contains("saturnnodes-batch-tinted"), false, "queue tint removed when queue=none");
+assert.equal(pendingCard.querySelector(".saturnnodes-batch-counter"), null, "queue counter hidden when counter=assets");
+assert.equal(assetCard.classList.contains("saturnnodes-asset-batch-line"), false, "asset line removed when assets=none");
+assert.ok(assetCard.querySelector(".saturnnodes-asset-batch-badge"), "asset counter still renders when counter=assets even if assets visual=none");
+
+// Switch Counter=none
+settingOverrides["SaturnNodes.🎨 Batch Queue.01b_BatchCounterLocation"] = "none";
+context.updateQueueBatchVisuals();
+assert.equal(assetCard.querySelector(".saturnnodes-asset-batch-badge"), null, "asset counter hidden when counter=none");
 
 console.log("batch queue DOM regression test passed");

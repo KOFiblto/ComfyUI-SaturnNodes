@@ -1,4 +1,5 @@
 import hashlib
+import math
 import os
 import threading
 import urllib.request
@@ -113,8 +114,25 @@ def get_ort_session():
 
         model_path = ensure_depth_model()
         available_providers = ort.get_available_providers()
-        providers = ["CUDAExecutionProvider", "CPUExecutionProvider"] if "CUDAExecutionProvider" in available_providers else ["CPUExecutionProvider"]
-        
+        use_cuda = False
+        if "CUDAExecutionProvider" in available_providers:
+            try:
+                use_cuda = comfy.model_management.get_torch_device().type == "cuda"
+            except Exception:
+                use_cuda = False
+
+        if use_cuda:
+            try:
+                comfy.model_management.soft_empty_cache()
+            except Exception:
+                pass
+            providers = [
+                ("CUDAExecutionProvider", {"arena_extend_strategy": "kSameAsRequested"}),
+                "CPUExecutionProvider",
+            ]
+        else:
+            providers = ["CPUExecutionProvider"]
+
         _DEPTH_ORT_SESSION = ort.InferenceSession(model_path, providers=providers)
         return _DEPTH_ORT_SESSION
 
@@ -157,17 +175,12 @@ def predict_depth_map(image_np):
         input_name = session.get_inputs()[0].name
         raw_depth = session.run(None, {input_name: input_tensor})[0][0] # [518, 518]
 
-        # Crop out the letterbox padding and resize back to original (W, H)
-        valid_depth = raw_depth[offset_y:offset_y + scaled_h, offset_x:offset_x + scaled_w]
-        depth_pil = Image.fromarray(valid_depth.astype(np.float32), mode="F").resize((W, H), Image.Resampling.BILINEAR)
-        depth_full = np.array(depth_pil, dtype=np.float32)
-
-        # Normalize with p2 and p98 histogram percentiles
-        p2 = np.percentile(depth_full, 2)
-        p98 = np.percentile(depth_full, 98)
+        # Normalize with p2 and p98 histogram percentiles in a single pass on compact valid_depth
+        p2, p98 = np.percentile(valid_depth, (2, 98))
         denom = max(float(p98 - p2), 1e-6)
-        depth_norm = np.clip((depth_full - p2) / denom, 0.0, 1.0).astype(np.float32)
-        return depth_norm
+        valid_norm = np.clip((valid_depth - p2) / denom, 0.0, 1.0).astype(np.float32)
+        depth_pil = Image.fromarray(valid_norm, mode="F").resize((W, H), Image.Resampling.BILINEAR)
+        return np.array(depth_pil, dtype=np.float32)
     except Exception as e:
         print(f"[SaturnNodes 3D] Notice: Automatic depth model unavailable ({e}). Using pseudo-depth gradient fallback.")
         y_gradient = np.linspace(0.2, 1.0, H, dtype=np.float32).reshape(H, 1)
@@ -299,6 +312,16 @@ class SaturnStereo3D:
         "custom depth gamma/inversion, zoom & pan cropping, adjustable gap/border spacing, and focus alignment dots."
     )
 
+    @staticmethod
+    def _finite_float(value, default):
+        if isinstance(value, bool):
+            return float(default)
+        try:
+            v = float(value)
+            return v if math.isfinite(v) else float(default)
+        except (TypeError, ValueError):
+            return float(default)
+
     @torch.no_grad()
     def generate(
         self,
@@ -318,9 +341,61 @@ class SaturnStereo3D:
         depth_map=None,
         **kwargs
     ):
-        # Always operate on 3-channel RGB for stereoscopic compositing
-        if image.shape[-1] > 3:
+        # Guard non-4D, empty, and <3-channel tensors cleanly (AUD-016)
+        if image is None or not isinstance(image, torch.Tensor):
+            raise ValueError("SaturnStereo3D requires a valid IMAGE tensor.")
+        if image.dim() == 3:
+            image = image.unsqueeze(0)
+        elif image.dim() != 4:
+            raise ValueError(f"SaturnStereo3D expects a 4D [B, H, W, C] tensor, got {image.dim()}D.")
+        if image.shape[0] == 0 or image.shape[1] == 0 or image.shape[2] == 0 or image.shape[3] == 0:
+            empty = torch.zeros((1, 64, 64, 3), dtype=torch.float32, device=image.device)
+            return (empty, empty, empty, empty)
+
+        if image.shape[-1] == 1:
+            image = image.repeat(1, 1, 1, 3)
+        elif image.shape[-1] == 2:
+            image = torch.cat([image, torch.zeros_like(image[..., :1])], dim=-1)
+        elif image.shape[-1] > 3:
             image = image[..., :3]
+
+        image = torch.nan_to_num(image.to(dtype=torch.float32), nan=0.0, posinf=1.0, neginf=0.0)
+        depth_intensity = self._finite_float(depth_intensity, 25.0)
+        depth_gamma = max(0.1, self._finite_float(depth_gamma, 0.50))
+        convergence_plane = self._finite_float(convergence_plane, 0.50)
+        image_zoom = self._finite_float(image_zoom, 100.0)
+        pan_horizontal = self._finite_float(pan_horizontal, 0.0)
+        pan_vertical = self._finite_float(pan_vertical, 0.0)
+
+        # Process large batches in bounded chunks to avoid 8-9 GiB VRAM/RAM spikes (AUD-037)
+        B = image.shape[0]
+        if B > 4:
+            chunk_outs = [[], [], [], []]
+            for start in range(0, B, 4):
+                end = min(start + 4, B)
+                sub_depth = None
+                if depth_map is not None:
+                    sub_depth = depth_map[start:end] if depth_map.shape[0] >= end else depth_map[:1]
+                res = self.generate(
+                    image[start:end],
+                    mode=mode,
+                    depth_intensity=depth_intensity,
+                    depth_gamma=depth_gamma,
+                    invert_depth=invert_depth,
+                    convergence_plane=convergence_plane,
+                    image_zoom=image_zoom,
+                    pan_horizontal=pan_horizontal,
+                    pan_vertical=pan_vertical,
+                    gap_spacing=gap_spacing,
+                    outer_border=outer_border,
+                    alignment_dots=alignment_dots,
+                    fill_method=fill_method,
+                    depth_map=sub_depth,
+                )
+                for idx in range(4):
+                    chunk_outs[idx].append(res[idx])
+            return tuple(torch.cat(parts, dim=0) for parts in chunk_outs)
+
         device = image.device
         B, H, W, C = image.shape
 
@@ -328,7 +403,9 @@ class SaturnStereo3D:
         depth_tensors = []
         if depth_map is not None:
             # Handle incoming depth map tensor
-            d_map = depth_map.to(device=device, dtype=torch.float32)
+            d_map = torch.nan_to_num(depth_map.to(device=device, dtype=torch.float32), nan=0.0, posinf=1.0, neginf=0.0)
+            if d_map.dim() == 2:
+                d_map = d_map.unsqueeze(0)
             if d_map.shape[1:3] != (H, W):
                 d_perm = d_map.permute(0, 3, 1, 2) if d_map.dim() == 4 else d_map.unsqueeze(1)
                 d_resized = F.interpolate(d_perm, size=(H, W), mode="bilinear", align_corners=False)
@@ -350,12 +427,15 @@ class SaturnStereo3D:
         else:
             # Automatic Depth Estimation via Depth Anything V2 Small ONNX (cached for instant slider responsiveness)
             cpu_img = image.detach().cpu().numpy()
+            stride_y = max(1, H // 32)
+            stride_x = max(1, W // 32)
             for b in range(B):
                 comfy.model_management.throw_exception_if_processing_interrupted()
                 img_slice = np.ascontiguousarray(cpu_img[b])
+                sample = np.ascontiguousarray(img_slice[::stride_y, ::stride_x])
                 digest = hashlib.sha256()
                 digest.update(str(img_slice.shape).encode("utf-8"))
-                digest.update(img_slice.tobytes())
+                digest.update(sample.tobytes())
                 cache_key = digest.hexdigest()
                 with _DEPTH_LOCK:
                     d_np = _PREDICTED_DEPTH_CACHE.get(cache_key)

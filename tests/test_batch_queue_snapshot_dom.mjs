@@ -183,7 +183,10 @@ const app = {
                 if (id === "SaturnNodes.🎨 Batch Queue.04_LockWorkflowSwitchDuringBatch") {
                     return lockSwitchEnabled;
                 }
-                if (id === "SaturnNodes.🎨 Batch Queue.01_ShowBatchLines" || id === "SaturnNodes.🎨 Batch Queue.02_SnapshotGuard") {
+                if (id === "SaturnNodes.🎨 Batch Queue.01_QueueBatchStyle") {
+                    return "line";
+                }
+                if (id === "SaturnNodes.🎨 Batch Queue.02_SnapshotGuard") {
                     return true;
                 }
                 return undefined;

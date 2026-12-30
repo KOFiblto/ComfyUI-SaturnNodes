@@ -19,6 +19,7 @@ from .utils import (
     atomic_write_json,
     get_saturnnodes_user_dir,
     is_local_request,
+    is_same_origin_or_direct,
     is_authenticated_local_request,
     get_env_setting,
     parse_env_bool,
@@ -96,15 +97,18 @@ class PauseQueueManager:
         def patched_get(*args, **kwargs):
             caller_timeout = args[0] if args else kwargs.get("timeout", None)
             caller_blocks = caller_timeout is None
+            caller_nonblocking = (caller_timeout is not None) and (caller_timeout <= 0)
             while True:
-                # 1. If queue is paused, wait BEFORE popping any item from the queue!
-                # This guarantees that ComfyUI never sets currently_running, never sends
-                # execution_start, and never starts the elapsed timer while waiting.
+                # 1. If queue is paused, never pop an item from the queue.
+                # Honor non-blocking queue.get(timeout=0) contract immediately so
+                # ComfyUI's async prompt_worker_loop is never blocked (AUD-012).
                 if self.paused:
                     if not self.is_waiting:
                         self.is_waiting = True
                         print("[SaturnNodes PauseQueue] Workflow paused: Queue is paused, waiting before next workflow.")
                         self.notify_clients()
+                    if caller_nonblocking:
+                        return None
                     while self.paused:
                         try:
                             import comfy.model_management as mm
@@ -117,6 +121,9 @@ class PauseQueueManager:
                         except Exception:
                             pass
                         self.event.wait(0.2)
+                    self.is_waiting = False
+                    self.notify_clients()
+                elif self.is_waiting:
                     self.is_waiting = False
                     self.notify_clients()
 
@@ -157,31 +164,32 @@ class PauseQueueManager:
                             self.is_waiting = True
                             print(f"[SaturnNodes PauseQueue] Workflow Paused Instant: Paused before executing node '{data.get('node')}'.")
                             self.notify_clients()
-                        while self.paused and self.mode == "instantly":
-                            # Check for user cancellation or interrupt while paused
-                            try:
-                                import comfy.model_management as mm
-                                if hasattr(mm, "processing_interrupted") and mm.processing_interrupted():
-                                    self.paused = False
-                                    self.is_waiting = False
-                                    self.event.set()
-                                    self._persist_pause_state()
-                                    self.notify_clients()
-                                    if hasattr(mm, "throw_exception_if_processing_interrupted"):
-                                        mm.throw_exception_if_processing_interrupted()
-                                    break
-                            except Exception as err:
-                                if "InterruptProcessingException" in type(err).__name__:
-                                    raise
+                        try:
+                            while self.paused and self.mode == "instantly":
+                                # Check for user cancellation or interrupt while paused (BaseException-safe, AUD-013)
+                                try:
+                                    import comfy.model_management as mm
+                                    if hasattr(mm, "processing_interrupted") and mm.processing_interrupted():
+                                        self.paused = False
+                                        self.is_waiting = False
+                                        self.event.set()
+                                        self._persist_pause_state()
+                                        self.notify_clients()
+                                        if hasattr(mm, "throw_exception_if_processing_interrupted"):
+                                            mm.throw_exception_if_processing_interrupted()
+                                        break
+                                except BaseException as err:
+                                    if "InterruptProcessingException" in type(err).__name__ or not isinstance(err, Exception):
+                                        raise
 
-                            if not self.is_currently_executing():
+                                if not self.is_currently_executing():
+                                    break
+
+                                self.event.wait(0.2)
+                        finally:
+                            if self.is_waiting:
                                 self.is_waiting = False
                                 self.notify_clients()
-                                break
-
-                            self.event.wait(0.2)
-                        self.is_waiting = False
-                        self.notify_clients()
                 return result
 
             server.send_sync = patched_send_sync
@@ -566,14 +574,26 @@ class PersistentQueueManager:
             self.save_to_file()
             print(f"[SaturnNodes PersistentQueue] Removed prompt {pid_str} from disk.")
 
-    def wipe_all(self):
+    def wipe_all(self, keep_prompt_ids=None):
+        keep = {str(p) for p in (keep_prompt_ids or ()) if p}
         with self.lock:
-            self.persistent_items = []
-            self.batch_meta = {}
-            self.batch_meta_updated = {}
+            if keep:
+                self.persistent_items = [
+                    it for it in self.persistent_items
+                    if str(it.get("prompt_id") or "") in keep
+                ]
+                self.batch_meta = {k: v for k, v in self.batch_meta.items() if k in keep}
+                self.batch_meta_updated = {k: v for k, v in self.batch_meta_updated.items() if k in keep}
+            else:
+                self.persistent_items = []
+                self.batch_meta = {}
+                self.batch_meta_updated = {}
         if is_persistent_queue_enabled():
             self.save_to_file(immediate=True)
-        print("[SaturnNodes PersistentQueue] Cleared all saved queue items.")
+        if keep:
+            print(f"[SaturnNodes PersistentQueue] Cleared pending queue items (kept {len(keep)} running).")
+        else:
+            print("[SaturnNodes PersistentQueue] Cleared all saved queue items.")
 
     def patch_server(self):
         if self._patched:
@@ -655,8 +675,16 @@ class PersistentQueueManager:
             original_wipe = queue.wipe_queue
             def patched_wipe(*args, **kwargs):
                 res = original_wipe(*args, **kwargs)
-                # Clear persistence only after ComfyUI accepted the wipe.
-                self.wipe_all()
+                # Preserve crash-recovery persistence for any currently running prompts (AUD-015).
+                running_pids = set()
+                try:
+                    with queue.mutex:
+                        for running_item in getattr(queue, "currently_running", {}).values():
+                            if isinstance(running_item, (tuple, list)) and len(running_item) > 1 and running_item[1]:
+                                running_pids.add(str(running_item[1]))
+                except Exception:
+                    pass
+                self.wipe_all(keep_prompt_ids=running_pids)
                 try:
                     queue_counter_tray_manager.notify_queue_changed()
                 except Exception:
@@ -767,6 +795,18 @@ class PersistentQueueManager:
                                 state_changed = True
                             continue
 
+                        # Ensure ComfyUI 6-tuple shape (number, prompt_id, prompt, extra_data, outputs_to_execute, sensitive)
+                        # so prompt_worker_loop never crashes indexing item[5] (AUD-014).
+                        if len(item_list) < 6:
+                            if len(item_list) == 3:
+                                item_list.append({})
+                            if len(item_list) == 4:
+                                item_list.append([])
+                            if len(item_list) == 5:
+                                item_list.append({})
+                            entry["item"] = item_list
+                            state_changed = True
+
                         if item_list[1] != pid_str:
                             item_list[1] = pid_str
                             entry["item"] = item_list
@@ -825,7 +865,7 @@ class PowerControlManager:
         self.pause_manager = pause_manager
         self.pending_action = None  # None | "restart" | "shutdown"
         self.armed_at = None
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self._executing = False
         self._loop_thread = None
 
@@ -875,6 +915,7 @@ class PowerControlManager:
             pass
 
     def check_and_execute(self):
+        action = None
         with self.lock:
             if not self.pending_action or self._executing:
                 return
@@ -882,6 +923,7 @@ class PowerControlManager:
             # CRITICAL: If process management is disabled, cancel and abort
             if not is_process_management_enabled():
                 self.pending_action = None
+                self.armed_at = None
                 return
 
             # CRITICAL: If pause mode is active or waiting, DO NOT execute!
@@ -899,14 +941,17 @@ class PowerControlManager:
 
             if tasks_remaining == 0 and currently_running == 0:
                 action = self.pending_action
-                self._executing = True
                 self.pending_action = None
-                print(f"[SaturnNodes Power] Queue is empty and idle. Executing '{action}' now...")
+                self.armed_at = None
 
-                if action == "restart":
-                    self.execute_restart()
-                elif action == "shutdown":
-                    self.execute_shutdown()
+        if not action:
+            return
+
+        print(f"[SaturnNodes Power] Queue is empty and idle. Executing '{action}' now...")
+        if action == "restart":
+            self.execute_restart()
+        elif action == "shutdown":
+            self.execute_shutdown()
 
     def execute_restart(self):
         if not is_process_management_enabled():
@@ -1047,7 +1092,7 @@ def setup_queue_control_routes(server):
 
     @routes.get("/saturnnodes/power/status")
     async def get_power_status(request):
-        if not is_local_request(request):
+        if not (is_local_request(request) and is_same_origin_or_direct(request)):
             return web.json_response({"error": "Forbidden: Local access only"}, status=403)
         return web.json_response(power_manager.get_status())
 
@@ -1141,11 +1186,48 @@ def setup_queue_control_routes(server):
 
     @routes.get("/saturnnodes/batch_queue/data")
     async def get_batch_queue_data(request):
-        if not is_local_request(request):
+        if not (is_local_request(request) and is_same_origin_or_direct(request)):
             return web.json_response({"error": "Forbidden: Local access only"}, status=403)
         with persistent_manager.lock:
             snapshot = dict(persistent_manager.batch_meta)
         return web.json_response(snapshot)
+
+    @routes.get("/saturnnodes/batch_queue/assets_map")
+    async def get_batch_queue_assets_map(request):
+        if not (is_local_request(request) and is_same_origin_or_direct(request)):
+            return web.json_response({"error": "Forbidden: Local access only"}, status=403)
+        def _build_assets_map():
+            files_map = {}
+            try:
+                from . import generation_times
+                entries = generation_times.get_entries_snapshot()
+                if isinstance(entries, dict):
+                    for rel_path, entry in entries.items():
+                        if not isinstance(entry, dict):
+                            continue
+                        pid = entry.get("prompt_id")
+                        if not pid:
+                            continue
+                        norm = str(rel_path).replace("\\", "/").strip("/")
+                        if not norm:
+                            continue
+                        pid_str = str(pid)
+                        files_map[norm] = pid_str
+                        bare = norm.rsplit("/", 1)[-1]
+                        if bare:
+                            files_map.setdefault(bare, pid_str)
+                            stem = os.path.splitext(norm)[0]
+                            if stem:
+                                files_map.setdefault(stem, pid_str)
+                            bare_stem = os.path.splitext(bare)[0]
+                            if bare_stem:
+                                files_map.setdefault(bare_stem, pid_str)
+            except Exception:
+                pass
+            return files_map
+
+        files_map = await asyncio.to_thread(_build_assets_map)
+        return web.json_response({"files": files_map})
 
     @routes.post("/saturnnodes/batch_queue/sync")
     async def sync_batch_queue_data(request):
@@ -1156,7 +1238,7 @@ def setup_queue_control_routes(server):
             pid = data.get("prompt_id")
             info = data.get("batch_info")
             if pid and isinstance(info, dict):
-                persistent_manager.set_batch_info(pid, info)
+                await asyncio.to_thread(persistent_manager.set_batch_info, pid, info)
                 return web.json_response({"success": True})
         except Exception as e:
             return web.json_response({"error": str(e)}, status=400)
@@ -1164,7 +1246,7 @@ def setup_queue_control_routes(server):
 
     @routes.get("/saturnnodes/pause_queue/status")
     async def get_status(request):
-        if not is_local_request(request):
+        if not (is_local_request(request) and is_same_origin_or_direct(request)):
             return web.json_response({"error": "Forbidden: Local access only"}, status=403)
         pause_manager.patch_all()
         return web.json_response({
@@ -1233,7 +1315,7 @@ def setup_queue_control_routes(server):
             data = await request.json()
             client_id = data.get("client_id")
             if client_id and not persistent_manager.has_claimed_once:
-                persistent_manager.restore_queue(client_id)
+                await asyncio.to_thread(persistent_manager.restore_queue, client_id)
 
             # Reclaim running/pending prompts whose original tab disconnected
             # (e.g. user closed Chrome tab and reopened ComfyUI), so the new tab

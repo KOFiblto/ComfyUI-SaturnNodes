@@ -28,3 +28,6 @@ Thumbs.db
 models/
 *.onnx
 *.onnx.tmp
+
+# Local audit reports
+audit_output/

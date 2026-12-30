@@ -62,22 +62,37 @@ async function writeComfySetting(id, value) {
     } catch (_) {}
 }
 
-async function postSaturnNodesSettings(bodyObj) {
-    try {
-        return await authenticatedFetch("/saturnnodes/settings", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(bodyObj)
-        });
-    } catch (e) {
-        console.warn("[SaturnNodes Settings] Failed to save setting:", e);
-        return null;
-    }
+let _settingsSaveChain = null;
+
+function postSaturnNodesSettings(bodyObj) {
+    const task = async () => {
+        try {
+            const res = await authenticatedFetch("/saturnnodes/settings", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(bodyObj)
+            });
+            if (!res || !res.ok) {
+                console.warn("[SaturnNodes Settings] Server rejected settings update:", res?.status);
+            }
+            return res;
+        } catch (e) {
+            console.warn("[SaturnNodes Settings] Failed to save setting:", e);
+            return null;
+        }
+    };
+    const next = _settingsSaveChain ? _settingsSaveChain.then(task, task) : task();
+    const tracked = next.catch(() => {});
+    _settingsSaveChain = tracked;
+    tracked.finally(() => {
+        if (_settingsSaveChain === tracked) _settingsSaveChain = null;
+    });
+    return next;
 }
 
 let isHydratingBackend = false;
 let _backendSettings = null;
-let _backendVersion = "2.8.0";
+let _backendVersion = "2.8.1";
 let _nativeAssetsEnabled = false;
 
 const _secretKeyState = {
@@ -986,7 +1001,7 @@ app.registerExtension({
             );
         };
 
-        let saturnQueueHeightPx = 0;
+        let saturnQueueHeightPx = getEffectiveQueueHeight();
 
         const ensureQueueHandleStyles = () => {
             if (document.getElementById("saturn-queue-overlay-height")) return;
@@ -1130,6 +1145,9 @@ app.registerExtension({
             });
 
             overlay.appendChild(handle);
+            if (!saturnQueueHeightPx) {
+                saturnQueueHeightPx = getEffectiveQueueHeight();
+            }
             applyQueueOverlayHeight(saturnQueueHeightPx);
         };
 
@@ -1275,6 +1293,12 @@ app.registerExtension({
                 applyQueueOverlayHeight(num);
             }
         });
+        // Re-apply persisted queue height after setting registration (ComfyUI may
+        // hydrate the slider value asynchronously from comfy.settings.json).
+        saturnQueueHeightPx = getEffectiveQueueHeight();
+        if (saturnQueueHeightPx > 0) {
+            applyQueueOverlayHeight(saturnQueueHeightPx);
+        }
 
         app.ui.settings.addSetting({
             id: "SaturnNodes.🎨 UI Tweaks.03a_EnableAssetsSizeSlider",
@@ -1732,26 +1756,84 @@ app.registerExtension({
         // =========================================================================
 
         app.ui.settings.addSetting({
-            id: "SaturnNodes.🎨 Batch Queue.01_ShowBatchLines",
-            category: ["SaturnNodes", "🧬 Batch Queue", "Show Batch Queue 1D Lines"],
+            id: "SaturnNodes.🎨 Batch Queue.01_QueueBatchStyle",
+            category: ["SaturnNodes", "🧬 Batch Queue", "Queue History Batch Visualization"],
             sortOrder: 7000,
-            name: "Show Batch Queue 1D Lines",
-            type: "boolean",
-            defaultValue: true,
-            tooltip: "Renders 1D git-graph style colored lines along multi-item queued batches.",
+            name: "Queue History Batch Visualization",
+            type: "combo",
+            options: [
+                { text: "Vertical Line", value: "line" },
+                { text: "Colored Background", value: "colored" },
+                { text: "None", value: "none" }
+            ],
+            defaultValue: "line",
+            tooltip: "Choose how batches are highlighted in the Queue History list: 1D vertical git-graph line, subtle tinted card background (matching Colored Workflow Tabs), or none.",
             onChange() {
                 window.dispatchEvent(new CustomEvent("saturnnodes_batch_settings_changed"));
             }
         });
 
         app.ui.settings.addSetting({
-            id: "SaturnNodes.🎨 Batch Queue.01b_ShowBatchCounter",
-            category: ["SaturnNodes", "🧬 Batch Queue", "Show Batch Queue Item Counter"],
+            id: "SaturnNodes.🎨 Batch Queue.01a_AssetPaneBatchStyle",
+            category: ["SaturnNodes", "🧬 Batch Queue", "Asset Pane Batch Visualization"],
+            sortOrder: 6998,
+            name: "Asset Pane Batch Visualization",
+            type: "combo",
+            options: [
+                { text: "Vertical Line", value: "line" },
+                { text: "Colored Background", value: "colored" },
+                { text: "None", value: "none" }
+            ],
+            defaultValue: "colored",
+            tooltip: "Choose how batches are highlighted on cards in the Media Assets sidebar: left vertical accent line, full tinted card background (including thumbnail background), or none.",
+            onChange() {
+                window.dispatchEvent(new CustomEvent("saturnnodes_batch_settings_changed"));
+            }
+        });
+
+        const applyBatchColorIntensity = (rawVal) => {
+            const pct = Math.max(5, Math.min(100, Number(rawVal) || 50));
+            const scale = pct / 50; // 50% = baseline (14% bg), 25% = half as intense (7% bg), 100% = 2x (28% bg)
+            const root = document.documentElement?.style;
+            if (!root) return;
+            root.setProperty("--saturn-batch-bg-pct", `${Math.round(14 * scale)}%`);
+            root.setProperty("--saturn-batch-bg-hover-pct", `${Math.round(20 * scale)}%`);
+            root.setProperty("--saturn-batch-border-pct", `${Math.min(100, Math.round(34 * scale))}%`);
+            root.setProperty("--saturn-batch-border-hover-pct", `${Math.min(100, Math.round(48 * scale))}%`);
+            root.setProperty("--saturn-batch-bar-pct", `${Math.min(100, Math.round(72 * Math.max(0.45, scale)))}%`);
+            root.setProperty("--saturn-batch-media-pct", `${Math.round(12 * scale)}%`);
+            root.setProperty("--saturn-batch-media-hover-pct", `${Math.round(16 * scale)}%`);
+        };
+
+        app.ui.settings.addSetting({
+            id: "SaturnNodes.🎨 Batch Queue.01c_BatchColorIntensity",
+            category: ["SaturnNodes", "🧬 Batch Queue", "Batch Color Intensity (%)"],
+            sortOrder: 6994,
+            name: "Batch Color Intensity (%)",
+            type: "slider",
+            attrs: { min: 5, max: 100, step: 5 },
+            defaultValue: 50,
+            tooltip: "Controls how strong the Colored Background tint is in Queue History and Media Assets (5% = very subtle, 50% = default, 100% = vivid).",
+            onChange(value) {
+                applyBatchColorIntensity(value);
+            }
+        });
+        applyBatchColorIntensity(readComfySetting("SaturnNodes.🎨 Batch Queue.01c_BatchColorIntensity") ?? 50);
+
+        app.ui.settings.addSetting({
+            id: "SaturnNodes.🎨 Batch Queue.01b_BatchCounterLocation",
+            category: ["SaturnNodes", "🧬 Batch Queue", "Batch Item Counter (● i/N)"],
             sortOrder: 6995,
-            name: "Show Batch Queue Item Counter",
-            type: "boolean",
-            defaultValue: true,
-            tooltip: "Displays a compact inline batch counter (● i/N) next to timestamps on multi-item queued and completed batches.",
+            name: "Batch Item Counter (● i/N)",
+            type: "combo",
+            options: [
+                { text: "Both (Queue History & Asset Pane)", value: "both" },
+                { text: "Queue History Only", value: "queue" },
+                { text: "Asset Pane Only", value: "assets" },
+                { text: "Off", value: "none" }
+            ],
+            defaultValue: "both",
+            tooltip: "Where to display the compact batch position counter (e.g. ● 10/12) for multi-item batches: Queue History, Asset Pane, both, or off.",
             onChange() {
                 window.dispatchEvent(new CustomEvent("saturnnodes_batch_settings_changed"));
             }

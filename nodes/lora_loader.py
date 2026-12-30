@@ -324,15 +324,81 @@ class _SafeImageRedirectHandler(urllib.request.HTTPRedirectHandler):
         return new_req
 
 
+_ALLOWED_IMAGE_CONTENT_TYPES = {
+    "image/jpeg",
+    "image/jpg",
+    "image/png",
+    "image/webp",
+    "image/gif",
+    "image/bmp",
+}
+_MAX_API_JSON_BYTES = 2 * 1024 * 1024
+
+
+def _is_valid_raster_image_bytes(data):
+    """Verify magic bytes match a supported raster image format (rejects SVG/HTML/scripts)."""
+    if not data or len(data) < 12:
+        return False
+    if data.startswith(b"\xff\xd8\xff"):
+        return True  # JPEG
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return True  # PNG
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return True  # WebP
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return True  # GIF
+    if data.startswith(b"BM"):
+        return True  # BMP
+    return False
+
+
+def _fetch_json_safe(url, headers, timeout=12, max_bytes=_MAX_API_JSON_BYTES):
+    """Fetch JSON via redirect-safe opener (strips Authorization/Cookie on redirects, caps response size)."""
+    if not is_safe_external_image_url(url):
+        raise urllib.error.URLError(f"Blocked unsafe URL: {url}")
+    opener = urllib.request.build_opener(_SafeImageRedirectHandler())
+    req = urllib.request.Request(url, headers=dict(headers))
+    with opener.open(req, timeout=timeout) as resp:
+        chunks = []
+        total = 0
+        while True:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError("API response exceeds maximum allowed size")
+            chunks.append(chunk)
+    return json.loads(b"".join(chunks).decode("utf-8"))
+
+
+def _write_preview_atomic(dest_path, img_data):
+    """Write preview image atomically without following existing symlinks."""
+    if os.path.islink(dest_path):
+        raise PermissionError(f"Refusing to overwrite symlink preview target: {dest_path}")
+    tmp_path = f"{dest_path}.tmp.{os.getpid()}.{threading.get_ident()}"
+    try:
+        with open(tmp_path, "wb") as f:
+            f.write(img_data)
+        os.replace(tmp_path, dest_path)
+        tmp_path = None
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
 def _download_image_bytes(img_url, timeout=15):
-    """Downloads an image safely without auth headers, validating redirects, content type, and size."""
+    """Downloads a raster image safely without auth headers, validating redirects, content type, magic bytes, and size."""
     if not is_safe_external_image_url(img_url):
         return None
     opener = urllib.request.build_opener(_SafeImageRedirectHandler())
     req = urllib.request.Request(img_url, headers=dict(_IMAGE_DOWNLOAD_HEADERS))
     with opener.open(req, timeout=timeout) as resp:
         content_type = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
-        if not content_type.startswith("image/"):
+        if content_type not in _ALLOWED_IMAGE_CONTENT_TYPES:
             return None
         declared_len = resp.headers.get("Content-Length")
         if declared_len:
@@ -351,7 +417,10 @@ def _download_image_bytes(img_url, timeout=15):
             if total > _MAX_IMAGE_DOWNLOAD_BYTES:
                 return None
             chunks.append(chunk)
-        return b"".join(chunks)
+        raw = b"".join(chunks)
+        if not _is_valid_raster_image_bytes(raw):
+            return None
+        return raw
 
 
 def _is_failed_scrape_cached(failed_scrapes, key, now_ts):
@@ -422,25 +491,22 @@ def scrape_missing_images_sync():
                         if civitai_key:
                             api_headers["Authorization"] = f"Bearer {civitai_key}"
 
-                        req = urllib.request.Request(civitai_url, headers=api_headers)
-                        with urllib.request.urlopen(req, timeout=12) as resp:
-                            data = json.loads(resp.read().decode("utf-8"))
-                            images = data.get("images", [])
-                            if images and len(images) > 0:
-                                img_url = images[0].get("url")
-                                if img_url:
-                                    img_data = _download_image_bytes(img_url, timeout=15)
-                                    if img_data:
-                                        dest_path = os.path.splitext(lora_path)[0] + ".jpg"
-                                        try:
-                                            with open(dest_path, "wb") as f:
-                                                f.write(img_data)
-                                            print(f"[SaturnNodes] Scraped Civitai preview for {pretty_name}")
-                                            success = True
-                                        except (PermissionError, OSError) as write_err:
-                                            print(f"[SaturnNodes] Warning: Could not save preview image to '{dest_path}': {write_err}")
-                            else:
-                                saw_permanent_miss = True
+                        data = _fetch_json_safe(civitai_url, api_headers, timeout=12)
+                        images = data.get("images", [])
+                        if images and len(images) > 0:
+                            img_url = images[0].get("url")
+                            if img_url:
+                                img_data = _download_image_bytes(img_url, timeout=15)
+                                if img_data:
+                                    dest_path = os.path.splitext(lora_path)[0] + ".jpg"
+                                    try:
+                                        _write_preview_atomic(dest_path, img_data)
+                                        print(f"[SaturnNodes] Scraped Civitai preview for {pretty_name}")
+                                        success = True
+                                    except (PermissionError, OSError) as write_err:
+                                        print(f"[SaturnNodes] Warning: Could not save preview image to '{dest_path}': {write_err}")
+                        else:
+                            saw_permanent_miss = True
                     except urllib.error.HTTPError as http_err:
                         if http_err.code == 404:
                             saw_permanent_miss = True
@@ -476,9 +542,7 @@ def scrape_missing_images_sync():
                                 encoded_key = urllib.parse.quote(tmdb_key, safe="")
                                 url = f"https://api.themoviedb.org/3/search/person?api_key={encoded_key}&query={encoded_term}&include_adult=true"
 
-                            req = urllib.request.Request(url, headers=tmdb_api_headers)
-                            with urllib.request.urlopen(req, timeout=10) as response:
-                                data = json.loads(response.read().decode("utf-8"))
+                            data = _fetch_json_safe(url, tmdb_api_headers, timeout=10)
                             results = data.get("results", [])
                             for res in results:
                                 profile_path = res.get("profile_path")
@@ -489,8 +553,7 @@ def scrape_missing_images_sync():
                                     if img_data:
                                         dest_path = os.path.splitext(lora_path)[0] + ".jpg"
                                         try:
-                                            with open(dest_path, "wb") as f:
-                                                f.write(img_data)
+                                            _write_preview_atomic(dest_path, img_data)
                                             print(f"[SaturnNodes] Scraped TMDB preview for {pretty_name} (via '{term}')")
                                             success = True
                                             break
@@ -643,7 +706,7 @@ def _resolve_preview_for_request(system_path, lora_name, folder, pretty):
         lora_roots = folder_paths.get_folder_paths("loras") or []
     except Exception:
         lora_roots = []
-    if lora_roots and not is_safe_path(img_path, allowed_bases=lora_roots):
+    if not lora_roots or not is_safe_path(img_path, allowed_bases=lora_roots):
         return None
     return img_path
 
@@ -805,6 +868,8 @@ def load_lora_for_models_with_metadata(
                     cache_holder.loaded_lora = None
                 except Exception:
                     pass
+        # Drop local reference to previous state_dict before loading a replacement (AUD-024)
+        cached = None
 
     if lora is None:
         try:
@@ -1242,6 +1307,9 @@ class VisualLoraLoader(FolderLoraLoaderPretty):
             out_name = format_lora_output_name(resolved_path, display_name, output_format=active_format, custom_regex=custom_regex)
             if out_name:
                 loaded_names.append(out_name)
+
+        if len(loras_to_load) > 1:
+            self.loaded_lora = None
 
         pretty_name_str = ", ".join(loaded_names) if loaded_names else ""
         return (current_model, current_clip, pretty_name_str)

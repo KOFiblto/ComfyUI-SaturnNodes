@@ -224,6 +224,42 @@ class TestSettingsApi(unittest.TestCase):
             self.assertEqual(status, 200)
             self.assertEqual(res3["disabled_nodes"], [node_b])
 
+    def test_save_settings_aborts_on_env_read_error_and_hides_api_keys_from_environ(self):
+        env_path = os.path.join(self.tmp_dir, ".env")
+        with open(env_path, "w", encoding="utf-8") as f:
+            f.write("CIVITAI_API_KEY=keep_me_safe\nENABLE_TRAY_ICON=false\n")
+
+        with patch.object(self.root_mod, "ENV_FILE", env_path), \
+             patch.object(self.utils_mod, "get_saturnnodes_user_dir", return_value=self.tmp_dir), \
+             patch("builtins.open", side_effect=OSError("transient antivirus lock")):
+            status, payload = _response_payload(
+                asyncio.run(
+                    self.root_mod.save_settings(
+                        self._req(body={"enable_tray_icon": True}, authenticated=True)
+                    )
+                )
+            )
+            self.assertEqual(status, 500)
+            self.assertEqual(payload.get("status"), "error")
+
+        # Existing .env must remain completely intact
+        with open(env_path, "r", encoding="utf-8") as f:
+            raw = f.read()
+        self.assertIn("CIVITAI_API_KEY=keep_me_safe", raw)
+
+        # Saving an API key must NOT populate os.environ (AUD-082)
+        with patch.object(self.root_mod, "ENV_FILE", env_path), \
+             patch.object(self.utils_mod, "get_saturnnodes_user_dir", return_value=self.tmp_dir):
+            status, _ = _response_payload(
+                asyncio.run(
+                    self.root_mod.save_settings(
+                        self._req(body={"civitai_api_key": "new_secret_token_999"}, authenticated=True)
+                    )
+                )
+            )
+            self.assertEqual(status, 200)
+            self.assertNotIn("CIVITAI_API_KEY", os.environ)
+
 
 if __name__ == "__main__":
     unittest.main()

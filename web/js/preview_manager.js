@@ -8,12 +8,16 @@ class PreviewManagerClass {
         this.initialized = false;
         this.pollTimer = null;
         this.isExecuting = false;
+        this.receivedWsPreview = false;
         this.seenDomPreviewSrcs = new Set();
         this.currentExecutingNodeId = null;
         this.previousUrl = null;
         this._pendingRevokes = new Map();
         this._frameSeq = 0;
         this._latestAppliedSeq = 0;
+        this._lastDomCheckTs = 0;
+        this._decodingBlob = false;
+        this._queuedBlob = null;
     }
 
     init(appInstance, apiInstance) {
@@ -48,7 +52,7 @@ class PreviewManagerClass {
     }
 
     syncPolling() {
-        const shouldPoll = this.listeners.size > 0 && this.isExecuting;
+        const shouldPoll = this.listeners.size > 0 && this.isExecuting && !this.receivedWsPreview;
         if (shouldPoll && !this.pollTimer) {
             this.pollTimer = setInterval(() => {
                 if (this.listeners.size > 0 && this.isExecuting) {
@@ -139,6 +143,8 @@ class PreviewManagerClass {
             if (!detail) return;
             const { blob, nodeId, displayNodeId } = detail;
             if (!(blob instanceof Blob)) return;
+            this.receivedWsPreview = true;
+            this.stopPolling();
             this.setExecuting(true);
             const samplerId = displayNodeId ?? nodeId ?? this.currentExecutingNodeId ?? null;
             this.processBlob(blob, samplerId);
@@ -151,6 +157,8 @@ class PreviewManagerClass {
                 const blob = event?.detail;
                 if (!(blob instanceof Blob)) return;
 
+                this.receivedWsPreview = true;
+                this.stopPolling();
                 this.setExecuting(true);
                 const samplerId = this.currentExecutingNodeId !== null
                     ? this.currentExecutingNodeId
@@ -160,8 +168,25 @@ class PreviewManagerClass {
         }
     }
 
+    markExistingDomPreviewsSeen() {
+        if (typeof document === "undefined") return;
+        const images = document.querySelectorAll(
+            '[data-node-id] img[src^="blob:"], [data-widgets-grid-node-id] img[src^="blob:"], .lg-node img[src^="blob:"], img[alt*="Live sampling preview"]'
+        );
+        images.forEach(imgEl => {
+            const src = imgEl.src;
+            if (!src || !src.startsWith("blob:")) return;
+            if (imgEl.closest?.("#saturnnodes-floating-latent-dock, .lora-visual-container, .saturn-char-root")) return;
+            imgEl.dataset.lastSaturnNodesSrc = src;
+            this.seenDomPreviewSrcs.add(src);
+        });
+    }
+
     checkDomPreviewImages() {
-        if (this.listeners.size === 0 || !this.isExecuting) return;
+        if (this.listeners.size === 0 || !this.isExecuting || this.receivedWsPreview) return;
+        const now = (typeof performance !== "undefined" ? performance.now() : Date.now());
+        if (now - this._lastDomCheckTs < 250) return;
+        this._lastDomCheckTs = now;
 
         // Locale-independent lookup: match blob preview <img> elements inside canvas nodes
         // as primary selector, keeping English alt text only as secondary fallback.
@@ -213,15 +238,30 @@ class PreviewManagerClass {
     }
 
     processBlob(blob, samplerId) {
+        // Serialize Image decodes so rapid WS previews never pile up concurrent decodes (AUD-052)
+        if (this._decodingBlob) {
+            this._queuedBlob = { blob, samplerId };
+            return;
+        }
+        this._decodingBlob = true;
         const seq = ++this._frameSeq;
         const url = URL.createObjectURL(blob);
         const img = new Image();
         const cleanupUrl = () => {
             try { URL.revokeObjectURL(url); } catch (_) {}
         };
+        const finishDecode = () => {
+            this._decodingBlob = false;
+            const queued = this._queuedBlob;
+            this._queuedBlob = null;
+            if (queued) {
+                this.processBlob(queued.blob, queued.samplerId);
+            }
+        };
         img.onload = () => {
             if (seq < this._latestAppliedSeq) {
                 cleanupUrl();
+                finishDecode();
                 return;
             }
             this._latestAppliedSeq = seq;
@@ -237,8 +277,12 @@ class PreviewManagerClass {
             if (oldUrl && oldUrl !== url) {
                 this._scheduleRevoke(oldUrl);
             }
+            finishDecode();
         };
-        img.onerror = cleanupUrl;
+        img.onerror = () => {
+            cleanupUrl();
+            finishDecode();
+        };
         img.onabort = cleanupUrl;
         img.src = url;
     }

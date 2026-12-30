@@ -1,4 +1,6 @@
 import os
+import threading
+import time
 import torch
 import numpy as np
 from PIL import Image, ImageOps
@@ -8,6 +10,9 @@ from .utils import sanitize_folder_path, is_safe_path
 
 LOADER_CATEGORY = "🪐 SaturnNodes/Loaders"
 _VALID_EXTENSIONS = ('.png', '.jpg', '.jpeg', '.webp', '.bmp')
+_SCAN_CACHE_LOCK = threading.Lock()
+_SCAN_CACHE = {"dir": None, "ts": 0.0, "files": []}
+_SCAN_CACHE_TTL = 1.0
 
 
 def _resolve_output_dir(output_folder):
@@ -19,25 +24,43 @@ def _resolve_output_dir(output_folder):
 
 
 def _scan_output_images(output_dir):
+    real_output_dir = os.path.abspath(os.path.realpath(output_dir))
+    now = time.monotonic()
+    with _SCAN_CACHE_LOCK:
+        if _SCAN_CACHE["dir"] == real_output_dir and (now - _SCAN_CACHE["ts"]) < _SCAN_CACHE_TTL:
+            return list(_SCAN_CACHE["files"])
+
     file_list = []
-    stack = [output_dir]
+    stack = [real_output_dir]
+    visited_dirs = set()
     while stack:
         current = stack.pop()
         comfy.model_management.throw_exception_if_processing_interrupted()
+        if current in visited_dirs:
+            continue
+        visited_dirs.add(current)
         try:
             with os.scandir(current) as it:
                 for entry in it:
                     try:
+                        if entry.is_symlink():
+                            continue
                         if entry.is_dir(follow_symlinks=False):
-                            stack.append(entry.path)
+                            real_sub = os.path.abspath(os.path.realpath(entry.path))
+                            if os.path.commonpath([real_output_dir, real_sub]) == real_output_dir:
+                                stack.append(real_sub)
                         elif entry.is_file(follow_symlinks=False) and entry.name.lower().endswith(_VALID_EXTENSIONS):
-                            if is_safe_path(entry.path, [output_dir]):
-                                st = entry.stat(follow_symlinks=False)
-                                file_list.append((entry.path, st.st_mtime))
-                    except OSError:
+                            st = entry.stat(follow_symlinks=False)
+                            file_list.append((entry.path, st.st_mtime))
+                    except (OSError, ValueError):
                         continue
         except OSError:
             continue
+
+    with _SCAN_CACHE_LOCK:
+        _SCAN_CACHE["dir"] = real_output_dir
+        _SCAN_CACHE["ts"] = time.monotonic()
+        _SCAN_CACHE["files"] = list(file_list)
     return file_list
 
 

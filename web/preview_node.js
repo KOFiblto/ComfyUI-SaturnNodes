@@ -312,7 +312,9 @@ app.registerExtension({
             };
 
             nodeType.prototype.computeSize = function() {
-                return [80, 80];
+                const w = Array.isArray(this.size) && Number.isFinite(this.size[0]) ? Math.max(80, this.size[0]) : 200;
+                const h = Array.isArray(this.size) && Number.isFinite(this.size[1]) ? Math.max(80, this.size[1]) : 200;
+                return [w, h];
             };
 
             nodeType.prototype.setSizeForImage = function() {};
@@ -326,18 +328,23 @@ app.registerExtension({
 
             nodeType.prototype.onDrawBackground = function(ctx) {
                 if (this.flags?.collapsed) return;
+                // Skip canvas draw when the HTML DOM preview element is visibly mounted (AUD-078)
+                if (this.previewImgElement?.isConnected && this.previewImgElement.style.display !== "none") {
+                    return;
+                }
                 if (this.imgs && this.imgs.length) {
                     const img = this.imgs[this.imageIndex || 0];
-                    if (!img || !img.complete || (img.naturalWidth === 0 && img.width === 0)) return;
+                    if (!img || !img.complete) return;
+                    const w = img.naturalWidth || img.width || 0;
+                    const h = img.naturalHeight || img.height || 0;
+                    if (w <= 0 || h <= 0) return;
                     
                     const margin = 8;
                     const topY = 50;
-                    const maxW = Math.max(10, this.size[0] - margin * 2);
-                    const maxH = Math.max(10, this.size[1] - topY - margin);
+                    const maxW = this.size[0] - margin * 2;
+                    const maxH = this.size[1] - topY - margin;
                     if (maxW <= 0 || maxH <= 0) return;
                     
-                    const w = img.naturalWidth || img.width;
-                    const h = img.naturalHeight || img.height;
                     const imgAspect = w / h;
                     
                     let drawW = maxW;

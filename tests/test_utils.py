@@ -210,6 +210,45 @@ class TestUtils(unittest.TestCase):
         self.assertEqual(parse_pretty_name("[ NONE ]"), "")
         self.assertEqual(parse_pretty_name("[ RANDOM ]"), "")
 
+    def test_localhost_trust_boundary_host_proxy_and_port(self):
+        from types import SimpleNamespace
+        from nodes.utils import is_local_request, is_same_origin_or_direct, is_authenticated_local_request, get_csrf_token
+        from nodes.mobile_gallery import verify_session_cookie_value, _match_pairing_token
+
+        # Normal local request passes
+        ok_req = SimpleNamespace(
+            remote="127.0.0.1",
+            headers={"Host": "127.0.0.1:8188", "Origin": "http://127.0.0.1:8188", "Sec-Fetch-Site": "same-origin"},
+        )
+        self.assertTrue(is_local_request(ok_req))
+        self.assertTrue(is_same_origin_or_direct(ok_req))
+
+        # Spoofed Host (DNS rebinding) rejected
+        rebind_req = SimpleNamespace(remote="127.0.0.1", headers={"Host": "evil.example.com:8188"})
+        self.assertFalse(is_local_request(rebind_req))
+        self.assertFalse(is_same_origin_or_direct(rebind_req))
+
+        # Reverse proxy forwarding headers rejected as non-local
+        proxied_req = SimpleNamespace(remote="127.0.0.1", headers={"Host": "127.0.0.1:8188", "X-Forwarded-For": "203.0.113.5"})
+        self.assertFalse(is_local_request(proxied_req))
+
+        # Cross-port Origin rejected
+        cross_port = SimpleNamespace(
+            remote="127.0.0.1",
+            headers={"Host": "127.0.0.1:8188", "Origin": "http://127.0.0.1:3000", "Sec-Fetch-Site": "same-site"},
+        )
+        self.assertFalse(is_same_origin_or_direct(cross_port))
+
+        # Non-ASCII CSRF / mobile tokens must return False/None instead of raising TypeError
+        non_ascii_csrf = SimpleNamespace(
+            remote="127.0.0.1",
+            headers={"Host": "127.0.0.1:8188", "X-SaturnNodes-CSRF-Token": "töken-🪐"},
+        )
+        self.assertFalse(is_authenticated_local_request(non_ascii_csrf))
+        self.assertFalse(verify_session_cookie_value("v1.9999999999.abc.töken🪐", "deadbeef"))
+        self.assertIsNone(_match_pairing_token("töken-🪐"))
+        self.assertTrue(bool(get_csrf_token()))
+
     def test_atomic_write_json(self):
         import json
         temp_dir = tempfile.mkdtemp()

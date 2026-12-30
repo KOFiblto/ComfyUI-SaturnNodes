@@ -538,21 +538,10 @@ assert.equal(defDock.titleTextEl.textContent, "Final Image");
 assert.equal(defDock.displayedFinalImage, true);
 assert.equal(defDock.runSawFinalImage, true);
 
-// 8g. Default (showIntermediate=false) temp-only run (no saved output in executed or /history):
-//     must NOT display the temp image and must hide dock cleanly matching Assets pane.
+// 8g. Default (showIntermediate=false) temp-only run (e.g. PreviewImage / custom saver):
+//     must NOT interrupt live latents mid-run, and once execution ends with no
+//     further images, displays that last produced image cleanly as "Final Image".
 createdImages.length = 0;
-context.api.fetchApi = async () => ({
-    ok: true,
-    async json() {
-        return {
-            "p-temp-only": {
-                outputs: {
-                    "9": { images: [{ filename: "OnlyTemp_001.png", subfolder: "", type: "temp" }] },
-                },
-            },
-        };
-    },
-});
 const tempOnlyDock = makeModeDock("View Image", { showIntermediate: false });
 tempOnlyDock.applyDockMode();
 registerHandlers(tempOnlyDock);
@@ -565,14 +554,17 @@ apiHandlers.executed({
         output: { images: [{ filename: "OnlyTemp_001.png", subfolder: "", type: "temp" }] },
     },
 });
+assert.equal(createdImages.length, 0, "mid-run temp image must stay deferred while generating in default mode");
 apiHandlers.status({ detail: { exec_info: { queue_remaining: 0 } } });
 apiHandlers.execution_success({ detail: { prompt_id: "p-temp-only" } });
 await new Promise((r) => setTimeout(r, 10));
-assert.equal(createdImages.length, 0, "temp-only run must never load temp image in default mode");
-assert.equal(tempOnlyDock.idleHidden, true, "temp-only run must hide dock cleanly");
-assert.equal(tempOnlyDock.displayedFinalImage, false, "temp-only run must leave displayedFinalImage=false");
-assert.equal(tempOnlyDock.pendingFinalImage, false, "temp-only run must clear pendingFinalImage");
-assert.ok(tempOnlyDock.dockEl.classList.contains("saturn-dock-hidden"), "dock element must be hidden");
+assert.equal(createdImages.length, 1, "last produced image must display once run finishes");
+assert.ok(createdImages[0].src.includes("OnlyTemp_001.png"), "must load the last produced image");
+createdImages[0].onload();
+assert.equal(tempOnlyDock.titleTextEl.textContent, "Final Image", "final image title must be Final Image");
+assert.equal(tempOnlyDock.displayedFinalImage, true, "must mark displayedFinalImage=true");
+assert.equal(tempOnlyDock.pendingFinalImage, false, "must clear pendingFinalImage");
+assert.equal(tempOnlyDock.idleHidden, false, "dock must stay visible showing the final image");
 
 // 8h. Interrupted run must NOT flush pendingFinalCandidate on status queue_remaining=0.
 createdImages.length = 0;

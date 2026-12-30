@@ -80,6 +80,8 @@ export function applySaturnColorToNode(node, clearWhenDisabled = false) {
     if (!node) return;
     const type = node.comfyClass || node.type || node.constructor?.comfyClass || node.constructor?.type;
     if (!SATURN_NODE_TYPES.has(type)) return;
+    // Preserve RunLocalFileNode security state colors (armed/blocked) (AUD-071)
+    if (type === "RunLocalFileNode" && node._saturnSecurityStateColorActive) return;
 
     if (isSaturnColorsEnabled()) {
         const theme = getSaturnTheme();

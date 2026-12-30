@@ -14,6 +14,7 @@ accessible from a paired phone on the local network:
   rotate the token (immediately invalidating all paired devices).
 """
 
+import asyncio
 import hashlib
 import hmac
 import ipaddress
@@ -41,7 +42,7 @@ from .utils import (
 
 SESSION_COOKIE_NAME = "saturn_mobile_session"
 SESSION_MAX_AGE_SEC = 30 * 24 * 60 * 60  # 30 days
-OUTPUT_CACHE_TTL_SEC = 2.0
+OUTPUT_CACHE_TTL_SEC = 10.0
 IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
 _MIME_TYPES = {
     ".png": "image/png",
@@ -54,6 +55,7 @@ _NON_EXPOSED_HOSTS = frozenset({"", "127.0.0.1", "localhost", "::1"})
 
 _TOKEN_LOCK = threading.RLock()
 _INDEX_LOCK = threading.RLock()
+_SCAN_IN_FLIGHT: threading.Event | None = None
 _OUTPUT_INDEX_CACHE = {
     "base_dir": None,
     "scanned_at": 0.0,
@@ -148,7 +150,10 @@ def verify_session_cookie_value(cookie_val, secret_hex):
         return False
     payload = f"{parts[0]}.{parts[1]}.{parts[2]}"
     expected = _sign_session_payload(payload, secret_hex)
-    return hmac.compare_digest(parts[3], expected)
+    try:
+        return hmac.compare_digest(parts[3].encode("utf-8"), expected.encode("utf-8"))
+    except Exception:
+        return False
 
 
 def _match_pairing_token(candidate):
@@ -158,8 +163,11 @@ def _match_pairing_token(candidate):
         data = _load_token_data(create_if_missing=True)
         if not data:
             return None
-        if hmac.compare_digest(candidate, data["token"]):
-            return data
+        try:
+            if hmac.compare_digest(candidate.encode("utf-8"), data["token"].encode("utf-8")):
+                return data
+        except Exception:
+            return None
         return None
 
 
@@ -229,10 +237,21 @@ def get_local_lan_ips():
 
     def _rank(ip_str):
         try:
-            is_priv = 0 if ipaddress.ip_address(ip_str).is_private else 1
+            ip_obj = ipaddress.ip_address(ip_str)
+            if ip_obj.is_private:
+                # Prefer typical home/office LAN ranges (192.168.x.x, then 10.x.x.x)
+                # over 172.16-31.x.x where WSL / Hyper-V / Docker virtual adapters live.
+                if ip_str.startswith("192.168."):
+                    tier = 0
+                elif ip_str.startswith("10."):
+                    tier = 1
+                else:
+                    tier = 2
+            else:
+                tier = 3
         except ValueError:
-            is_priv = 2
-        return (is_priv, ip_str)
+            tier = 4
+        return (tier, ip_str)
 
     candidates.sort(key=_rank)
     return candidates
@@ -337,24 +356,44 @@ def _scan_output_images(output_dir):
 
 
 def _get_cached_outputs(force=False):
+    global _SCAN_IN_FLIGHT
     output_dir = _get_output_directory()
-    now = time.monotonic()
-    with _INDEX_LOCK:
-        cache_valid = (
-            not force
-            and _OUTPUT_INDEX_CACHE["base_dir"] == output_dir
-            and (now - _OUTPUT_INDEX_CACHE["scanned_at"]) < OUTPUT_CACHE_TTL_SEC
-        )
-        if cache_valid:
-            return _OUTPUT_INDEX_CACHE["items"], _OUTPUT_INDEX_CACHE["newest_mtime"]
+    while True:
+        now = time.monotonic()
+        wait_event = None
+        with _INDEX_LOCK:
+            cache_valid = (
+                not force
+                and _OUTPUT_INDEX_CACHE["base_dir"] == output_dir
+                and (now - _OUTPUT_INDEX_CACHE["scanned_at"]) < OUTPUT_CACHE_TTL_SEC
+            )
+            if cache_valid:
+                return _OUTPUT_INDEX_CACHE["items"], _OUTPUT_INDEX_CACHE["newest_mtime"]
+            if _SCAN_IN_FLIGHT is not None:
+                wait_event = _SCAN_IN_FLIGHT
+            else:
+                _SCAN_IN_FLIGHT = threading.Event()
+                my_event = _SCAN_IN_FLIGHT
 
-    items, newest_mtime = _scan_output_images(output_dir)
-    with _INDEX_LOCK:
-        _OUTPUT_INDEX_CACHE["base_dir"] = output_dir
-        _OUTPUT_INDEX_CACHE["scanned_at"] = time.monotonic()
-        _OUTPUT_INDEX_CACHE["items"] = items
-        _OUTPUT_INDEX_CACHE["newest_mtime"] = newest_mtime
-    return items, newest_mtime
+        if wait_event is not None:
+            # Coalesce concurrent callers onto the in-flight scan (AUD-025)
+            wait_event.wait(timeout=30.0)
+            force = False
+            continue
+
+        try:
+            items, newest_mtime = _scan_output_images(output_dir)
+            with _INDEX_LOCK:
+                _OUTPUT_INDEX_CACHE["base_dir"] = output_dir
+                _OUTPUT_INDEX_CACHE["scanned_at"] = time.monotonic()
+                _OUTPUT_INDEX_CACHE["items"] = items
+                _OUTPUT_INDEX_CACHE["newest_mtime"] = newest_mtime
+            return items, newest_mtime
+        finally:
+            with _INDEX_LOCK:
+                if _SCAN_IN_FLIGHT is my_event:
+                    _SCAN_IN_FLIGHT = None
+                my_event.set()
 
 
 def _resolve_output_file(rel_path):
@@ -1052,9 +1091,13 @@ PWA_HTML = """<!DOCTYPE html>
 
   async function fetchJson(url) {
     var res = await fetch(url, { credentials: "same-origin", cache: "no-store" });
-    if (res.status === 401 || res.status === 403) {
+    if (res.status === 401) {
       window.location.reload();
       throw new Error("Unauthorized");
+    }
+    if (res.status === 403) {
+      syncLabel.textContent = "Gallery disabled";
+      throw new Error("Forbidden");
     }
     if (!res.ok) throw new Error("HTTP " + res.status);
     return res.json();
@@ -1118,7 +1161,7 @@ PWA_HTML = """<!DOCTYPE html>
           toPrepend.push(topItems[i]);
         }
       }
-      if (toPrepend.length > 0 && toPrepend.length < PAGE_SIZE) {
+      if (toPrepend.length > 0 && toPrepend.length < PAGE_SIZE && newTotal >= totalOutputs) {
         var openPath = (!lightbox.hidden && currentIndex >= 0 && items[currentIndex]) ? items[currentIndex].path : null;
         var frag = document.createDocumentFragment();
         for (var j = 0; j < toPrepend.length; j++) {
@@ -1128,15 +1171,15 @@ PWA_HTML = """<!DOCTYPE html>
         items = toPrepend.concat(items);
         grid.insertBefore(frag, grid.firstChild);
         reindexTiles();
+        totalOutputs = newTotal;
+        hasMore = items.length < totalOutputs;
         if (openPath) {
           var found = items.findIndex(function(x) { return x.path === openPath; });
           if (found >= 0) {
             currentIndex = found;
-            lbCounter.textContent = (currentIndex + 1) + " / " + totalOutputs;
+            lbCounter.textContent = (currentIndex + 1) + " / " + Math.max(totalOutputs, items.length);
           }
         }
-        totalOutputs = newTotal;
-        hasMore = items.length < totalOutputs;
         if (items.length > 0) lastNewestMtime = Math.max(lastNewestMtime, items[0].mtime || 0);
         lastTotalCount = newTotal;
         updateSummary();
@@ -1298,7 +1341,10 @@ PWA_HTML = """<!DOCTYPE html>
     ta.focus();
     ta.select();
     try {
-      document.execCommand("copy");
+      var copied = document.execCommand("copy");
+      if (!copied) {
+        throw new Error("execCommand('copy') returned false");
+      }
     } finally {
       document.body.removeChild(ta);
     }
@@ -1432,7 +1478,7 @@ async def handle_mobile_index(request):
     query = getattr(request, "query", None) or {}
     token = query.get("token")
     if token is not None:
-        matched_record = _match_pairing_token(token)
+        matched_record = await asyncio.to_thread(_match_pairing_token, token)
         if matched_record is not None:
             cookie_val = create_session_cookie_value(matched_record["secret"], SESSION_MAX_AGE_SEC)
             resp = web.HTTPFound(
@@ -1453,7 +1499,7 @@ async def handle_mobile_index(request):
             return resp
         return _html_response(PAIRING_REQUIRED_HTML, status=401)
 
-    if _is_mobile_request_authorized(request):
+    if await asyncio.to_thread(_is_mobile_request_authorized, request):
         return _html_response(PWA_HTML, status=200)
     return _html_response(PAIRING_REQUIRED_HTML, status=401)
 
@@ -1485,33 +1531,17 @@ async def handle_mobile_icon(request):
 async def handle_mobile_status(request):
     if not is_mobile_gallery_enabled():
         return _disabled_json_response()
-    if not _is_mobile_request_authorized(request):
+    if not await asyncio.to_thread(_is_mobile_request_authorized, request):
         return web.json_response({"error": "Unauthorized"}, status=401)
 
     status = _get_queue_and_pause_status()
-    items, newest_mtime = _get_cached_outputs()
+    items, newest_mtime = await asyncio.to_thread(_get_cached_outputs)
     status["newest_mtime"] = newest_mtime
     status["total_outputs"] = len(items)
     return web.json_response(status, headers={"Cache-Control": "no-store"})
 
 
-async def handle_mobile_outputs(request):
-    if not is_mobile_gallery_enabled():
-        return _disabled_json_response()
-    if not _is_mobile_request_authorized(request):
-        return web.json_response({"error": "Unauthorized"}, status=401)
-
-    query = getattr(request, "query", None) or {}
-    try:
-        offset = max(0, int(query.get("offset", 0)))
-    except (TypeError, ValueError):
-        offset = 0
-    try:
-        limit = int(query.get("limit", 40))
-    except (TypeError, ValueError):
-        limit = 40
-    limit = max(1, min(200, limit))
-
+def _build_mobile_outputs_page(offset, limit):
     items, _newest_mtime = _get_cached_outputs()
     total = len(items)
     page_slice = items[offset : offset + limit]
@@ -1544,27 +1574,45 @@ async def handle_mobile_outputs(request):
             "gen_time": gen_time,
         })
 
-    return web.json_response(
-        {
-            "items": enriched,
-            "total": total,
-            "offset": offset,
-            "limit": limit,
-            "has_more": (offset + len(enriched)) < total,
-        },
-        headers={"Cache-Control": "no-store"},
-    )
+    return {
+        "items": enriched,
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "has_more": (offset + len(enriched)) < total,
+    }
+
+
+async def handle_mobile_outputs(request):
+    if not is_mobile_gallery_enabled():
+        return _disabled_json_response()
+    if not await asyncio.to_thread(_is_mobile_request_authorized, request):
+        return web.json_response({"error": "Unauthorized"}, status=401)
+
+    query = getattr(request, "query", None) or {}
+    try:
+        offset = max(0, int(query.get("offset", 0)))
+    except (TypeError, ValueError):
+        offset = 0
+    try:
+        limit = int(query.get("limit", 40))
+    except (TypeError, ValueError):
+        limit = 40
+    limit = max(1, min(200, limit))
+
+    payload = await asyncio.to_thread(_build_mobile_outputs_page, offset, limit)
+    return web.json_response(payload, headers={"Cache-Control": "no-store"})
 
 
 async def handle_mobile_thumb(request):
     if not is_mobile_gallery_enabled():
         return _disabled_json_response()
-    if not _is_mobile_request_authorized(request):
+    if not await asyncio.to_thread(_is_mobile_request_authorized, request):
         return web.json_response({"error": "Unauthorized"}, status=401)
 
     query = getattr(request, "query", None) or {}
     rel_path = query.get("path", "")
-    full_path, err = _resolve_output_file(rel_path)
+    full_path, err = await asyncio.to_thread(_resolve_output_file, rel_path)
     if err is not None:
         return web.json_response({"error": err[1]}, status=err[0])
 
@@ -1574,7 +1622,8 @@ async def handle_mobile_thumb(request):
         size = 360
     size = max(64, min(1024, size))
 
-    thumb_path = get_or_create_thumbnail(
+    thumb_path = await asyncio.to_thread(
+        get_or_create_thumbnail,
         full_path,
         max_size=size,
         max_cached_files=2000,
@@ -1596,12 +1645,12 @@ async def handle_mobile_thumb(request):
 async def handle_mobile_image(request):
     if not is_mobile_gallery_enabled():
         return _disabled_json_response()
-    if not _is_mobile_request_authorized(request):
+    if not await asyncio.to_thread(_is_mobile_request_authorized, request):
         return web.json_response({"error": "Unauthorized"}, status=401)
 
     query = getattr(request, "query", None) or {}
     rel_path = query.get("path", "")
-    full_path, err = _resolve_output_file(rel_path)
+    full_path, err = await asyncio.to_thread(_resolve_output_file, rel_path)
     if err is not None:
         return web.json_response({"error": err[1]}, status=err[0])
 
@@ -1621,17 +1670,17 @@ async def handle_mobile_image(request):
 async def handle_mobile_prompt(request):
     if not is_mobile_gallery_enabled():
         return _disabled_json_response()
-    if not _is_mobile_request_authorized(request):
+    if not await asyncio.to_thread(_is_mobile_request_authorized, request):
         return web.json_response({"error": "Unauthorized"}, status=401)
 
     query = getattr(request, "query", None) or {}
     rel_path = query.get("path", "")
-    full_path, err = _resolve_output_file(rel_path)
+    full_path, err = await asyncio.to_thread(_resolve_output_file, rel_path)
     if err is not None:
         return web.json_response({"error": err[1]}, status=err[0])
 
     from .prompt_metadata import extract_metadata_from_image
-    prompt, width, height = extract_metadata_from_image(full_path)
+    prompt, width, height = await asyncio.to_thread(extract_metadata_from_image, full_path)
     return web.json_response(
         {
             "prompt": prompt,
@@ -1646,8 +1695,9 @@ async def handle_mobile_prompt(request):
 async def handle_mobile_pairing_info(request):
     if not is_authenticated_local_request(request):
         return web.json_response({"error": "Forbidden: Local authenticated access only"}, status=403)
+    payload = await asyncio.to_thread(_build_pairing_payload)
     return web.json_response(
-        _build_pairing_payload(),
+        payload,
         headers={"Cache-Control": "no-store"},
     )
 
@@ -1657,9 +1707,12 @@ async def handle_mobile_regenerate_token(request):
         return web.json_response({"error": "Forbidden: Local authenticated access only"}, status=403)
     if not is_mobile_gallery_enabled():
         return _disabled_json_response()
-    rotate_pairing_token()
+    def _rotate_and_build():
+        rotate_pairing_token()
+        return _build_pairing_payload()
+    payload = await asyncio.to_thread(_rotate_and_build)
     return web.json_response(
-        _build_pairing_payload(),
+        payload,
         headers={"Cache-Control": "no-store"},
     )
 

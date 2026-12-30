@@ -224,30 +224,33 @@ async function copyImagePrompt(imgSrc) {
     if (!imgSrc) return false;
     let promptText = null;
 
-    // 1. Prefer server endpoint
-    try {
-        const url = new URL(imgSrc, window.location.origin);
-        let filename = url.searchParams.get("filename");
-        let type = url.searchParams.get("type") || "output";
-        let subfolder = url.searchParams.get("subfolder") || "";
+    // 1. Prefer server endpoint (skip for blob:/data: URLs which don't exist on server) (AUD-044)
+    const isLocalSyntheticUrl = /^(?:blob:|data:)/i.test(String(imgSrc).trim());
+    if (!isLocalSyntheticUrl) {
+        try {
+            const url = new URL(imgSrc, window.location.origin);
+            let filename = url.searchParams.get("filename");
+            let type = url.searchParams.get("type") || "output";
+            let subfolder = url.searchParams.get("subfolder") || "";
 
-        if (!filename) {
-            const parts = url.pathname.split("/").filter(Boolean);
-            filename = parts.length ? decodeURIComponent(parts[parts.length - 1]) : "";
-        }
+            if (!filename) {
+                const parts = url.pathname.split("/").filter(Boolean);
+                filename = parts.length ? decodeURIComponent(parts[parts.length - 1]) : "";
+            }
 
-        if (filename) {
-            const query = `filename=${encodeURIComponent(filename)}&type=${encodeURIComponent(type)}&subfolder=${encodeURIComponent(subfolder)}`;
-            const response = await api.fetchApi(`/saturnnodes/get_image_prompt?${query}`);
-            if (response && response.ok) {
-                const data = await response.json();
-                if (data && data.prompt) {
-                    promptText = data.prompt;
+            if (filename) {
+                const query = `filename=${encodeURIComponent(filename)}&type=${encodeURIComponent(type)}&subfolder=${encodeURIComponent(subfolder)}`;
+                const response = await api.fetchApi(`/saturnnodes/get_image_prompt?${query}`);
+                if (response && response.ok) {
+                    const data = await response.json();
+                    if (data && data.prompt) {
+                        promptText = data.prompt;
+                    }
                 }
             }
+        } catch (e) {
+            console.warn("[SaturnNodes] Direct prompt fetch failed:", e);
         }
-    } catch (e) {
-        console.warn("[SaturnNodes] Direct prompt fetch failed:", e);
     }
 
     // 2. Fallback to client-side direct binary PNG chunk extraction
@@ -321,7 +324,7 @@ let lastInteractedAssetCard = null;
 let lastInteractedAssetKey = null;
 
 const ASSET_CARD_SELECTOR =
-    "div[data-virtual-grid-item], [data-asset-id], .asset-card, [data-testid='asset-card'], [data-node-id], .lg-node, .comfy-image-preview";
+    "div[data-virtual-grid-item], [data-asset-id], .asset-card, [data-testid='asset-card'], .comfy-image-preview";
 
 function anyCopyActionEnabled() {
     return (
@@ -651,27 +654,49 @@ document.addEventListener("pointerover", (e) => {
     }
 }, { passive: true });
 
-// MutationObserver for DOM changes
+// rAF-coalesced MutationObserver for DOM changes (AUD-045)
+const _pendingAddedNodes = new Set();
+let _mutationRafId = null;
+
+function _flushPendingMutations() {
+    _mutationRafId = null;
+    if (!anyCopyActionEnabled()) {
+        _pendingAddedNodes.clear();
+        return;
+    }
+    const batch = Array.from(_pendingAddedNodes);
+    _pendingAddedNodes.clear();
+    for (const node of batch) {
+        if (!node) continue;
+        if (isQueueItemElement(node)) continue;
+        if (isDownloadActionButton(node)) {
+            injectCopyPromptNextToDownload(node);
+        } else if (node.matches?.(CONTEXT_MENU_SELECTOR)) {
+            injectContextMenuCopy(node);
+        } else if (node.querySelectorAll) {
+            findDownloadButtons(node).forEach(injectCopyPromptNextToDownload);
+            const ctxMenus = node.querySelectorAll(CONTEXT_MENU_SELECTOR);
+            ctxMenus.forEach(injectContextMenuCopy);
+        }
+    }
+}
+
 const observer = new MutationObserver((mutations) => {
     if (!anyCopyActionEnabled()) return;
     for (const mutation of mutations) {
         if (mutation.type === "childList") {
             for (const node of mutation.addedNodes) {
                 if (node.nodeType === Node.ELEMENT_NODE) {
-                    if (isQueueItemElement(node)) continue;
-
-                    if (isDownloadActionButton(node)) {
-                        injectCopyPromptNextToDownload(node);
-                    } else if (node.matches?.(CONTEXT_MENU_SELECTOR)) {
-                        injectContextMenuCopy(node);
-                    } else if (node.querySelectorAll) {
-                        findDownloadButtons(node).forEach(injectCopyPromptNextToDownload);
-
-                        const ctxMenus = node.querySelectorAll(CONTEXT_MENU_SELECTOR);
-                        ctxMenus.forEach(injectContextMenuCopy);
-                    }
+                    _pendingAddedNodes.add(node);
                 }
             }
+        }
+    }
+    if (_pendingAddedNodes.size > 0 && _mutationRafId === null) {
+        if (typeof requestAnimationFrame === "function") {
+            _mutationRafId = requestAnimationFrame(_flushPendingMutations);
+        } else {
+            _flushPendingMutations();
         }
     }
 });

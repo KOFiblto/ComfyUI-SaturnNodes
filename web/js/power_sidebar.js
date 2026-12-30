@@ -64,7 +64,7 @@ function injectStyles() {
         /* Power Side Popup Menu (like Help Center popup) */
         .saturnnodes-power-popup {
             position: fixed;
-            z-index: 10005;
+            z-index: 10200;
             min-width: 250px;
             max-width: 320px;
             background: var(--comfy-menu-bg, #18181b);
@@ -241,7 +241,7 @@ function openConfirmModal(title, message, onConfirm, isDanger = false) {
     overlay.style.display = "flex";
     overlay.style.alignItems = "center";
     overlay.style.justifyContent = "center";
-    overlay.style.zIndex = "10010";
+    overlay.style.zIndex = "10210";
     overlay.style.backdropFilter = "blur(3px)";
 
     const modal = document.createElement("div");
@@ -337,7 +337,7 @@ function checkProcessManagementEnabled() {
         }
         openConfirmModal(
             "Process Management Disabled",
-            "Server restart and shutdown controls are currently disabled for security.\n\nTo enable them, go to ComfyUI Settings ⚙️ -> SaturnNodes -> Pause Controls -> Turn ON 'Allow Process Management (Restart / Shutdown)'.",
+            "Server restart and shutdown controls are currently disabled for security.\n\nTo enable them, go to ComfyUI Settings ⚙️ -> SaturnNodes -> 🛡️ Security -> Turn ON 'Allow Process Management (Restart / Shutdown)'.",
             null,
             false
         );
@@ -381,7 +381,13 @@ function showPowerSidePopup(anchorElement) {
     popup.setAttribute("data-testid", "power-popup");
 
     const rect = anchorElement.getBoundingClientRect();
-    popup.style.left = `${Math.round(rect.right + 8)}px`;
+    const isRightSidebar = rect.left > (window.innerWidth / 2);
+    if (isRightSidebar) {
+        popup.style.right = `${Math.max(8, Math.round(window.innerWidth - rect.left + 8))}px`;
+        popup.style.left = "auto";
+    } else {
+        popup.style.left = `${Math.min(Math.max(8, Math.round(rect.right + 8)), Math.max(8, window.innerWidth - 260))}px`;
+    }
     popup.style.bottom = `${Math.max(12, Math.round(window.innerHeight - rect.bottom))}px`;
 
     const menu = document.createElement("div");

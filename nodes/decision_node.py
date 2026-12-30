@@ -112,16 +112,28 @@ $xml.LoadXml($template)
 $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier("ComfyUI").Show($toast)
 """
-                subprocess.Popen(["powershell", "-NoProfile", "-Command", ps_script], creationflags=subprocess.CREATE_NO_WINDOW)
+                child_env = {
+                    k: v for k, v in os.environ.items()
+                    if k not in ("CIVITAI_API_KEY", "TMDB_API_KEY")
+                }
+                subprocess.Popen(["powershell", "-NoProfile", "-Command", ps_script], env=child_env, creationflags=subprocess.CREATE_NO_WINDOW)
             elif sys.platform == 'darwin':
                 # macOS native AppleScript Notification
                 escape_title = str(title).replace('\\', '\\\\').replace('"', '\\"')
                 escape_message = str(message).replace('\\', '\\\\').replace('"', '\\"')
                 apple_script = f'display notification "{escape_message}" with title "{escape_title}"'
-                subprocess.Popen(["osascript", "-e", apple_script])
+                child_env = {
+                    k: v for k, v in os.environ.items()
+                    if k not in ("CIVITAI_API_KEY", "TMDB_API_KEY")
+                }
+                subprocess.Popen(["osascript", "-e", apple_script], env=child_env)
             else:
                 # Linux dbus notify-send
-                subprocess.Popen(["notify-send", title, message])
+                child_env = {
+                    k: v for k, v in os.environ.items()
+                    if k not in ("CIVITAI_API_KEY", "TMDB_API_KEY")
+                }
+                subprocess.Popen(["notify-send", title, message], env=child_env)
         except Exception as e:
             print(f"[SaturnNodes] Failed to send OS notification: {e}")
 
@@ -132,18 +144,17 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
         if not unique_id:
             return (False,)
 
-        # Notify frontend
+        # Register wait BEFORE notifying frontend to eliminate click-before-register TOCTOU (AUD-087)
         server = getattr(PromptServer, "instance", None)
         prompt_id = get_current_prompt_id(server)
+        event = threading.Event()
+        DecisionManager.register_wait(unique_id, event, prompt_id=prompt_id)
+
         if server is not None and hasattr(server, "send_sync"):
             server.send_sync("saturnnodes_decision_waiting", {"node_id": unique_id, "prompt_id": prompt_id})
 
         if send_os_notification:
             self.send_notification("ComfyUI SaturnNodes", "Workflow paused! Waiting for your decision.")
-
-        # Wait for user input
-        event = threading.Event()
-        DecisionManager.register_wait(unique_id, event, prompt_id=prompt_id)
 
         import time
         try:
@@ -162,7 +173,8 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
                 while not event.is_set():
                     comfy.model_management.throw_exception_if_processing_interrupted()
                     event.wait(0.5)
-        except Exception:
+        except BaseException:
+            # Must catch BaseException so InterruptProcessingException(BaseException) cleans up UI & wait (AUD-008)
             DecisionManager.unregister_wait(unique_id, prompt_id=prompt_id)
             if server is not None and hasattr(server, "send_sync"):
                 server.send_sync("saturnnodes_decision_resolved", {"node_id": unique_id, "prompt_id": prompt_id})
